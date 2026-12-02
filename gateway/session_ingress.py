@@ -388,6 +388,10 @@ async def execute_admission(authority, ref, row):
                 if is_api or (row['payload'].get('finite') is True and not event.get_command()):
                     result = {'final_response': '', 'messages': [], 'failed': True, 'completed': False,
                               'error': response or 'The admitted turn failed.'}
+            else:
+                from gateway.session_results import fail_unbound_inbound_delivery_result
+                if fail_unbound_inbound_delivery_result(row, result):
+                    response = ''
             # The drain commits this under the stream lock so no viewer reads `terminal`
             # before the completion event exists in the replay ring.
             authority.pending_results[row['admission_id']] = {

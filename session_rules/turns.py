@@ -689,6 +689,23 @@ def _is_blank_user_turn(message: Any) -> bool:
     return all(map(_blank_part, content))
 
 
+# In-process stamp on the user row of the EXECUTING turn when that turn is an inbound Bot Chat
+# delivery (``platform_message_id`` ``bot:<delivery_id>``), set only for the duration of one
+# compaction call (``agent.conversation_compression._run_summary_dispatch``). The delivery is persisted
+# as an ``internal_notification`` row, which the anchor/in-flight scans otherwise skip as machine
+# traffic (#92703); compaction then summarised or wrapped the request being answered and restated an
+# older, already-answered human ask as the active request. Underscore prefix: wire sanitizers and the
+# session store drop ``_``-keys, so the stamp never leaves the process.
+ACTIVE_INBOUND_REQUEST_KEY = "_active_inbound_request"
+INBOUND_BOT_DELIVERY_ID_PREFIX = "bot:"
+
+
+def is_inbound_bot_delivery_id(platform_message_id: Any) -> bool:
+    """Whether *platform_message_id* names an inbound Bot Chat delivery (``bot:<delivery_id>``)."""
+    return (isinstance(platform_message_id, str) and platform_message_id.startswith(INBOUND_BOT_DELIVERY_ID_PREFIX)
+            and len(platform_message_id) > len(INBOUND_BOT_DELIVERY_ID_PREFIX))
+
+
 def _is_actionable_user_turn(message: Any) -> bool:
     """Return whether *message* contains user input worth anchoring."""
     if not isinstance(message, dict) or message.get("role") != "user":
@@ -696,8 +713,11 @@ def _is_actionable_user_turn(message: Any) -> bool:
     # display_kind rows (internal notifications, hidden scaffolding) are not human input
     # and must not anchor the tail or seed auto-focus. Mirrors is_user_originated_turn.
     # A /steer row is typed for the renderer and the alternation repair, but it IS human input.
+    # The executing inbound delivery (ACTIVE_INBOUND_REQUEST_KEY) is the request this turn answers.
     display_kind = message.get("display_kind")
-    if (display_kind and display_kind != STEER_DISPLAY_KIND) or _is_context_summary_message(message):
+    if (display_kind and display_kind != STEER_DISPLAY_KIND and not message.get(ACTIVE_INBOUND_REQUEST_KEY)) or (
+        _is_context_summary_message(message)
+    ):
         return False
     return not _is_blank_user_turn(message)
 
@@ -1036,6 +1056,26 @@ def is_compression_continuation_marker(message: Any) -> bool:
     )
 
 
+def carried_request_content(message: Any) -> Any:
+    """The request *message* carries once compaction framing is removed, or ``None``.
+
+    A compaction can keep the executing request verbatim, re-state it after the handoff (replay frame),
+    or fold the handoff into its row (prior-context delimiter or force-user-leading end-marker layouts).
+    This unwraps those three shapes regardless of ``display_kind``; callers bind the row by an exact
+    identity first (``platform_message_id``) and compare the result with the turn's request, never
+    search history by text with it."""
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return None
+    if _is_context_summary_message(message):
+        stripped = _strip_context_summary_handoff_message(message)
+        if stripped is None:
+            return None
+        content = stripped.get("content")
+    else:
+        content = message.get("content")
+    return _without_replay_frame(content)
+
+
 def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Return authentic transcript content, or ``None`` for a row only the model reads (a pure
     handoff, the continuation marker).
@@ -1124,6 +1164,8 @@ def record_absorbed_message(
     """
     if not _is_empty_content(dropped.get("content")):
         drop_typed_ask(survivor)
+    if dropped.get(ACTIVE_INBOUND_REQUEST_KEY) and not survivor.get("platform_message_id"):
+        survivor["platform_message_id"] = dropped.get("platform_message_id")
     survivor_uid = message_uid_or_none(survivor)
     dropped_uid = message_uid_or_none(dropped)
     own = uid_list(survivor.get(ABSORBED_MESSAGE_UIDS))

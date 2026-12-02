@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
+from agent.inbound_delivery_binding import executing_inbound_request_marked
 from agent.conversation_compression_codex import _compress_context_via_codex_app_server
 from agent.conversation_compression_deadline import resolve_context_compression_timeouts
 from agent.conversation_compression_scaffolding import (
@@ -2881,11 +2882,10 @@ def _run_summary_dispatch(
                 aux_progress_hook(_progress_hook), compression_deadline_scope(commit_fence),
                 aux_interrupt_protection(cancel_check=_compression_cancel_requested),
             ):
-                # This attempt is now doing real summary work: publish it as the working attempt so later
-                # no-op entry claims (lock sit-outs, gates, the cancelled-fence skip above) cannot supersede
-                # the candidate this run produces (#112482).
+                # A real attempt supersedes entry sit-outs/gates; last dispatched attempt wins (#112482).
                 _mark_compressor_working_attempt(agent.context_compressor, attempt_generation)
-                compressed = compress_fn(messages, **compress_kwargs)
+                with executing_inbound_request_marked(agent, messages) as _unmark:
+                    compressed = _unmark(compress_fn(messages, **compress_kwargs))
                 # Freeze a hard stop that arrived after the last provider attempt but before session state rotates.
                 if hard_cancel_event is not None and hard_cancel_event.is_set():
                     raise AuxiliaryExplicitCancellation()

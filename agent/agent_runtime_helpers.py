@@ -2630,11 +2630,11 @@ def looks_like_codex_intermediate_ack(
 ) -> bool:
     """Detect a planning/ack message that should continue instead of ending the turn.
     ``require_workspace=False`` (opt-in for all api_modes) drops the filesystem/repo reference
-    requirement; short-content + no-tool-results-this-turn guardrails always apply (every row after this
-    turn's own user row: ``messages`` is the whole session, #69778, and a nudge row starts no new turn).
-    A response then needs a future ack + action marker, or a bounded pronounless clause + transition cue."""
+    requirement; every row after this turn's user row counts (#69778; a nudge starts no new turn).
+    A response needs a future ack + action marker, or a bounded pronounless clause + transition cue."""
     from agent.turn_context import reanchor_current_turn_user_idx as turn_user_idx
-    if any(isinstance(m, dict) and m.get("role") == "tool" for m in messages[turn_user_idx(messages, user_message) + 1:]):
+    _turn_idx = turn_user_idx(messages, user_message, getattr(agent, "_persist_user_message_platform_id", None))
+    if any(isinstance(m, dict) and m.get("role") == "tool" for m in messages[_turn_idx + 1:]):
         return False
     assistant_text = agent._strip_think_blocks(assistant_content or "").strip().lower()
     if not assistant_text or len(assistant_text) > 1200:
