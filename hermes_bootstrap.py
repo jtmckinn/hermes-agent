@@ -582,13 +582,18 @@ class RelaunchExit(SystemExit):
 
 
 from pm.environments import activate_dependencies, install_state_permission_message
-from hermes_cli._early_recovery import recover_if_needed
+from hermes_cli._early_recovery import _pytest_owns_live_checkout, recover_if_needed
 
 from hermes_cli._parser import command_argv
 
 # Repair needs only stdlib. Do not activate the damaged tree to reach it.
 _pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
-if not _pm_repair:
+# Pytest already runs this checkout under its selected test environment. Re-importing the
+# bootstrap from a linked worktree must not discover update/install state: that follows the
+# worktree's .git pointer and probes payload candidates beside the checkout, which may be the
+# operator's real Hermes home rather than test-owned state.
+_pytest_live_checkout = _pytest_owns_live_checkout(_root)
+if not _pm_repair and not _pytest_live_checkout:
     from hermes_cli.venv_sync import prepare_launch, relaunch_command
 
     try:
