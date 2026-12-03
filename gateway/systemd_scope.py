@@ -438,6 +438,32 @@ def list_systemd_user_scope_units(pattern: str) -> list[str]:
     return units
 
 
+def _systemd_unit_inactive(unit_name: str) -> bool:
+    """Return positive proof that a user unit is inactive or no longer loaded."""
+    import shutil
+
+    binary = shutil.which("systemctl")
+    if binary is None:
+        return False
+    try:
+        result = subprocess.run(
+            [binary, "--user", "is-active", unit_name],
+            capture_output=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env=systemd_user_bus_env(),
+            check=False,
+        )
+    except Exception as exc:  # health: allow BLE001 -- unreadable unit state is settled by the caller's bounded retry; probing must not raise
+        logger.debug("systemctl --user is-active %s failed: %s", unit_name, exc)
+        return False
+    state = (result.stdout or b"").decode(errors="replace").strip().lower()
+    stderr = (result.stderr or b"").decode(errors="replace").strip().lower()
+    if state in {"inactive", "failed", "unknown"}:
+        return True
+    return any(marker in stderr for marker in ("not loaded", "not found", "does not exist"))
+
+
 def _stop_systemd_unit(unit_name: str, *, no_block: bool = False) -> bool:
     """Stop a transient systemd user scope by unit name.
     Reaps the *entire* cgroup — catching double-forked descendants reparented to init

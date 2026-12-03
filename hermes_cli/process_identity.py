@@ -868,6 +868,10 @@ _POSIX_SH = "/bin/sh" if os.path.exists("/bin/sh") else "/system/bin/sh"
 
 def _spawn_supervisor():
     """Start the per-process supervisor, or None if it cannot be started."""
+    if os.environ.get("HERMES_TEST_NO_OWNER_SUPERVISOR") == "1":  # health: allow HX002 -- test-only degraded-path seam; production reaches the same state when supervisor startup fails
+        # Test-only degraded-path seam: production can reach the same state when
+        # supervisor startup fails, while normal owner-death behavior is unchanged.
+        return None
     try:
         # start_new_session=True is load-bearing: shutdown paths killpg this process's own group,
         # which would kill the supervisor before it could reap anything. close_fds keeps the write

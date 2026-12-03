@@ -5,13 +5,16 @@ the owner on its parent's receipt stream (gateway/session_worker_child.py), neve
 """
 import asyncio
 import os
+import sys
 from dataclasses import asdict
 
 from persistence.authority.vocabulary import admission_fingerprint
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
 
-_SCOPE = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret'}
+_CLAIM_SCOPE = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret'}
+_EXACT_IDENTITY_SCOPE = {'start_ticks', 'boot_id', 'clock_ticks_per_second'}
+_SCOPE = _CLAIM_SCOPE | _EXACT_IDENTITY_SCOPE
 
 
 def _claim(connection, ref, params):
@@ -22,16 +25,27 @@ def _claim(connection, ref, params):
     if not connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
     pid, birth = params.get('pid'), params.get('birth')
+    start_ticks = params.get('start_ticks')
+    boot_id = params.get('boot_id')
+    clock_ticks_per_second = params.get('clock_ticks_per_second')
     secret = params.get('secret')
     if (type(pid) is not int or pid <= 0 or pid == os.getpid()
-            or type(birth) not in (int, float) or not isinstance(secret, str) or not 16 <= len(secret) <= 256):
+            or type(birth) not in (int, float) or type(start_ticks) not in (int, float)
+            or type(boot_id) not in (str, type(None))
+            or type(clock_ticks_per_second) not in (int, type(None))
+            or not isinstance(secret, str) or not 16 <= len(secret) <= 256):
         raise AuthorityRefusal('invalid_params')
     try:
         process = psutil.Process(pid)
-        from hermes_cli.process_identity import worker_birth
+        from gateway.status import get_process_start_time
+        from hermes_cli.process_identity import _live_boot_id, worker_birth
+        expected_clock = os.sysconf('SC_CLK_TCK') if sys.platform.startswith('linux') else None
         if (worker_birth(process) != birth or not process.is_running()
                 or process.status() == psutil.STATUS_ZOMBIE
-                or process.username() != psutil.Process().username()):
+                or process.username() != psutil.Process().username()
+                or get_process_start_time(pid) != start_ticks
+                or boot_id != _live_boot_id()
+                or clock_ticks_per_second != expected_clock):
             raise AuthorityRefusal('permission_denied')
     except psutil.Error as exc:
         raise AuthorityRefusal('worker_not_live') from exc
@@ -40,7 +54,7 @@ def _claim(connection, ref, params):
     origin = authority_persistence(authority).worker_executions.claim_origin(
         execution_id=params['execution_id'], session_id=params['session_id'])
     return admission_fingerprint(canonical_target=origin, payload={
-        key: params[key] for key in _SCOPE} | {'session_id': origin, 'principal': connection.actor.subject})
+        key: params[key] for key in _CLAIM_SCOPE} | {'session_id': origin, 'principal': connection.actor.subject})
 
 
 def _verify(connection, ref, params, claim):

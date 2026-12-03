@@ -600,6 +600,9 @@ class WorkerScopeParams(Params):
     generation: int
     pid: int
     birth: float
+    start_ticks: int
+    boot_id: str | None
+    clock_ticks_per_second: int | None
     secret: str
 
 

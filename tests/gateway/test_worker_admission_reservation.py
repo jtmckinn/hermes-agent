@@ -16,8 +16,30 @@ from tests.gateway.fixtures.storage_handles import close_storage_handles, storag
 
 def hello(process):
     """A direct child's self-introduction (no launcher: chain length 0)."""
-    from hermes_cli.process_identity import worker_birth
-    return {'type': 'hello', 'pid': process.pid, 'birth': worker_birth(psutil.Process(process.pid)), 'ancestors': [os.getpid()]}
+    from gateway.status import get_process_start_time
+    from hermes_cli.process_identity import _live_boot_id, worker_birth
+    return {
+        'type': 'hello', 'pid': process.pid,
+        'birth': worker_birth(psutil.Process(process.pid)), 'ancestors': [os.getpid()],
+        'start_ticks': get_process_start_time(process.pid), 'boot_id': _live_boot_id(),
+        'clock_ticks_per_second': os.sysconf('SC_CLK_TCK'),
+    }
+
+
+def test_reported_raw_worker_identity_must_match_owner_kernel_witness():
+    from gateway.session_worker_reservation import verify_worker_identity
+    process = subprocess.Popen(
+        [sys.executable, '-c', 'import sys; sys.stdin.read()'], stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        frame = hello(process)
+        frame['start_ticks'] += 1
+        with pytest.raises(Exception, match='permission_denied'):
+            verify_worker_identity(process, frame)
+    finally:
+        process.stdin.close()
+        process.wait(timeout=5)
 
 
 def test_started_admission_binds_only_exact_owned_process_and_principal(tmp_path):
@@ -147,8 +169,12 @@ async def test_input_queued_behind_a_live_worker_is_released_then_runs_when_it_f
     actor = SessionActor('human', 'p', frozenset({'session:submit', 'session:control', 'worker:adopt'}), 't')
     connection = SimpleNamespace(authority=authority, actor=actor)
     ref = SessionRef('p', 'owned')
-    scope = {'profile_id': 'p', 'session_id': 'owned', 'execution_id': 'compute', 'generation': 0,
-             'pid': process.pid, 'birth': hello(process)['birth'], 'secret': 'w' * 32}
+    identity = hello(process)
+    scope = {
+        'profile_id': 'p', 'session_id': 'owned', 'execution_id': 'compute', 'generation': 0,
+        **{key: identity[key] for key in ('pid', 'birth', 'start_ticks', 'boot_id', 'clock_ticks_per_second')},
+        'secret': 'w' * 32,
+    }
     try:
         registered = await worker_request(connection, ref, scope | {'kind': 'compute'}, operation='register')
         # Native ingress waits on the admission it committed; a blocked FIFO must answer it.

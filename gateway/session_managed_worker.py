@@ -596,11 +596,39 @@ async def _settle_lost(authority, row, scope, recording):
     """
     from gateway.session_worker_reservation import lose_admission_worker
     from gateway.session_runtime_workers import tracked_write
+    cancelled = False
     try:
         if recording is not None:
             await asyncio.wait({recording}, timeout=LOSS_RECORD_WAIT_S)
     finally:
+        if scope and scope.get('pid'):
+            import logging
+            from tools import worker_terminal_fence
+
+            fence_task = asyncio.create_task(asyncio.to_thread(
+                worker_terminal_fence.fence_lost_worker,
+                scope.get('pid'), scope.get('birth'),
+                start_ticks=scope.get('start_ticks'), boot_id=scope.get('boot_id'),
+                clock_ticks_per_second=scope.get('clock_ticks_per_second'),
+                reason='managed_worker_lost'))
+            try:
+                fence = await asyncio.shield(fence_task)
+            except asyncio.CancelledError:
+                # A thread cannot be cancelled safely. Join its host mutation
+                # before admission settlement, then preserve cancellation.
+                cancelled = True
+                fence = await fence_task
+            except Exception as exc:  # health: allow BLE001 -- fence failure must never block loss settlement; the audited fence outcome is the authority (exc is recorded by the fence audit)
+                fence = {
+                    'error': str(exc), 'fenced': [], 'survivors': [], 'preserved': [],
+                    'gone': 0, 'files': [], 'reason': 'managed_worker_lost',
+                }
+            if fence.get('fenced') or fence.get('survivors') or fence.get('error'):
+                logging.getLogger(__name__).info(
+                    'Managed worker loss fence (pid %s): %s', scope.get('pid'), fence)
         await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
+        if scope and scope.get('pid') and cancelled:
+            raise asyncio.CancelledError
 
 
 async def _spawn_registered_worker(authority, ref, row):

@@ -113,7 +113,10 @@ def validate_bootstrap(frame):
     if set(frame) - {'attachments_v1'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
         raise ValueError('invalid_managed_worker_bootstrap')
     scope = frame['scope']
-    fields = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret', 'epoch'}
+    fields = {
+        'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret', 'epoch',
+        'start_ticks', 'boot_id', 'clock_ticks_per_second',
+    }
     if (not isinstance(scope, dict) or set(scope) != fields or scope['pid'] != os.getpid()
             or scope['profile_id'] != frame['home'] or not Path(frame['home']).is_absolute()
             or not isinstance(frame['policy'], dict)
@@ -122,6 +125,16 @@ def validate_bootstrap(frame):
             or (frame['safe_mode'] and not frame['ignore_user_config'])
             or (frame['api_key'] is not None and not isinstance(frame['api_key'], str))):
         raise ValueError('invalid_managed_worker_bootstrap')
+    from gateway.status import get_process_start_time
+    from hermes_cli.process_identity import _live_boot_id
+    expected_identity = (
+        get_process_start_time(os.getpid()), _live_boot_id(),
+        os.sysconf('SC_CLK_TCK') if sys.platform.startswith('linux') else None,
+    )
+    if (type(scope['start_ticks']) not in (int, float)
+            or (scope['start_ticks'], scope['boot_id'], scope['clock_ticks_per_second'])
+            != expected_identity):
+        raise ValueError('invalid_managed_worker_bootstrap_identity')
     from agent.turn_author import parse_turn_author
     if frame['turn_author'] is not None and (not isinstance(frame['turn_author'], dict)
                                             or parse_turn_author(frame['turn_author']) is None):
@@ -416,8 +429,20 @@ def execute(frame, channel, controls_in=None):
     if adopted['owner_epoch'] != scope['epoch']:
         raise RuntimeError('stale_epoch')
     store = RuntimeSessionStore(rpc, scope, outbox_dir(frame['home'], scope['execution_id']), adopted)
+    # Bind the loss fence before Kanban publishes ``worker_bound`` and before any
+    # tool can spawn. An unfenced managed worker must not execute.
+    from tools import worker_terminal_fence
+    kanban_context = json.loads(frame['policy'].get('kanban_json') or 'null') or {}
+    fence_identity = None
+    if worker_terminal_fence.is_supported_platform():
+        fence_identity = worker_terminal_fence.bind_worker_fence(
+            scope, home=frame['home'], task_id=kanban_context.get('task_id', ''),
+            run_id=kanban_context.get('run_id', ''),
+        )
+        if fence_identity is None:
+            raise RuntimeError('managed_worker_fence_bind_failed')
     from gateway.session_kanban import bind_worker_context
-    bind_worker_context(frame)
+    bind_worker_context(frame, fence_identity=fence_identity)
     # Background processes a previous admission of this session started outlive that worker
     # (F24); adopt them so process_manage in this turn can poll and kill them.
     from terminal_backends.process_registry import process_registry
@@ -530,9 +555,17 @@ def hello():
     the ancestor chain it observes. Launchers (uv's venv python.exe) put the owner's Popen
     handle one or two hops above; the owner, never this process, decides whether they match."""
     import psutil
-    from hermes_cli.process_identity import worker_birth
+    from hermes_cli.process_identity import _live_boot_id, worker_birth
+    from gateway.status import get_process_start_time
     me = psutil.Process()
-    return {'pid': me.pid, 'birth': worker_birth(me), 'ancestors': [p.pid for p in me.parents()[:3]]}
+    return {
+        'pid': me.pid,
+        'birth': worker_birth(me),
+        'start_ticks': get_process_start_time(me.pid),
+        'boot_id': _live_boot_id(),
+        'clock_ticks_per_second': os.sysconf('SC_CLK_TCK') if sys.platform.startswith('linux') else None,
+        'ancestors': [p.pid for p in me.parents()[:3]],
+    }
 
 
 def _claim_stdin_control():
@@ -586,6 +619,11 @@ def main():
         channel.send('error', reason='managed_worker_failed')
         return 1
     finally:
+        # A SIGKILL cannot run this cleanup and deliberately leaves the durable
+        # record. Normal exit removes it once no foreground command remains.
+        with contextlib.suppress(Exception):
+            from tools import worker_terminal_fence
+            worker_terminal_fence.release_worker_fence()
         channel.stream.close()
     return 0
 

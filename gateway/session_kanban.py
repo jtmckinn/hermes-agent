@@ -165,7 +165,7 @@ async def run_task(connection, params):
     return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
 
 
-def bind_worker_context(frame):
+def bind_worker_context(frame, *, fence_identity=None):
     """Only the adopted private exec calls this, before tool discovery imports."""
     import os
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
@@ -201,8 +201,19 @@ def bind_worker_context(frame):
             # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
             from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
             fingerprint = _process_fingerprint(os.getpid()) or UNVERIFIED_WORKER_FINGERPRINT
-            kb._append_event(conn, task.id, 'worker_bound', {'pid': os.getpid(), 'claim_lock': context['claim_lock'],
-                             'started_at': fingerprint}, run_id=context['run_id'])
+            bound = {
+                'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'started_at': fingerprint,
+            }
+            from tools import worker_terminal_fence
+            if worker_terminal_fence.is_supported_platform():
+                if not isinstance(fence_identity, dict) or fence_identity.get('pid') != os.getpid():
+                    raise AuthorityRefusal('managed_worker_fence_unbound')
+                bound.update(
+                    fence_version=2, start_ticks=fence_identity.get('start_ticks'),
+                    boot_id=fence_identity.get('boot_id'),
+                    clock_ticks_per_second=fence_identity.get('clock_ticks_per_second'),
+                )
+            kb._append_event(conn, task.id, 'worker_bound', bound, run_id=context['run_id'])
             claimed = conn.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' ORDER BY id DESC LIMIT 1",
                                    (task.id, context['run_id'])).fetchone()
     # Heartbeats extend the claim by the TTL the dispatcher claimed it with (a spawned worker

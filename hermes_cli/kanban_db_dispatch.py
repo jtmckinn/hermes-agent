@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import signal
@@ -656,6 +657,13 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
         return
     if fingerprint == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
         return  # unproven identity: never signalled; its evidence is cleared once the pid is gone
+    # A managed run's terminal children belong to its run-scoped bound
+    # interpreter, not this dispatcher-spawned submitter PID.
+    _fences, blocked = _fence_bound_worker_incarnations(
+        conn, row["task_id"], run_ids={int(row["id"])}, reason="terminal_worker_reap",
+    )
+    if blocked:
+        return
     alive = _worker_alive(pid, fingerprint)
     termination = None
     if alive:
@@ -1320,9 +1328,144 @@ class _CrashSweep:
     exited_hook_payloads: list[dict] = field(default_factory=list)
 
 
+def _bound_worker_incarnations(
+    conn: sqlite3.Connection, task_id: str, *, run_ids: Optional[set[int]] = None,
+) -> list[tuple[int, dict[str, Any]]]:
+    """Every fence-enabled managed interpreter bound to the selected runs.
+
+    The submitter PID in ``task_runs`` is deliberately absent: terminal ownership
+    is published by the immutable run-scoped ``worker_bound`` event. No history
+    limit is safe; terminal receipts make already-resolved incarnations cheap.
+    """
+    rows = conn.execute(
+        "SELECT run_id, payload FROM task_events "
+        "WHERE task_id = ? AND kind = 'worker_bound' ORDER BY id",
+        (task_id,),
+    ).fetchall()
+    result: list[tuple[int, dict[str, Any]]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for row in rows:
+        run_id = _kb._row_get(row, "run_id")
+        if run_id is None or (run_ids is not None and int(run_id) not in run_ids):
+            continue
+        try:
+            payload = json.loads(row["payload"])
+        except (TypeError, ValueError):
+            continue
+        # Pre-fence workers never published terminal state, so they create no
+        # safety obligation this protocol could resolve. Every v2 binding does.
+        if not isinstance(payload, dict) or payload.get("fence_version") != 2:
+            continue
+        identity = {
+            "pid": payload.get("pid"),
+            "start_ticks": payload.get("start_ticks"),
+            "boot_id": payload.get("boot_id"),
+            "clock_ticks_per_second": payload.get("clock_ticks_per_second"),
+        }
+        key = tuple(identity.values())
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append((int(run_id), identity))
+    return result
+
+
+def _fence_bound_worker_incarnations(
+    conn: sqlite3.Connection, task_id: str, *, run_ids: Optional[set[int]] = None,
+    reason: str,
+) -> tuple[list[tuple[int, dict[str, Any], dict[str, Any]]], bool]:
+    """Fence every selected binding; ``True`` means admission/reclaim must hold."""
+    from tools import worker_terminal_fence
+
+    results: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    blocked = False
+    for run_id, identity in _bound_worker_incarnations(conn, task_id, run_ids=run_ids):
+        if (type(identity.get("pid")) is not int or type(identity.get("start_ticks")) is not int
+                or not isinstance(identity.get("boot_id"), str)
+                or type(identity.get("clock_ticks_per_second")) is not int):
+            fence = {
+                "error": "malformed run-scoped managed-worker fence identity",
+                "fenced": [], "survivors": [], "preserved": [], "gone": 0, "files": [],
+                "reason": reason,
+            }
+        else:
+            fence = worker_terminal_fence.fence_lost_worker(
+                identity["pid"], start_ticks=identity["start_ticks"],
+                boot_id=identity["boot_id"],
+                clock_ticks_per_second=identity["clock_ticks_per_second"], reason=reason,
+            )
+        results.append((run_id, identity, fence))
+        blocked = blocked or bool(fence.get("survivors") or fence.get("error"))
+    return results, blocked
+
+
+def _fence_dead_worker_orphans(
+    conn: sqlite3.Connection, *, board: Optional[str] = None,
+) -> set[str]:
+    """Fence terminal children before releasing a dead worker's claim.
+
+    ``survivors`` or an indeterminate registry error holds the claim.  This is
+    the fail-closed complement to the primary process-group owner supervisor.
+    """
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked
+
+    rows = conn.execute(
+        "SELECT id, current_run_id, worker_pid, worker_started_at, claim_lock, started_at "
+        "FROM tasks WHERE status = 'running' AND worker_pid IS NOT NULL"
+    ).fetchall()
+    host_prefix = _kb._host_prefix()
+    now = int(time.time())
+    deferred: set[str] = set()
+    for row in rows:
+        lock = row["claim_lock"] or ""
+        if not lock.startswith(host_prefix):
+            continue
+        started_at = _kb._to_epoch(_kb._row_get(row, "started_at"))
+        if started_at is not None and time.time() - started_at < _kb._resolve_crash_grace_seconds():
+            continue
+        if _worker_alive(row["worker_pid"], _kb._row_get(row, "worker_started_at")):
+            continue
+        if owner_reclaim_blocked(conn, row["id"], crash_sweep=True):
+            continue
+        run_ids = {int(row["current_run_id"])} if row["current_run_id"] is not None else set()
+        fences, blocked = _fence_bound_worker_incarnations(
+            conn, row["id"], run_ids=run_ids, reason="kanban_reclaim",
+        )
+        completed = [
+            {"run_id": run_id, "worker_identity": identity, "fence": fence}
+            for run_id, identity, fence in fences if fence.get("fenced")
+        ]
+        if completed:
+            with _kb.write_txn(conn):
+                run_id = _kb._current_run_id(conn, row["id"])
+                _kb._append_event(
+                    conn, row["id"], "orphan_scopes_fenced",
+                    {"incarnations": completed}, run_id=run_id,
+                )
+        if blocked:
+            deferred.add(row["id"])
+            _defer_reclaim_for_live_worker(
+                conn, row["id"], row["claim_lock"], now,
+                {"orphan_fences": [item[2] for item in fences], "board": board},
+                reason="terminal orphans survived loss fence",
+            )
+    return deferred
+
+
+def _orphan_spawn_gate(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Fence every recorded managed-worker incarnation before replacement admission."""
+    fences, blocked = _fence_bound_worker_incarnations(conn, task_id, reason="kanban_respawn")
+    if blocked:
+        held = next((item for item in fences if item[2].get("survivors") or item[2].get("error")), None)
+        pid = held[1].get("pid") if held else "unknown"
+        return f"prior bound worker {pid} terminal fence unresolved; replacement spawn held"
+    return None
+
+
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
     """Release every host-local ``running`` task whose worker PID is dead."""
     sweep = _CrashSweep()
+    deferred_by_orphan_fence = _fence_dead_worker_orphans(conn, board=board)
     with _kb.write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
@@ -1332,6 +1475,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
         host_prefix = _kb._host_prefix()
         from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
         for row in rows:
+            if row["id"] in deferred_by_orphan_fence:
+                continue
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
                 continue
@@ -2243,6 +2388,30 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+def _record_terminal_orphan_guard(
+    conn: sqlite3.Connection,
+    task_id: str,
+    orphan_reason: str,
+    result: DispatchResult,
+) -> None:
+    """Record the terminal-orphan spawn gate decision as one guarded event.
+
+    Idempotent per decision: a repeat of the same guarded reason for the same
+    task does not append a second ``respawn_guarded`` row (the newest-event
+    check mirrors the dispatcher's other guarded-reason receipts).
+    """
+    result.respawn_guarded.append((task_id, orphan_reason))
+    payload = {"reason": orphan_reason, "guard": "terminal_orphan_fence"}
+    with _kb.write_txn(conn):
+        last = conn.execute(
+            "SELECT kind, payload FROM task_events WHERE task_id = ? "
+            "ORDER BY created_at DESC, id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        if (last is None or last["kind"] != "respawn_guarded"
+                or last["payload"] != _kb._json_or_null(payload)):
+            _kb._append_event(conn, task_id, "respawn_guarded", payload)
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2316,6 +2485,10 @@ def _dispatch_lane_task(
         result.spawned.append((task_id, assignee, ""))
         _count_spawn(assignee)
         return True
+    orphan_reason = _orphan_spawn_gate(conn, task_id)
+    if orphan_reason is not None:
+        _record_terminal_orphan_guard(conn, task_id, orphan_reason, result)
+        return False
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
     # Lock the spawn lane as a PROCESS even when this tick inherits a session
     # env (a dispatcher launched from a session terminal): a session lock

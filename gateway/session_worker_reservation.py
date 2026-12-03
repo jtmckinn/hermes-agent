@@ -6,6 +6,7 @@ this returns. Public worker.register remains idle-only for unreserved callers.
 import os
 import secrets
 import subprocess
+import sys
 from dataclasses import asdict
 
 from gateway.session_persistence import authority_persistence, owner_rule
@@ -17,17 +18,20 @@ MAX_LAUNCHER_HOPS = 3
 
 
 def verify_worker_identity(process, hello):
-    """Return the verified ``(pid, birth)`` of the interpreter behind ``process``.
+    """Return the owner-derived exact identity of the interpreter behind ``process``.
 
     ``Popen.pid`` may be a launcher trampoline, so the worker reports its own pid and
     birth in a ``hello`` frame; the OWNER proves that pid is alive, carries that birth,
-    and descends from (or is) the reserved handle. The worker never decides equality.
+    and descends from (or is) the reserved handle. Raw tick/boot fields, when a newer
+    worker reports them, are cross-checked; signalling authority always comes from the
+    owner's live kernel witness rather than trusting worker-supplied identity.
     """
     import psutil
     if not isinstance(process, subprocess.Popen) or process.poll() is not None:
         raise AuthorityRefusal('worker_not_live')
     if (not isinstance(hello, dict) or hello.get('type') != 'hello' or type(hello.get('pid')) is not int
-            or type(hello.get('birth')) not in (int, float) or not isinstance(hello.get('ancestors'), list)
+            or type(hello.get('birth')) not in (int, float)
+            or not isinstance(hello.get('ancestors'), list)
             or any(type(p) is not int for p in hello['ancestors'])):
         raise AuthorityRefusal('invalid_worker_frame')
     pid = hello['pid']
@@ -38,9 +42,21 @@ def verify_worker_identity(process, hello):
         if handle.ppid() != os.getpid() or handle.status() == psutil.STATUS_ZOMBIE:
             raise AuthorityRefusal('permission_denied')
         worker = psutil.Process(pid)
-        from hermes_cli.process_identity import worker_birth
+        from gateway.status import get_process_start_time
+        from hermes_cli.process_identity import _live_boot_id, worker_birth
         birth = worker_birth(worker)  # kernel start: stable across clock steps (#140580) and btime re-anchors
-        if birth != hello['birth'] or not worker.is_running() or worker.status() == psutil.STATUS_ZOMBIE:
+        start_ticks = get_process_start_time(pid)
+        boot_id = _live_boot_id()
+        clock_ticks_per_second = os.sysconf('SC_CLK_TCK') if sys.platform.startswith('linux') else None
+        if start_ticks is None or (os.path.exists('/proc/self/stat') and (
+                not boot_id or type(clock_ticks_per_second) is not int)):
+            raise AuthorityRefusal('worker_identity_unavailable')
+        reported = (hello.get('start_ticks'), hello.get('boot_id'), hello.get('clock_ticks_per_second'))
+        if any(value is not None for value in reported) and reported != (
+                start_ticks, boot_id, clock_ticks_per_second):
+            raise AuthorityRefusal('permission_denied')
+        if (birth != hello['birth']
+                or not worker.is_running() or worker.status() == psutil.STATUS_ZOMBIE):
             raise AuthorityRefusal('permission_denied')
         # psutil's parent() already refuses a recycled ppid (parent born after child).
         chain = [p.pid for p in worker.parents()[:MAX_LAUNCHER_HOPS]]
@@ -48,7 +64,7 @@ def verify_worker_identity(process, hello):
         raise AuthorityRefusal('worker_not_live') from exc
     if pid != process.pid and process.pid not in chain:
         raise AuthorityRefusal('permission_denied')
-    return pid, birth
+    return pid, birth, start_ticks, boot_id, clock_ticks_per_second
 
 
 def owner_worker_subject():
@@ -73,11 +89,16 @@ def reserve_admission_worker(authority, *, admission_id, process, principal_id, 
     adopt and each bot DM or completion wake on a managed session ended interrupted (#144139).
     """
     authority._require_admission_open()
-    pid, birth = verify_worker_identity(process, hello)
-    return asdict(authority_persistence(authority).worker_executions.reserve_for_admission(
+    pid, birth, start_ticks, boot_id, clock_ticks_per_second = verify_worker_identity(process, hello)
+    scope = asdict(authority_persistence(authority).worker_executions.reserve_for_admission(
         epoch=authority.epoch, admission_id=admission_id, principal_id=principal_id,
         profile_id=authority.profile_id, pid=pid, birth=birth, secret=secrets.token_urlsafe(32),
         owner=owner_rule(), worker_subject=worker_subject))
+    scope.update(
+        start_ticks=start_ticks, boot_id=boot_id,
+        clock_ticks_per_second=clock_ticks_per_second,
+    )
+    return scope
 
 
 def lose_admission_worker(authority, row, scope):

@@ -19,15 +19,20 @@ class ProcessCheckpointMixin:
 
     # ----- Checkpoint (crash recovery) -----
 
-    def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None):
-        """Write running process metadata to the checkpoint file atomically."""
+    def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None) -> bool:
+        """Durably write running process metadata; return a commit verdict.
+
+        Background survival is not published to the loss fence until this returns
+        ``True``. A failed write therefore makes the spawn/adoption path reap or
+        roll back instead of returning an unmanageable survivor.
+        """
         from terminal_backends.process_registry import _checkpoint_path, _CHECKPOINT_FIELDS
         from terminal_backends.hosted_scope import hosted_scope
 
         # A hosted caller only changes its own agent's records, which are never persisted here, so
         # it has no host change to write: it neither takes the lock nor rewrites this host's file.
         if hosted_scope() is not None:
-            return
+            return True
         from agent.runtime_session_store import is_worker_process
         # Every interpreter on the home writes this file; ``hermes update --force`` sweeps only what
         # the gateway it killed owns (update_cmd_force_stop): a managed worker's jobs are its owner's.
@@ -65,9 +70,11 @@ class ProcessCheckpointMixin:
             # writer keeps the handoffs it does not track (read-merge-write under one file lock).
             with _FileLock(path.with_name(path.name + ".lock")):
                 entries.extend(self._foreign_handoffs(path, known))
-                atomic_json_write(path, entries)
+                atomic_json_write(path, entries, mode=0o600, fsync_dir=True)
+            return True
         except Exception as e:
             logger.debug("Failed to write checkpoint file: %s", e, exc_info=True)
+            return False
 
     def _foreign_handoffs(self, path, known) -> list[dict[str, Any]]:
         """On-disk worker handoffs this registry never tracked whose log still decides an outcome:

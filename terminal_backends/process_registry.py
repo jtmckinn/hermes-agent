@@ -728,21 +728,40 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         env["PYTHONUNBUFFERED"] = "1"
         return env
 
-    def _track_started(self, session: ProcessSession, reader_target, reader_name: str, extra_args=()) -> None:
-        """Register before the reader can publish completion, even for an exited child."""
+    def _track_started(
+        self, session: ProcessSession, reader_target, reader_name: str, extra_args=(), *, commit=None,
+    ) -> None:
+        """Durably publish a session before its reader or survivor mark starts.
+
+        ``commit`` is the managed-worker fence barrier: the process checkpoint is
+        fsynced first, then the fence entry becomes a durable background survivor.
+        A failed checkpoint/commit removes the provisional registry row and the
+        caller reaps or rolls back the child.
+        """
         from contextvars import copy_context
 
-        # Reader completion must retain the producer's multiplex profile scope.
         reader = threading.Thread(target=copy_context().run, args=(reader_target, session, *extra_args),
                                   daemon=True, name=reader_name)
         session._reader_thread = reader
         with self._lock:
             self._prune_if_needed()
-            # Completion takes this lock too. Starting here also leaves no
-            # ghost entry if the interpreter cannot start another thread.
-            reader.start()
             self._running[session.id] = session
-        self._write_checkpoint()
+        if self._write_checkpoint() is False:
+            with self._lock:
+                self._running.pop(session.id, None)
+            raise RuntimeError("process checkpoint commit failed")
+        if commit is not None and not commit():
+            with self._lock:
+                self._running.pop(session.id, None)
+            self._write_checkpoint()
+            raise RuntimeError("worker terminal fence durable commit failed")
+        try:
+            reader.start()
+        except BaseException:
+            with self._lock:
+                self._running.pop(session.id, None)
+            self._write_checkpoint()
+            raise
 
     def _spawn_local_pty(self, session: ProcessSession, safe_command: str, env_vars: dict) -> ProcessSession:
         """PTY spawn for interactive CLI tools (Codex, Claude Code, REPLs).
@@ -764,8 +783,35 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         self._own_pty_job(session, pty_proc)
         session.pid = pty_proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
+        from tools import worker_terminal_fence  # health: allow PLC0415 -- lazy import avoids a tools<->terminal_backends cycle and keeps spawn paths working when the fence module is absent
+        registered = worker_terminal_fence.register_terminal(
+            session.pid, kind="background", pgid=session.pid,
+            start_ticks=session.host_start_time, systemd_unit=session.systemd_unit,
+            persist_on_release=session.persist_on_release,
+            proc_id=session.id,
+        )
+        if not registered:
+            with suppress(Exception):
+                pty_proc.terminate(force=True)
+            if session.systemd_unit:
+                _stop_systemd_unit(session.systemd_unit)
+            self._release_job_group(session)
+            raise RuntimeError("worker terminal fence registration rejected")
         session._pty = pty_proc
-        self._track_started(session, self._pty_reader_loop, f"proc-pty-reader-{session.id}")
+        try:
+            self._track_started(
+                session, self._pty_reader_loop, f"proc-pty-reader-{session.id}",
+                commit=lambda: worker_terminal_fence.mark_background(
+                    session.pid, persist_on_release=session.persist_on_release, proc_id=session.id),
+            )
+        except BaseException:
+            with suppress(Exception):
+                pty_proc.terminate(force=True)
+            if session.systemd_unit:
+                _stop_systemd_unit(session.systemd_unit)
+            self._release_job_group(session)
+            worker_terminal_fence.unregister_terminal(session.pid)
+            raise
         return session
 
     def spawn_local(
@@ -827,10 +873,25 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session.process, session.output_log = proc, str(log or "")
         session.pid = proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
+        from tools import worker_terminal_fence  # health: allow PLC0415 -- lazy import avoids a tools<->terminal_backends cycle and keeps spawn paths working when the fence module is absent
+        registered = worker_terminal_fence.register_terminal(
+            session.pid, kind="background", pgid=session.pid,
+            start_ticks=session.host_start_time, systemd_unit=session.systemd_unit,
+            persist_on_release=session.persist_on_release,
+            proc_id=session.id,
+        )
+        if not registered:
+            self._reap_untracked(session, proc)
+            raise RuntimeError("worker terminal fence registration rejected")
         try:
-            self._track_started(session, self._log_reader_loop if log else self._reader_loop, f"proc-reader-{session.id}")
+            self._track_started(
+                session, self._log_reader_loop if log else self._reader_loop, f"proc-reader-{session.id}",
+                commit=lambda: worker_terminal_fence.mark_background(
+                    session.pid, persist_on_release=session.persist_on_release, proc_id=session.id),
+            )
         except Exception:
             self._reap_untracked(session, proc)
+            worker_terminal_fence.unregister_terminal(session.pid)
             raise
         return session
 
@@ -850,13 +911,20 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         session.notify_on_complete = notify_on_complete
         handed_pgid = getattr(proc, "_hermes_owned_pgid", None)
         self._take_handoff_group(session, proc)
+        from tools import worker_terminal_fence  # health: allow PLC0415 -- lazy import avoids a tools<->terminal_backends cycle and keeps spawn paths working when the fence module is absent
         if output_so_far:
             session.append_output(output_so_far)
         try:
-            self._track_started(session, self._reader_loop, f"proc-reader-{session.id}")
+            self._track_started(
+                session, self._reader_loop, f"proc-reader-{session.id}",
+                commit=lambda: worker_terminal_fence.mark_background(proc.pid, proc_id=session.id),
+            )
+            proc._hermes_fence_background = True  # type: ignore[attr-defined]
         except Exception:
             # The caller resumes its foreground wait: give it back its group, still covered.
             self._return_handoff_group(session, proc, handed_pgid)
+            proc._hermes_fence_background = False  # type: ignore[attr-defined]
+            worker_terminal_fence.mark_foreground(proc.pid)
             raise
         return session
 
@@ -1140,6 +1208,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 self._running.pop(session.id)
             self._finished[session.id] = session
         self._release_job_group(session)
+        # A failed scope stop is unproven: keep the fallback entry so owner loss
+        # can still reach cgroup descendants. Sandbox-local PIDs are never host signals.
+        if not session._scope_stop_pending and session.pid_scope != "sandbox":
+            from tools import worker_terminal_fence  # health: allow PLC0415 -- lazy import avoids a tools<->terminal_backends cycle and keeps spawn paths working when the fence module is absent
+            worker_terminal_fence.unregister_terminal(session.pid)
         # Release the retained Popen/PTY handles now: otherwise every
         # finished-but-unpruned session keeps its stdout pipe (or PTY master)
         # FD open until FINISHED_TTL_SECONDS elapses, and heavy background
@@ -1733,6 +1806,9 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 finalizing = self._reader_finalizing(session)
             if not scope_stopped:
                 result["scope_stop_failed"] = session.systemd_unit
+            elif session.pid_scope != "sandbox":
+                from tools import worker_terminal_fence  # health: allow PLC0415 -- lazy import avoids a tools<->terminal_backends cycle and keeps spawn paths working when the fence module is absent
+                worker_terminal_fence.unregister_terminal(session.pid)
             # Only suppress the autonomous turn after its output is present in
             # the explicit kill result, matching wait/log consumption.
             if consume_output and not finalizing:
@@ -2050,11 +2126,26 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         with self._lock:
             if session is None or session.exited or session.owner_task_id != from_owner:
                 return None
+            previous = (session.owner_task_id, session.task_id, session.session_key, session.handoff_note)
             session.owner_task_id = to_owner
             session.task_id = to_task_id
             session.session_key = to_session_key
             session.handoff_note = note
-            return session
+        if self._write_checkpoint() is False:
+            with self._lock:
+                current = (session.owner_task_id, session.task_id, session.session_key, session.handoff_note)
+                expected = (to_owner, to_task_id, to_session_key, note)
+                if current == expected:
+                    (session.owner_task_id, session.task_id,
+                     session.session_key, session.handoff_note) = previous
+            self._write_checkpoint()
+            return None
+        # The new owner is durable before the fence survivor mark or success return.
+        # If fencing already began, the committed background entry is already
+        # preservable and the fencer consumes the same durable checkpoint.
+        from tools import worker_terminal_fence  # health: allow PLC0415 -- lazy import avoids a tools<->terminal_backends cycle and keeps spawn paths working when the fence module is absent
+        worker_terminal_fence.mark_handed_off(session.pid)
+        return session
 
     def has_active_for_session(self, session_key: str, max_active_age: Optional[float] = None) -> bool:
         """Active processes for a gateway session key. Processes older than
