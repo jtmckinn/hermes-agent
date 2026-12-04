@@ -119,6 +119,14 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    admission_hold: Optional[str] = None
+    """The host gateway cannot admit Kanban workers right now, so this tick claimed and
+    spawned nothing: ``"update_paused"`` (an update owns the install) or ``"draining"``
+    (a drain request is active). Reclaim bookkeeping still ran; the same work claims on a
+    later tick once the owner is ready. Spawning into these states can only spend a
+    pre-payload crash on an admission the owner already refuses, and a live claim keeps
+    the zero-worker census above zero, starving a checked restart
+    (INC-ONEUP-UPDATE-PAUSED-20261202)."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -133,6 +141,7 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
+    hold: Optional[str] = None
     for res in results:
         if res is None:
             continue
@@ -144,9 +153,13 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         if res.memory_pressure:
             pressure = res.memory_pressure
+        if res.admission_hold:
+            hold = res.admission_hold
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
+    if hold:
+        parts.append(f"admission_hold={hold}")
     return ", ".join(parts)
 
 
@@ -1808,6 +1821,42 @@ def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
         return "unknown"
 
 
+def gateway_admission_hold() -> Optional[str]:
+    """Why this tick must not claim or spawn, or ``None`` when admission is open.
+
+    While the host's gateway owner drains, every new Kanban admission is refused
+    (``runtime_draining`` on the socket; ``draining``/``update_paused`` from
+    ``ensure_gateway_runtime``). Claiming into that state cannot produce a running worker:
+    it spends the card's crash budget on a refusal known in advance and keeps the
+    zero-worker census above zero, which is exactly what a checked restart waits to clear
+    (INC-ONEUP-UPDATE-PAUSED-20261202). Two host-level conditions, judged with the same
+    lenient verdicts the launchers and ``ensure`` give, so a killed update's dead marker or
+    a leaked drain marker never strands dispatch on its own:
+
+    * the update owns the install (live fence marker, or a dead one over a held checkout
+      lock) — the state clients answer with ``update_paused``;
+    * an active drain-request marker (stale or other-epoch markers read as absent).
+
+    A drain with no marker (SIGTERM/checked restart) is invisible from here; the embedded
+    loop holds those ticks itself via
+    :func:`gateway.kanban_watchers_common.runner_dispatch_hold`. Fails open: a broken
+    instrument must never strand dispatch by itself.
+    """
+    try:
+        from gateway.drain_control import drain_requested
+        from hermes_cli.gateway_runtime import _update_fenced
+        from hermes_constants import get_default_hermes_root, get_process_hermes_home
+
+        homes = {get_process_hermes_home(), get_default_hermes_root()}
+        if _update_fenced(homes):
+            return "update_paused"
+        if any(drain_requested(home=h) for h in homes):
+            return "draining"
+    except Exception:
+        return None
+    return None
+
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -2178,6 +2227,13 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    # Admission gate (:func:`gateway_admission_hold`): the owner currently refuses every
+    # new Kanban admission, so bookkeeping above still ran but nothing is claimed or
+    # spawned — the work stays ready and the next attachable tick takes it.
+    hold = gateway_admission_hold()
+    if hold:
+        result.admission_hold = hold
+        return result
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )

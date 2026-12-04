@@ -23,6 +23,7 @@ from gateway.kanban_watchers_common import (
     _gc_retention_days,
     _to_thread_process_service,
     logger,
+    runner_dispatch_hold,
 )
 from gateway.kanban_watchers_notifier import _KanbanNotification, _notifier_collect
 from gateway.kanban_watchers_dispatcher import (
@@ -279,6 +280,7 @@ class GatewayKanbanWatchersMixin:
         bad_ticks = 0
         last_warn_at = 0
         results: Optional[list] = None
+        hold_logged: Optional[str] = None
         dispatcher = _KanbanDispatcher(_kb, settings)
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
@@ -294,10 +296,22 @@ class GatewayKanbanWatchersMixin:
                 logger.exception("kanban dispatcher: zombie reaper failed")
 
             try:
-                # Emergency stop (`hermes pause`): no auto-decompose or
-                # dispatch while paused; running workers finish naturally.
-                if not _kanban_dispatch_allowed():
+                # Emergency stop (`hermes pause`) and any drain of THIS gateway: no
+                # auto-decompose or dispatch while new admissions cannot succeed;
+                # running workers finish naturally (INC-ONEUP-UPDATE-PAUSED-20261202:
+                # spawning into a drain burned cards' crash budget and starved the
+                # checked restart's zero-worker window instead of reaching it).
+                drain = runner_dispatch_hold(self)
+                hold = f"draining ({drain})" if drain else (
+                    None if _kanban_dispatch_allowed() else "paused (hermes pause)")
+                if hold:
                     bad_ticks = 0
+                    if hold_logged is None:
+                        logger.info("kanban dispatcher: dispatch held — gateway %s", hold)
+                    hold_logged = hold
+                elif hold_logged is not None:
+                    logger.info("kanban dispatcher: dispatch resumed after %s", hold_logged)
+                    hold_logged = None
                 else:
                     # Re-read the auto-decompose toggle live so disabling it
                     # takes effect on the next tick, not on restart.
