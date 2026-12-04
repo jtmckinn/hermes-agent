@@ -62,12 +62,80 @@ def build_kanban_policy(connection, params, config):
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
 
 
+def _kanban_named_provider_config(task, config):
+    """Freeze the launch owner's exact shared named route into a routed profile's Kanban policy.
+
+    Profile config stays standalone. The one host-owned exception is an explicit ``custom:<name>``
+    Kanban route: the launch profile's provider registry owns that shared endpoint and credential,
+    while the managed worker may read only its frozen policy. Copy only the selected entry (never the
+    provider table), once at admission; bare custom, built-ins, profile-owned entries, collisions and
+    unknown names stay unchanged. This preserves exact-attempt retries and prevents child-side global
+    config or cross-profile credential lookup.
+    """
+    from copy import deepcopy
+    from pathlib import Path
+    from hermes_constants import get_hermes_home, get_process_hermes_home
+    from hermes_cli.runtime_provider_custom import _get_named_custom_provider, named_custom_provider_config_path
+
+    model = config.get('model') if isinstance(config.get('model'), dict) else {}
+    provider = str(task.provider_override or model.get('provider') or '').strip()
+    if not provider.lower().startswith('custom:') or named_custom_provider_config_path(provider, config) is not None:
+        return config
+    launch_home, profile_home = Path(get_process_hermes_home()), Path(get_hermes_home())
+    if launch_home.resolve() == profile_home.resolve():
+        return config
+
+    from gateway.run import _load_gateway_config
+    from tui_gateway.launch_profile_policy import profile_config_scope
+    with profile_config_scope(launch_home):
+        shared = _load_gateway_config(launch_home / 'config.yaml')
+        path = named_custom_provider_config_path(provider, shared)
+        resolved = _get_named_custom_provider(provider, config=shared) if path is not None else None
+    if path is None or resolved is None:
+        return config
+
+    section, key = path
+    source = shared.get(section)
+    if not isinstance(source, (dict, list)):
+        return config
+    try:
+        entry = deepcopy(source[key])
+    except (KeyError, IndexError, TypeError):
+        return config
+    if not isinstance(entry, dict):
+        return config
+    # ``key_env`` is resolved in the launch owner's secret scope above. Freeze that one value through
+    # build_policy's existing private-secret path; it never enters request JSON or another entry.
+    if resolved.get('api_key'):
+        entry['api_key'] = resolved['api_key']
+
+    frozen = deepcopy(config)
+    if section == 'providers':
+        entries = frozen.get(section)
+        if entries is None:
+            entries = frozen[section] = {}
+        if not isinstance(entries, dict) or key in entries:
+            return config
+        entries[key] = entry
+    elif section == 'custom_providers':
+        entries = frozen.get(section)
+        if entries is None:
+            entries = frozen[section] = []
+        if not isinstance(entries, list):
+            return config
+        entries.append(entry)
+    else:
+        return config
+    return frozen
+
+
 def kanban_launch_policy(task, cwd, config, private=None):
     """The launch policy a claimed card runs, its model resolved by ``task_model`` (shared with the
     dispatcher's pre-spawn refusal). Refuses ``invalid_params`` (field ``model``) only when nothing
     can name one, before a receipt or a worker exists."""
     from gateway.session_policy import build_policy
     from hermes_cli.kanban_worker_preflight import missing_model_detail, task_model
+    config = _kanban_named_provider_config(task, config)
     params = {'source': 'cli', 'cwd': cwd}
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
         if value:

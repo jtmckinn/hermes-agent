@@ -49,14 +49,15 @@ def credential_failure_flags(exc) -> dict:
     """``turn_exit_code`` credential kwargs for an exception raised before any turn result exists.
 
     Same predicates as the one-shot CLI's ``_ensure_runtime_credentials``: a quota/rate-limit
-    ``AuthError`` is transient, only an explicit re-authentication requirement is terminal. The
-    cause chain is walked because agent construction wraps the resolver's error."""
+    ``AuthError`` is transient. An explicit re-authentication requirement or an invalid provider
+    choice is terminal: neither can heal by crash-retrying the same frozen worker policy. The cause
+    chain is walked because agent construction wraps the resolver's error."""
     from hermes_cli.auth import AuthError, is_rate_limited_auth_error
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
         if isinstance(exc, AuthError):
             return {"credentials_rate_limited": is_rate_limited_auth_error(exc),
-                    "credentials_terminal": bool(exc.relogin_required)}
+                    "credentials_terminal": bool(exc.relogin_required or exc.code == "invalid_provider")}
         exc = exc.__cause__ or exc.__context__
     return {}
