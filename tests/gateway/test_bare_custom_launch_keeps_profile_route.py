@@ -1,5 +1,6 @@
 """A bare ``custom`` launch pick stays on the profile's own route whenever that route can serve it."""
 import pytest
+from gateway import run
 from tests.fixtures.storage_seed import seed_session
 
 pytestmark = pytest.mark.usefixtures('authority_cwd_in_tmp')  # symbolic profile_id: a relative home
@@ -228,7 +229,6 @@ def test_a_kanban_named_custom_provider_can_use_the_launch_owners_exact_entry(
 async def test_a_session_create_with_a_bare_custom_pick_stays_on_the_profiles_endpoint(monkeypatch):
     """The real ``session.create`` (``stage_local_session``) and the turn's runtime resolver."""
     import json
-    from gateway import run
     from hermes_constants import get_hermes_home
     from tests.gateway.test_session_follow_profile_config import _owner, _route
     home = get_hermes_home()
@@ -252,7 +252,6 @@ async def test_a_session_create_with_a_bare_custom_pick_stays_on_the_profiles_en
 async def test_adopting_a_legacy_custom_row_recovers_the_entry_serving_its_model(monkeypatch):
     """Real ``adopt_legacy_session``: the row recorded bare ``custom``, no endpoint, and a model only another entry lists."""
     import json
-    from gateway import run
     from gateway.session_local_migration import resolve_local_target
     from hermes_constants import get_hermes_home
     from tests.gateway.test_session_follow_profile_config import _owner, _route
