@@ -104,7 +104,21 @@ def _runner_scratch_root() -> str:
     back that does not need root. Keying by uid means no run is blocked by another's leftovers.
     """
     name = "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
-    if os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
+    # HERMES_TEST_SCRATCH_ROOT relocates the parent on hosts where /var/tmp shares a small
+    # root filesystem: a parallel upgrade-e2e wave writes ~2.8 GiB per live sandbox and an
+    # ENOSPC on root is a fleet outage, not a slow test (VM108, 2026-12-05). Unset keeps the
+    # /var/tmp default above; the override must be absolute and short enough that sockets
+    # under <root>/r-*/pytest-of-<user>/ stay inside sun_path (108).
+    override = os.environ.get("HERMES_TEST_SCRATCH_ROOT", "").strip()
+    if override:
+        if not os.path.isabs(override):
+            raise RuntimeError("HERMES_TEST_SCRATCH_ROOT must be an absolute path")
+        root = os.path.join(override, name)
+        if len(root) > 80:
+            raise RuntimeError(
+                f"HERMES_TEST_SCRATCH_ROOT fixture root is too long for AF_UNIX sockets: {root}"
+            )
+    elif os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
         root = os.path.join(tempfile.gettempdir(), name)
     else:
         root = f"/var/tmp/{name}"  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
