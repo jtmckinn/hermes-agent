@@ -184,6 +184,25 @@ skills:
   ledger_max_bytes: 5242880   # 0 = never auto-maintain
 ```
 
+### Where rows land with multiple profiles
+
+Every Hermes home keeps **its own** ledger and blob store: `<HERMES_HOME>/skills/.curator_ledger.jsonl` and
+`<HERMES_HOME>/.curator_backups/blobs/`. A bot profile running with `HERMES_HOME=~/.hermes/profiles/<name>` that
+mounts a communal library through `skills.external_dirs` / `skills.create_dir` and mutates it appends its row —
+whose `path` fields are the absolute shared-library paths — to **its own** ledger, not to the root home's. Two
+consequences:
+
+- **Rollback is home-scoped.** Blobs stay home-local and entry paths are validated against `get_hermes_home()`
+  (`_validate_entry_paths`), so `hermes curator rollback` from a bot home fails closed with
+  `refusing rollback: entry references a path outside <home>` for a mutation of a library mounted from another
+  home. Restoring those files belongs to whoever owns shared-library recovery (e.g. a write-provenance guard
+  with its own host-local pre-image blobs), not to the profile ledger that recorded the mutation.
+- **Ledgers do not travel.** A ledger lives with the home, outside any shared skill tree (Syncthing `.stignore`
+  patterns commonly exclude `.curator_ledger.jsonl`), and profile ledgers never leave the machine. A native row
+  is therefore *writer-attribution evidence* — it names the session id and stores per-file before/after
+  `sha256`, so live bytes can be hash-matched back to the writing home — never a portable receipt. A shared
+  library that requires cross-host receipts must issue its own; no curator ledger crosses hosts.
+
 ## Archive TTL purge
 
 Archived skills are kept forever by default. If you want `~/.hermes/skills/.archive/` bounded, set a TTL and purge explicitly — purging never runs automatically, and every purged skill is captured into the ledger (with blobs) first, so even a purge leaves an auditable, recoverable trail:
