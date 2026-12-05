@@ -517,7 +517,16 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
                 # (init + result) instead of exiting 1 with an empty stdout.
                 from hermes_cli.stream_json import StreamJsonEmitter
                 emitter = StreamJsonEmitter(model=getattr(cli, "model", "") or "", session_id=cli.session_id or "")
-            if cli._ensure_runtime_credentials():
+            credentials_ok = cli._ensure_runtime_credentials()
+            from hermes_cli.cli_chat_turn_mixin import _answer_oneshot_slash_locally
+            if not credentials_ok and _answer_oneshot_slash_locally(cli, query):
+                # Same defer as chat(): the command answered from disk, so a provider this
+                # home cannot resolve must not turn a completed quiet run into a failure.
+                if emitter is not None:
+                    emitter.emit_result({"completed": True, "local_command": True},
+                                        session_id=cli.session_id or "", exit_code=0)
+                exit_single_query(0)
+            if credentials_ok:
                 effective_query: Any = _route_single_query_images(
                     cli, query, query, single_query_images, single_query_image_urls
                 )

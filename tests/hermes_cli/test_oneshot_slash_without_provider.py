@@ -89,3 +89,25 @@ def test_local_slash_fallback_is_one_shot_only(monkeypatch):
 def test_local_command_result_exits_zero_for_a_kanban_worker(monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_fixture")
     assert cli._single_query_exit_code({"completed": True, "local_command": True}) == 0
+
+
+def test_quiet_oneshot_slash_command_is_answered_without_a_resolvable_provider(monkeypatch):
+    """`-Q -q '/memory ...'` gates credentials one level earlier and must defer the same way."""
+    shell, answered = _shell(monkeypatch)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli._run_single_query_mode(shell, "/memory pending", None, True, True)
+
+    assert answered == ["/memory pending"]
+    assert excinfo.value.code == 0
+    assert shell._last_turn_result == {"completed": True, "local_command": True}
+
+
+def test_quiet_oneshot_model_query_still_fails_loudly_on_the_same_pin(monkeypatch):
+    shell, answered = _shell(monkeypatch)
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli._run_single_query_mode(shell, "summarise this repo", None, True, True)
+
+    assert answered == []
+    assert excinfo.value.code == 1
