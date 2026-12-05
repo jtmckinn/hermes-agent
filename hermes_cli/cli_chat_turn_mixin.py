@@ -46,6 +46,33 @@ def _program_outcome(result):
     return ("done", "")
 
 
+def _answer_oneshot_slash_locally(cli, message) -> bool:
+    """Serve a one-shot slash command through the command route when no provider resolves.
+
+    ``hermes chat -q '/memory reject <id>'`` is the documented headless memory-review route:
+    ``/memory`` and ``/skills`` review commands read and write the on-disk pending store, so the
+    turn they represent never reaches a model. The credential resolution in front of ``chat()``
+    exists for the model turn only, and a pin the resolver cannot resolve (a ``custom:<name>`` pin
+    whose same-home ``providers:`` definition is missing) aborted the run before such a command
+    could answer — which is how that headless route went dark fleet-wide for hours (t_af2e0ab7).
+    Only the failure path changes: a query that is not a slash command still takes the loud
+    resolution error, so a real model turn is never quietly replaced by a local answer.
+
+    Module-level on purpose — ``chat()`` is exercised against shells that bind only that method,
+    so the fallback must not depend on another mixin method being present.
+    """
+    if not getattr(cli, "_single_query_mode", False) or not isinstance(message, str):
+        return False
+    from cli import _looks_like_slash_command
+    if not _looks_like_slash_command(message):
+        return False
+    cli.process_command(message)
+    # A command answer completes the run for the one-shot exit contract, and it is not model
+    # work: record it as a local command so no consumer reads a provider turn into it.
+    cli._last_turn_result = {"completed": True, "local_command": True}
+    return True
+
+
 class CLIChatTurnMixin:
     """chat() and its per-turn phase helpers."""
 
@@ -239,6 +266,10 @@ class CLIChatTurnMixin:
                 return None
 
         if not self._ensure_runtime_credentials():
+            # A one-shot slash op needs no model turn, so it must not die on a provider the
+            # resolver cannot resolve. See ``_answer_oneshot_slash_locally``.
+            if _answer_oneshot_slash_locally(self, message):
+                return ""
             return None
 
         turn_route = self._resolve_turn_agent_config(message)
