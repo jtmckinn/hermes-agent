@@ -10,8 +10,10 @@ in that profile's own dir under :func:`_shared_profiles_root` (per OS user: ever
 it). A shared-profile Chromium other Hermes processes attached to is stopped only by its last holder
 (``browser/launcher_holders.py``).
 
-Stop is always parent-first (``ProcessRegistry._terminate_host_pid``): Chromium reaps its own
-zygotes and renderers on SIGTERM, and killing a zygote first turns a clean exit into a crash dump.
+Stop is always parent-first (``hermes_cli.process_tree.terminate_host_pid``):
+Chromium reaps its own zygotes and renderers on SIGTERM, and killing a zygote first turns a clean exit into
+a crash dump. An exit-time stop imports nothing: ``browser.session`` loads this module and the primitive when it
+registers its atexit hook (``browser.session_lifecycle.EXIT_TEARDOWN_MODULES``).
 """
 
 from __future__ import annotations
@@ -645,10 +647,6 @@ def launch_chromium(key: str, *, executable: Optional[str] = None, user_data_dir
     from hermes_constants import hermes_home_key
     if (refused := run_elsewhere_refusal()) is not None:  # that backend writes browser.executable_path
         return None, refused
-    # Loaded now, not first at teardown: stopping the browser from an atexit hook must not be this module's
-    # first import (Python refuses new atexit registrations during shutdown, orphaning the browser). An
-    # attacher needs it too: it is the one that stops a shared browser when it is the last holder.
-    import terminal_backends.process_registry
     with _key_lock(key):  # one launch per key; other keys launch concurrently
         existing = get_browser(key)
         if existing is not None:
@@ -829,9 +827,9 @@ def _terminate(pid: Optional[int], start_time: Optional[int], proc: Optional[sub
     """Parent-first teardown (tools/AGENTS.md): SIGTERM the browser alone, then its snapshot survivors."""
     if not pid:
         return
-    from terminal_backends.process_registry import ProcessRegistry
+    from hermes_cli.process_tree import terminate_host_pid  # loaded with browser.session
     try:
-        ProcessRegistry._terminate_host_pid(pid, start_time)
+        terminate_host_pid(pid, start_time)
     except OSError as exc:
         logger.debug("browser: terminating Chromium pid %s failed: %s", pid, exc)
     if proc is not None:

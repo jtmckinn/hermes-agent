@@ -394,3 +394,15 @@ def _atexit_cleanup() -> None:
 
 
 atexit.register(_atexit_cleanup)
+
+
+def _resolve_exit_teardown() -> None:
+    """Load what the hook runs now: at interpreter shutdown a first import can be refused (t_70220aa4)."""
+    try:
+        from browser.session_lifecycle import preload_exit_teardown  # health: allow PLC0415 -- guarded: a half-updated tree must not break this module's import (#112437)
+    except ImportError:  # half-updated tree mid-`hermes update` (#112437): the hook copes on its own
+        return
+    preload_exit_teardown()
+
+
+_resolve_exit_teardown()

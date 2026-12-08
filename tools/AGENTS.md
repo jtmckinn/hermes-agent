@@ -135,8 +135,10 @@ _record_scope_trust` keys trust on the home; a secondary never adopts the launch
 for a same-named server, and `mcp/handlers.py::_trust_gate_check` consults the calling
 session's profile.
 
-**Background-process teardown signals the parent first.** `terminal_backends/process_registry_termination.py::
-ProcessTerminationMixin._terminate_host_pid` snapshots the descendants, SIGTERMs only the recorded parent, waits
+**Background-process teardown signals the parent first.** `hermes_cli/process_tree.py::
+HostProcessTree._terminate_host_pid` (the process registry inherits it; the browser launcher and lightpanda call
+`terminate_host_pid`, from atexit too, so it imports nothing at call time and stays outside `terminal_backends`)
+snapshots the descendants, SIGTERMs only the recorded parent, waits
 `terminal.daemon_term_grace_seconds` for it to exit and reap its own children, then SIGTERMs the
 snapshot survivors and SIGKILLs whatever ignored both (so a supervisor that reaps its tree — a
 Chromium/Electron browser reaping its zygotes, a shell trap — exits cleanly, while a shell whose

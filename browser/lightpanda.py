@@ -174,16 +174,17 @@ def _terminate(proc: subprocess.Popen, what: str = "lightpanda") -> None:
 
 def _safe_start_time(pid: int) -> Optional[int]:
     try:
-        from terminal_backends.process_registry import ProcessRegistry
-        return ProcessRegistry._safe_host_start_time(pid)
+        from hermes_cli.process_tree import HostProcessTree
+        return HostProcessTree._safe_host_start_time(pid)
     except Exception:
         return None
 
 
 def _tree_kill(pid: int, expected_start) -> None:
-    """Tree-kill ``pid`` via ProcessRegistry, verifying its start time first."""
-    from terminal_backends.process_registry import ProcessRegistry
-    ProcessRegistry._terminate_host_pid(pid, expected_start=expected_start)
+    """Tree-kill ``pid``, verifying its start time first (the exit sweep's first call imports nothing: the
+    primitive is loaded with ``browser.session``, ``browser.session_lifecycle.EXIT_TEARDOWN_MODULES``)."""
+    from hermes_cli.process_tree import terminate_host_pid
+    terminate_host_pid(pid, expected_start=expected_start)
 
 
 def _write_record(server: LightpandaServer) -> None:

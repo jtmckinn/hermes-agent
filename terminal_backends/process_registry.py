@@ -542,35 +542,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             self.completion_queue.put(msg)
         return admit
 
-    @staticmethod
-    def _is_host_pid_alive(pid: Optional[int]) -> bool:
-        """Best-effort liveness check for host-visible PIDs."""
-        if not pid:
-            return False
-        # ``os.kill(pid, 0)`` is NOT a no-op on Windows (bpo-14484) — use the
-        # cross-platform existence check.
-        from gateway.status import _pid_exists
-        return _pid_exists(pid)
-
-    @staticmethod
-    def _safe_host_start_time(pid: Optional[int]) -> Optional[int]:
-        """Kernel start ticks for a host PID, or None when unavailable."""
-        try:
-            from gateway.status import get_process_start_time
-            return get_process_start_time(pid) if pid else None
-        except Exception:
-            return None
-
-    @classmethod
-    def _host_pid_is_ours(cls, pid: Optional[int], expected_start: Optional[int]) -> bool:
-        """True only if ``pid`` is alive AND still the process we spawned.
-        The kernel recycles PIDs, so a stored number can later name an unrelated
-        process (seen in the wild: a browser's session leader tree-killed). The kernel
-        start time captured at spawn must match the live one; with no baseline
-        (legacy checkpoints, no ``/proc``) degrade to a bare liveness check."""
-        return cls._is_host_pid_alive(pid) and (
-            expected_start is None or cls._safe_host_start_time(pid) == expected_start)
-
     def _detached_host_fate(self, pid: Optional[int], expected_start: Optional[int]) -> str:
         """How a recovered host PID should be supervised.
 
@@ -670,11 +641,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             return max(float(ProcessRegistry._config_value("terminal", key)), 0.0)
         except Exception:
             return fallback
-
-    @staticmethod
-    def _daemon_term_grace_seconds() -> float:
-        """Grace (s) between SIGTERM and escalated SIGKILL; 0 disables escalation."""
-        return ProcessRegistry._config_seconds("daemon_term_grace_seconds", 2.0)
 
     # ----- Spawn -----
 

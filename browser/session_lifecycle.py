@@ -11,6 +11,7 @@ real profile → shared per profile home, terminated at exit / on that profile's
 from __future__ import annotations
 
 import contextlib
+import importlib
 import logging
 import threading
 import time
@@ -26,6 +27,31 @@ logger = logging.getLogger(__name__)
 def _bs():
     from browser import session as browser_session
     return browser_session
+
+
+# The modules the atexit teardown (``emergency_cleanup_all_sessions``, ``stop_cleanup_thread``) imports inside
+# functions, one hop further included (what those load lazily on a stop), and the process-tree stop primitive.
+# ``browser.session`` imports them when it registers that hook. At interpreter shutdown a module's first import
+# can be refused ("can't register atexit after shutdown" from one that builds a thread pool), and the sweep
+# then leaves up the very orphan it was loading the module to stop (t_70220aa4). The same load keeps the exit
+# from reading newer files on disk against older modules in memory mid-``hermes update`` (#112437).
+# tests/browser/test_browser_exit_teardown_cold.py fails on any module imported for the first time at exit.
+EXIT_TEARDOWN_MODULES = (
+    "agent.secret_scope", "browser.launcher", "browser.launcher_holders", "browser.lightpanda",
+    "browser.session_cdp", "browser.session_cloud", "browser.session_sandbox", "browser.supervisor",
+    "gateway.status", "hermes_cli.env_loader", "hermes_cli.process_tree",
+    "tools.browser_use_cli", "utils",
+)
+
+
+def preload_exit_teardown() -> None:
+    """Import every exit-teardown module now, while this process can still load one."""
+    for name in EXIT_TEARDOWN_MODULES:
+        try:
+            importlib.import_module(name)
+        except Exception:  # health: allow BLE001 -- the hook goes on; the exit imports it again then
+            logger.warning("Browser exit-teardown module %s did not import; the exit sweep will try again at "
+                           "shutdown, when the import can be refused", name, exc_info=True)
 
 
 def _session_expiry_timestamp(session_info: dict[str, Any]) -> Optional[float]:
@@ -258,7 +284,7 @@ def reap_orphaned_browser_sessions() -> int:
     owning home). Harness daemons go first: each closes its tab in a browser that may be reaped next."""
     from browser.launcher import reap_orphaned_browsers
     from browser.lightpanda import reap_orphaned_lightpanda
-    from tools.browser_use_cli import reap_orphaned_harness_daemons  # health: allow PLC0415 -- the browser tool module registers its tools on import; teardown loads it only when it runs
+    from tools.browser_use_cli import reap_orphaned_harness_daemons  # health: allow PLC0415 -- the browser tool module registers its tools on import, so this module never loads it; browser.session does (EXIT_TEARDOWN_MODULES)
     bs = _bs()
     with bs._cleanup_lock:
         session_homes = list(bs._session_owner_homes.values())
