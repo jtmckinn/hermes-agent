@@ -12,7 +12,9 @@ dir under ``$XDG_RUNTIME_DIR`` or the socket temp root.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import socket
 import stat
 import sys
 from pathlib import Path
@@ -69,13 +71,10 @@ def harness_pid_file(env: dict, suffix: str = ".pid") -> Path:
     return runtime / (f"bu-{env.get('BU_NAME', 'default')}{suffix}" if shared else f"bu{suffix}")
 
 
-def harness_current_target(env: dict, timeout: float = 2.0) -> Optional[str]:
-    """The CDP ``targetId`` of the tab the daemon behind ``env`` is attached to (the harness's own
-    ``current_tab`` IPC request), or None when no daemon answers. browser_vault fills prefer this tab:
-    on a shared CDP browser the first same-origin tab can be another session's."""
-    import json
-    import socket
-
+def harness_ipc_request(env: dict, request: dict, timeout: float = 2.0) -> Optional[dict]:
+    """One request to the daemon behind ``env`` over the harness's own IPC (``browser_harness._ipc``:
+    loopback TCP plus the port file's token on Windows, the AF_UNIX socket elsewhere); its reply, or
+    None when no daemon answers."""
     token = None
     try:
         if sys.platform == "win32":  # loopback TCP + token from the port file
@@ -88,7 +87,7 @@ def harness_current_target(env: dict, timeout: float = 2.0) -> Optional[str]:
             conn.connect(str(harness_pid_file(env, ".sock").resolve()))
         with conn:
             conn.settimeout(timeout)
-            req = {"meta": "current_tab", **({"token": token} if token else {})}
+            req = {**request, **({"token": token} if token else {})}
             conn.sendall((json.dumps(req) + "\n").encode())
             data = b""
             while not data.endswith(b"\n") and len(data) < 1 << 16:
@@ -99,8 +98,26 @@ def harness_current_target(env: dict, timeout: float = 2.0) -> Optional[str]:
         reply = json.loads(data or b"{}")
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    target = reply.get("targetId") if isinstance(reply, dict) else None
+    return reply if isinstance(reply, dict) else None
+
+
+def harness_current_target(env: dict, timeout: float = 2.0) -> Optional[str]:
+    """The CDP ``targetId`` of the tab the daemon behind ``env`` is attached to (the harness's own
+    ``current_tab`` IPC request), or None when no daemon answers. browser_vault fills prefer this tab:
+    on a shared CDP browser the first same-origin tab can be another session's."""
+    target = (harness_ipc_request(env, {"meta": "current_tab"}, timeout) or {}).get("targetId")
     return target if isinstance(target, str) and target else None
+
+
+def harness_profile_dir_names(env: dict, tag: str) -> frozenset[str]:
+    """The basenames profile ``tag``'s harness runtime dir carries under ``namespace_harness_dirs``
+    (applied to ``env``): its ``p-<hash>`` leaf, or the ``hbh-<digest>`` short dir that replaces a
+    runtime dir too long for a socket. Pure: nothing is created or claimed."""
+    root = _harness_home(env)
+    base = env.get("BH_RUNTIME_DIR") or env.get("BH_TMP_DIR") or str(Path(root) / "runtime")
+    getuid = getattr(os, "getuid", lambda: 0)
+    short = hashlib.sha256(f"{getuid()}\0{base}\0{tag}".encode()).hexdigest()[:12]
+    return frozenset({f"p-{hashlib.sha256(tag.encode()).hexdigest()[:12]}", f"hbh-{short}"})
 
 
 def namespace_harness_dirs(env: dict, tag: str) -> None:

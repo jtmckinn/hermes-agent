@@ -184,16 +184,31 @@ class SpawnTag:
     spawner_create: Optional[float]
 
 
-def build_spawn_tag(purpose: str, *, project_root: Optional[Path] = None) -> str:
-    """Value for the child's ``HERMES_SPAWN`` env var, stamped by the spawner."""
-    create = _process_create_time()
+def build_spawn_tag(purpose: str, *, project_root: Optional[Path] = None, spawner_pid: Optional[int] = None) -> str:
+    """Value for the child's ``HERMES_SPAWN`` env var, stamped by the spawner. ``spawner_pid`` names
+    another live process as the one the child belongs to (a managed worker's owner); default: us."""
+    pid = os.getpid() if spawner_pid is None else int(spawner_pid)
+    create = _process_create_time(pid)
     create_part = f"{create:.3f}" if create is not None else "-"
-    return ":".join((_TAG_VERSION, install_id(project_root), purpose, str(os.getpid()), create_part))
+    return ":".join((_TAG_VERSION, install_id(project_root), purpose, str(pid), create_part))
 
 
-def spawn_env(purpose: str, *, project_root: Optional[Path] = None) -> dict[str, str]:
+def spawn_env(purpose: str, *, project_root: Optional[Path] = None,
+              spawner_pid: Optional[int] = None) -> dict[str, str]:
     """Env fragment a spawner merges into a child's environment."""
-    return {SPAWN_ENV_VAR: build_spawn_tag(purpose, project_root=project_root)}
+    return {SPAWN_ENV_VAR: build_spawn_tag(purpose, project_root=project_root, spawner_pid=spawner_pid)}
+
+
+def spawn_tag_spawner_dead(raw: object) -> Optional[bool]:
+    """Is the process a ``HERMES_SPAWN`` value names provably gone? ``None`` for a malformed tag or an
+    unprovable liveness, so a caller deciding to reap fails closed. A process that is this one is alive."""
+    tag = parse_spawn_tag(raw)
+    if tag is None:
+        return None
+    if tag.spawner_pid == os.getpid():
+        return False
+    alive = _pid_alive_matches(tag.spawner_pid, tag.spawner_create)
+    return None if alive is None else not alive
 
 
 def parse_spawn_tag(raw: object) -> Optional[SpawnTag]:
@@ -833,6 +848,68 @@ def _bind_owned_child(proc: subprocess.Popen) -> None:
     except OSError as exc:
         logger.debug("owned child %s not bound to the owned-children job: %s", proc.pid, exc)
     resume_suspended_child(proc)
+
+
+# Kill-on-close jobs of running processes :func:`own_running_process` could not put in the shared
+# owned-children job; same lifetime rule as _JOB_HANDLE: never closed, the kernel closes them when we die.
+_ADOPTED_JOB_HANDLES: list = []
+
+
+def own_running_process(pid: int, create_time: Optional[float]) -> bool:
+    """Windows: make the already-running ``pid`` (whose birth is ``create_time``) die with this
+    process however it dies, by binding it to the owned-children kill-on-close job. For a child that
+    another program started (the browser-harness CLI starts its own daemon, detached), where
+    :func:`spawn_owned` cannot bind before it runs: descendants it starts from now on stay in the
+    job, ones it started before the bind do not. A process whose job chain the shared job cannot
+    join gets a kill-on-close job of its own, held for the life of this process. ``create_time`` is
+    re-checked while our handle pins the pid, so a recycled pid is never bound. False when Windows
+    refuses (logged) or off Windows; POSIX owns through :func:`own_process_groups`."""
+    if not _IS_WINDOWS:
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    import psutil
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(0x0100 | 0x0001, False, int(pid))  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+    if not handle:
+        logger.debug("own_running_process: cannot open %s: winerror %s", pid, ctypes.get_last_error())
+        return False
+    try:
+        try:
+            if not _same_incarnation(psutil.Process(int(pid)), create_time):
+                return False  # the pid was recycled before we pinned it
+        except psutil.Error:
+            return False
+        try:
+            if kernel32.AssignProcessToJobObject(_owned_children_job(), handle):
+                return True
+            shared_error = ctypes.get_last_error()
+        except OSError as exc:
+            shared_error = exc
+        from hermes_cli.update_lock import new_kill_on_close_job
+
+        try:
+            job = new_kill_on_close_job(0x0800)  # JOB_OBJECT_LIMIT_BREAKAWAY_OK, as the shared job
+        except OSError as exc:
+            logger.debug("own_running_process: no job for %s (shared job refused: %s): %s", pid, shared_error, exc)
+            return False
+        if kernel32.AssignProcessToJobObject(job, handle):
+            with _OWNED_JOB_LOCK:
+                _ADOPTED_JOB_HANDLES.append(job)
+            return True
+        logger.debug("own_running_process: %s refused by its own job (winerror %s) and the shared one (%s)",
+                     pid, ctypes.get_last_error(), shared_error)
+        kernel32.CloseHandle(job)  # empty: closing it kills nothing
+        return False
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 # Layer 4 — POSIX owner-death supervisor

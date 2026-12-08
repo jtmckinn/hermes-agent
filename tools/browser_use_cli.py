@@ -23,11 +23,15 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
+import psutil
+
 from hermes_cli.process_identity import (
-    own_process_groups, register_child, release_process_group_once_empty, spawn_env, spawned_by_this_process)
-from hermes_constants import get_hermes_home, hermes_home_key
+    SPAWN_ENV_VAR, own_process_groups, own_running_process, parse_spawn_tag, register_child,
+    release_process_group_once_empty, spawn_env, spawn_tag_spawner_dead, spawned_by_this_process)
+from hermes_constants import get_default_hermes_root, get_hermes_home, get_process_hermes_home, hermes_home_key
 from tools.browser_harness_dirs import (
-    daemon_env, daemon_identity, harness_current_target, harness_pid_file, namespace_harness_dirs)
+    HARNESS_DIR_KEYS, daemon_env, daemon_identity, harness_current_target, harness_ipc_request,
+    harness_pid_file, harness_profile_dir_names, namespace_harness_dirs)
 from browser.lightpanda import merge_sane_path
 from utils import is_truthy_value
 
@@ -200,9 +204,18 @@ def _base_subprocess_env() -> dict:
     # The harness reuses any live daemon of a BU_NAME in its runtime dir, and that dir is per OS user:
     # every profile (served, CLI, cron) gets its own, or one drives another's attached browser (#149829).
     namespace_harness_dirs(env, hermes_home_key())
-    # A daemon the CLI starts inherits this tag; _own_harness_daemon owns only one that names us.
-    env.update(spawn_env("browser-harness-daemon"))
+    # A daemon the CLI starts inherits this tag; _own_harness_daemon owns only one that names us, and
+    # reap_orphaned_harness_daemons stops one whose named Hermes is gone.
+    env.update(_daemon_spawn_env())
     return env
+
+
+def _daemon_spawn_env() -> dict:
+    """The spawn tag a daemon the CLI starts inherits: the Hermes it belongs to. That is this process,
+    except in a managed per-turn worker: its owner, which outlives the turns the daemon serves (the
+    worker never owns it, and the orphan reaper must not stop it between turns while the owner lives)."""
+    from agent.runtime_session_store import is_worker_process  # health: allow PLC0415 -- as _own_harness_daemon: the session store pulls the agent package into every tool-module import
+    return spawn_env("browser-harness-daemon", spawner_pid=os.getppid() if is_worker_process() else None)
 
 
 def _read_browser_cfg() -> dict:
@@ -638,6 +651,9 @@ def stop_harness_daemons(home_key: Optional[str] = None) -> None:
         daemons = sorted(key for key, home in _driven_daemons.items() if home_key in (None, home))
         for key in daemons:
             _driven_daemons.pop(key, None)
+    with _daemon_tasks_cond:
+        for key in daemons:
+            _daemon_tasks.pop(key, None)  # stopped here: no task's close has anything left to stop
     _reload_daemons(daemons)
 
 
@@ -681,27 +697,42 @@ _owned_daemon_groups: dict[tuple[str, ...], int] = {}
 _owned_daemon_groups_lock = threading.Lock()
 
 
+def _is_users_harness_daemon(proc) -> bool:
+    """``proc`` (a ``psutil.Process``) is this OS user's ``python -m browser_harness.daemon``; on POSIX
+    also leading its own session, as the harness starts it. Raises ``psutil.Error`` / ``OSError`` /
+    ``ValueError`` / ``IndexError`` when that cannot be read."""
+    argv = proc.cmdline()
+    if argv[argv.index("-m") + 1] != "browser_harness.daemon":
+        return False
+    if os.name == "posix":
+        return os.getsid(proc.pid) == proc.pid and proc.uids().real == os.getuid()  # windows-footgun: ok — posix branch
+    return proc.username() == _windows_user()
+
+
+@functools.lru_cache(maxsize=1)
+def _windows_user() -> str:
+    return psutil.Process().username()
+
+
 def _own_harness_daemon(env: dict) -> Optional[bool]:
-    """Hand the daemon behind ``env``'s BU_NAME to the owner-death supervisor.
+    """Make the daemon behind ``env``'s BU_NAME die with this process, however it dies.
 
     The harness publishes its daemon pid in its runtime dir (``harness_pid_file``: JSON
     ``{"pid", "started"}`` or a bare pid). The daemon is accepted only while it is this user's live
-    ``browser_harness.daemon`` leading its own session and its spawn tag names this process, so a
-    stale or planted pid file, or a daemon another Hermes started, never reaches the supervisor.
-    Runs after every browser_exec (and while a long one runs, until the daemon is owned): a pid
-    already owned for this daemon costs one file read.
+    ``browser_harness.daemon`` (on POSIX leading its own session) and its spawn tag names this process,
+    so a stale or planted pid file, or a daemon another Hermes started, is never owned. POSIX hands its
+    process group to the owner-death supervisor; Windows binds it to this process's kill-on-close
+    owned-children job (``own_running_process``). Runs after every browser_exec (and while a long one
+    runs, until the daemon is owned): a pid already owned for this daemon costs one file read. What can
+    never be owned here is stopped by ``reap_orphaned_harness_daemons`` once its Hermes is gone.
 
-    Returns True once the daemon is owned, False when it can never be (Windows, a managed worker, a
-    daemon another Hermes started), None when there is nothing to own yet."""
-    if os.name != "posix":
-        return False  # Windows: the harness daemon is outside this process's job; nothing to register.
+    Returns True once the daemon is owned, False when it can never be (a managed worker, a daemon
+    another Hermes started, a Windows bind the kernel refused), None when there is nothing to own yet."""
     from agent.runtime_session_store import is_worker_process
     if is_worker_process():
         # A managed per-turn worker never owns it, so a killed worker does not take the browser the
         # next turn's worker drives along (its clean exit still runs the atexit browser cleanup).
         return False
-    import psutil
-
     daemon = daemon_identity(env)
     pid = _published_daemon_pid(env)
     if pid is None:
@@ -712,15 +743,22 @@ def _own_harness_daemon(env: dict) -> Optional[bool]:
             if _owned_daemon_groups.get(daemon) == pid:
                 return True
         proc = psutil.Process(pid)
-        argv = proc.cmdline()
-        if (os.getsid(pid) != pid or proc.uids().real != os.getuid()  # windows-footgun: ok — posix-only, returned above
-                or argv[argv.index("-m") + 1] != "browser_harness.daemon"):
+        if not _is_users_harness_daemon(proc):
             return None
         if not spawned_by_this_process(pid):
             return False  # another Hermes on the same BU_NAME started it: that Hermes owns it
+        birth = proc.create_time()
     except (OSError, ValueError, IndexError, psutil.Error) as exc:
         logger.debug("browser_exec: no harness daemon to supervise for %s: %s", daemon[-1], exc)
         return None
+    if os.name != "posix":
+        if not own_running_process(pid, birth):
+            logger.debug("browser_exec: harness daemon %s not bound to this process's job", pid)
+            return False
+        with _owned_daemon_groups_lock:
+            _owned_daemon_groups[daemon] = pid
+        register_child(pid, "browser-harness-daemon")
+        return True
     with _owned_daemon_groups_lock:
         replaced = _owned_daemon_groups.get(daemon)
         _owned_daemon_groups[daemon] = pid
@@ -729,6 +767,207 @@ def _own_harness_daemon(env: dict) -> Optional[bool]:
     if replaced is not None:
         release_process_group_once_empty(replaced, timeout=0)  # the daemon it replaced; a survivor stays covered
     return True
+
+
+# ── Task-scoped daemon lifetime ──────────────────────────────────────────────────────────────────────
+# A daemon outlives every browser_exec call, but it serves the task(s) that drove it: a subagent's
+# named session is dead once that subagent closes, and leaving its daemon (and its dedicated tab in a
+# shared browser) up until this whole process exits is how a long-lived gateway accumulated one
+# daemon per subagent session. The agent's close stops the daemons no other live task still drives.
+_daemon_tasks: dict[tuple[str, ...], set[str]] = {}  # daemon identity -> task ids that drove it
+_daemon_calls: dict[tuple[str, ...], int] = {}  # daemon identity -> browser_exec calls running on it
+_daemons_stopping: set[tuple[str, ...]] = set()  # identities a task-end stop is tearing down
+_daemon_tasks_cond = threading.Condition(threading.Lock())
+
+
+@contextlib.contextmanager
+def _driving_daemon(daemon: tuple[str, ...], task_id: Optional[str]):
+    """Mark one browser_exec call on ``daemon`` for ``task_id``; waits out a task-end stop of the same
+    daemon first, so a call never lands on a daemon that is being torn down."""
+    with _daemon_tasks_cond:
+        _daemon_tasks_cond.wait_for(lambda: daemon not in _daemons_stopping, timeout=30)
+        _daemon_tasks.setdefault(daemon, set()).add(task_id or "default")
+        _daemon_calls[daemon] = _daemon_calls.get(daemon, 0) + 1
+    try:
+        yield
+    finally:
+        with _daemon_tasks_cond:
+            left = _daemon_calls.get(daemon, 1) - 1
+            if left > 0:
+                _daemon_calls[daemon] = left
+            else:
+                _daemon_calls.pop(daemon, None)
+
+
+def stop_task_harness_daemons(task_ids) -> int:
+    """Stop the harness daemons only the closed tasks ``task_ids`` drove (through the harness's own
+    identity-checked ``--reload``, which also closes the daemon's dedicated tab); a daemon another live
+    task still drives, or one a call is running on, stays. Returns how many were stopped."""
+    closed = {task or "default" for task in task_ids}
+    with _daemon_tasks_cond:
+        stop = []
+        for daemon, tasks in list(_daemon_tasks.items()):
+            if not tasks & closed:
+                continue
+            tasks -= closed
+            if tasks or _daemon_calls.get(daemon):
+                continue
+            _daemon_tasks.pop(daemon, None)
+            stop.append(daemon)
+        _daemons_stopping.update(stop)
+    if not stop:
+        return 0
+    try:
+        with _driven_daemons_lock:
+            for daemon in stop:
+                _driven_daemons.pop(daemon, None)
+        _reload_daemons(stop)
+        logger.debug("browser_exec: stopped %d harness daemon(s) of closed task(s) %s", len(stop), sorted(closed))
+    finally:
+        with _daemon_tasks_cond:
+            _daemons_stopping.difference_update(stop)
+            _daemon_tasks_cond.notify_all()
+    return len(stop)
+
+
+# ── Orphan reaper ────────────────────────────────────────────────────────────────────────────────────
+# Seconds a reaped daemon gets to finish the harness's own shutdown (close its dedicated tab, stop a
+# cloud browser) before its process tree is killed.
+_ORPHAN_SHUTDOWN_GRACE_S = 10.0
+
+
+def _harness_reap_dir_names(homes) -> frozenset[str]:
+    """Runtime-dir basenames of every profile home of this install, every home this process drove a
+    daemon for, and ``homes`` (``harness_profile_dir_names``): the reaper's scope, as the Chromium reaper
+    keeps to the profiles it serves."""
+    keys = {hermes_home_key(get_process_hermes_home()), hermes_home_key()}
+    keys.update(hermes_home_key(home) for home in homes)
+    with _driven_daemons_lock:
+        keys.update(_driven_daemons.values())
+    root = get_default_hermes_root()
+    keys.add(hermes_home_key(root))
+    with contextlib.suppress(OSError):
+        keys.update(hermes_home_key(entry) for entry in (root / "profiles").iterdir() if entry.is_dir())
+    # Only what names the harness home and base runtime dir (``namespace_harness_dirs``' inputs).
+    env = {key: os.environ[key] for key in ("BH_HOME", "BROWSER_HARNESS_HOME", "XDG_CONFIG_HOME", "HOME",
+                                            "BH_RUNTIME_DIR", "BH_TMP_DIR") if key in os.environ}
+    names: set[str] = set()
+    for key in keys:
+        names |= harness_profile_dir_names(env, key)
+    return frozenset(names)
+
+
+def _orphaned_harness_daemons(homes=()) -> list:
+    """``(process, daemon env)`` for every live harness daemon of this OS user, in a profile in scope
+    (``_harness_reap_dir_names``), whose spawn tag names a Hermes that is provably gone. Untagged,
+    unreadable, out-of-scope and live-owned daemons, and any this process is driving right now, are
+    never returned: a reaper fails closed."""
+    names = _harness_reap_dir_names(homes)
+    with _daemon_tasks_cond:
+        in_use = set(_daemon_calls)
+    found = []
+    for proc in psutil.process_iter(["name"]):
+        try:
+            if "python" not in (proc.info.get("name") or "").lower() or not _is_users_harness_daemon(proc):
+                continue
+            environ = proc.environ()
+        except (OSError, ValueError, IndexError, psutil.Error):
+            continue
+        tag = parse_spawn_tag(environ.get(SPAWN_ENV_VAR))
+        runtime = environ.get("BH_RUNTIME_DIR") or ""
+        if tag is None or tag.purpose != "browser-harness-daemon" or Path(runtime).name not in names:
+            continue
+        env = {key: environ[key] for key in (*HARNESS_DIR_KEYS, "BU_NAME") if key in environ}
+        if daemon_identity(env) in in_use or spawn_tag_spawner_dead(environ.get(SPAWN_ENV_VAR)) is not True:
+            continue
+        found.append((proc, env))
+    # One daemon can be two processes: a Windows venv's python.exe is a redirector that runs the real
+    # interpreter as its child with the same argv and environment. Stopping the outermost stops both.
+    by_pid = {proc.pid: daemon_identity(env) for proc, env in found}
+    roots = []
+    for proc, env in found:
+        try:
+            parent = proc.ppid()
+        except psutil.Error:
+            parent = None
+        if by_pid.get(parent) != daemon_identity(env):
+            roots.append((proc, env))
+    return roots
+
+
+def _kill_daemon_tree(proc) -> None:
+    """Kill the daemon and every descendant (the shutdown request did not end it in time)."""
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            if os.getpgid(proc.pid) == proc.pid:  # it leads its own group (the harness's start_new_session)
+                os.killpg(proc.pid, signal.SIGKILL)  # windows-footgun: ok — POSIX branch
+                return
+    try:
+        family = [*proc.children(recursive=True), proc]
+    except psutil.Error:
+        family = [proc]
+    for member in family:
+        with contextlib.suppress(psutil.Error):
+            member.kill()
+
+
+def _daemon_gone(proc, timeout: float) -> bool:
+    """Wait up to ``timeout`` s for ``proc`` to end; a POSIX zombie counts as ended (its parent, not us,
+    reaps it). Windows has no zombies, and its psutil status() read can hold the GIL for minutes (#142085)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if not proc.is_running() or (os.name != "nt" and proc.status() == psutil.STATUS_ZOMBIE):
+                return True
+        except psutil.Error:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def _stop_orphaned_daemon(proc, env: dict) -> bool:
+    """Stop one orphaned daemon: the harness's own shutdown request first (it closes the daemon's
+    dedicated tab and stops a cloud browser it holds), its process tree killed if it is still there
+    after ``_ORPHAN_SHUTDOWN_GRACE_S``; then the endpoint files that still name it are removed. True
+    once it is gone."""
+    try:  # the process and a redirector's interpreter child: the published pid may be either
+        family = {proc.pid, *(child.pid for child in proc.children(recursive=True))}
+    except psutil.Error:
+        family = {proc.pid}
+    answered = harness_ipc_request(env, {"meta": "shutdown"}, timeout=5.0) is not None
+    if not _daemon_gone(proc, _ORPHAN_SHUTDOWN_GRACE_S if answered else 0):  # unanswered: nothing will end it
+        _kill_daemon_tree(proc)
+        if not _daemon_gone(proc, 5.0):
+            return False
+    if _published_daemon_pid(env) in family:  # a hard kill leaves its records; a clean exit removed them
+        for suffix in (".pid", ".port", ".sock"):
+            with contextlib.suppress(OSError):
+                harness_pid_file(env, suffix).unlink()
+    return True
+
+
+def reap_orphaned_harness_daemons(homes=()) -> int:
+    """Stop browser-harness daemons whose Hermes is gone (gateway boot, the janitor's orphan pass and
+    every clean exit, via ``browser.session_lifecycle.reap_orphaned_browser_sessions``); returns how
+    many. A daemon dies with the Hermes that owns it (``_own_harness_daemon``); this sweeps the ones that
+    could not be owned (a managed worker's, after its owner died; a refused Windows bind) and the
+    ones an older Hermes left. Proof before any stop: this user's ``browser_harness.daemon``, a profile
+    in scope, and a spawn tag whose Hermes is provably dead."""
+    try:
+        orphans = _orphaned_harness_daemons(homes)
+    except Exception as exc:  # health: allow BLE001 -- the Chromium/lightpanda reapers after this one still run
+        logger.debug("harness daemon orphan scan failed: %s", exc)
+        return 0
+    reaped = 0
+    for proc, env in orphans:
+        try:
+            if _stop_orphaned_daemon(proc, env):
+                reaped += 1
+                logger.info("Reaped orphaned browser-harness daemon %s (session %s)", proc.pid, env.get("BU_NAME", "default"))
+        except Exception as exc:  # health: allow BLE001 -- one daemon's failure must not stop the sweep
+            logger.debug("orphan reap of harness daemon %s failed: %s", getattr(proc, "pid", "?"), exc)
+    return reaped
 
 
 def _route_exec(env: dict, session: str, task_id: Optional[str], local: bool, local_sidecar: bool,
@@ -848,26 +1087,29 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
     def dispatch() -> dict[str, Any]:
         _attach_vault_supervisor(env, task_id)
-        with _driven_daemons_lock:
-            daemon = daemon_identity(env)
-            _driven_daemons[daemon] = hermes_home_key()
-        # The first call starts the daemon and may run long (navigation, user code): own it as soon as
-        # it publishes its pid, so a Hermes killed mid-call takes it along (the call's end owns it too).
-        from agent.periodic_scheduler import schedule
-        owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
-        try:
-            return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
-        except subprocess.TimeoutExpired:
-            return {"error_result": tool_error(
-                f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
-                f"with a larger timeout_s (max {_MAX_TIMEOUT_S}), or split the work into several calls that "
-                "append to workspace files — anything already written to the workspace is preserved."
-            )}
-        except OSError as e:
-            return {"error_result": tool_error(f"Failed to launch browser-use CLI: {e}")}
-        finally:
-            owning.cancel(wait=5)  # an in-flight check finishes before the post-call one runs
-            _record_driven_tab(env, task_id)  # only a call that ran: the supervisor is this call's browser's
+        daemon = daemon_identity(env)
+        # The call counts against the daemon until it returns, so closing another task that shares it
+        # never stops it mid-call; the task id makes this task's own close stop it (stop_task_harness_daemons).
+        with _driving_daemon(daemon, task_id):
+            with _driven_daemons_lock:
+                _driven_daemons[daemon] = hermes_home_key()
+            # The first call starts the daemon and may run long (navigation, user code): own it as soon as
+            # it publishes its pid, so a Hermes killed mid-call takes it along (the call's end owns it too).
+            from agent.periodic_scheduler import schedule
+            owning = schedule(lambda: _own_harness_daemon_until_owned(env), _OWN_DURING_CALL_S)
+            try:
+                return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
+            except subprocess.TimeoutExpired:
+                return {"error_result": tool_error(
+                    f"browser-use exec timed out after {timeout}s. The daemon may still be working; retry "
+                    f"with a larger timeout_s (max {_MAX_TIMEOUT_S}), or split the work into several calls that "
+                    "append to workspace files — anything already written to the workspace is preserved."
+                )}
+            except OSError as e:
+                return {"error_result": tool_error(f"Failed to launch browser-use CLI: {e}")}
+            finally:
+                owning.cancel(wait=5)  # an in-flight check finishes before the post-call one runs
+                _record_driven_tab(env, task_id)  # only a call that ran: the supervisor is this call's browser's
 
     if bot_desktop_browser:
         from browser.session import run_fenced
