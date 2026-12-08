@@ -306,6 +306,10 @@ _PIPE_TO_INTERPRETER = re.compile(
 _BINARY_SNIFF_BYTES = 4096
 
 _ReadRemoteScriptFn = Callable[[str], Optional[str]]
+# Batched "which of these paths can I read as a regular file?" answer for one remote backend:
+# ``{path_str: readable}``, or None when the backend cannot answer the batch. See
+# ``_RemoteExistenceProbe``.
+_ProbeRemoteScriptsFn = Callable[[list[str]], Optional[dict[str, bool]]]
 
 # Wrappers that hand execution to their argument tail: the real command sits further right, so a
 # first-token-only guard would let `sudo bash ~/restart.sh` / `sudo launchctl submit ...` walk past.
@@ -561,6 +565,86 @@ class _LifecycleScanBudget:
             return False
         self.remote_reads_remaining -= 1
         return True
+
+
+# One probe is a backend command, so a batch is bounded by count AND bytes: a generated script can
+# name thousands of candidates and every backend has an argv/command-length limit.
+_MAX_LIFECYCLE_PROBE_BATCH_PATHS = 128
+_MAX_LIFECYCLE_PROBE_BATCH_BYTES = 32 * 1024
+
+
+def _take_probe_batch(pending: list[str]) -> tuple[list[str], list[str]]:
+    """Split the head of *pending* into one probe batch within both size caps."""
+    used = 0
+    count = 0
+    for index, candidate in enumerate(pending):
+        used += len(candidate) + 3
+        if count and (count >= _MAX_LIFECYCLE_PROBE_BATCH_PATHS or used > _MAX_LIFECYCLE_PROBE_BATCH_BYTES):
+            return pending[:index], pending[index:]
+        count += 1
+    return pending, []
+
+
+class _RemoteExistenceProbe:
+    """Asks one remote backend, once per batch, which candidate paths it could read as a file.
+
+    Why this exists: every referenced-script candidate costs the walk one ``read_remote_script``
+    roundtrip, and a large script mentions far more path-shaped tokens in command position than
+    ``_MAX_LIFECYCLE_SCAN_REMOTE_READS`` allows — a 60 KB policy gate produced 68 candidates of
+    which 64 existed nowhere. On a remote backend the walk spent its entire budget proving that
+    absent files are absent, then failed closed on an innocent command. The probe collapses that
+    population into one charged roundtrip per batch instead of one per path.
+
+    ``False`` is answered only where a content read would have failed anyway: the backend reports
+    the path is not a regular file, so ``head -c N < path`` could not have returned script text —
+    missing, unreadable and non-regular candidates all land here, which is exactly how the per-path
+    read already treats them. An unknown answer costs a roundtrip and never skips a script, so the
+    probe cannot weaken the fail-closed walk; it can only stop paying for nothing.
+    """
+
+    __slots__ = ("_probe", "answers", "disabled")
+
+    def __init__(self, probe: _ProbeRemoteScriptsFn) -> None:
+        self._probe = probe
+        # None = asked and unanswered (treated as unknown: pay the per-path read).
+        self.answers: dict[str, Optional[bool]] = {}
+        self.disabled = False
+
+    def readable(self, path_str: str) -> Optional[bool]:
+        """True/False once this scan has an answer for *path_str*; None while it has none."""
+        return self.answers.get(path_str)
+
+    def fill(self, path_strings: list[str], budget: _LifecycleScanBudget) -> None:
+        """Answer as many of *path_strings* as possible, charging one remote read per batch.
+
+        Never raises: a guard failure is worse than either verdict (#76762), so an unexpected probe
+        result disables the probe and the walk reverts to the per-path read it has always used.
+        """
+        if self.disabled:
+            return
+        pending = [candidate for candidate in path_strings if candidate not in self.answers]
+        if len(pending) < 2:
+            # One question costs the same roundtrip as just reading that file: batching a single
+            # path would make a narrow deep walk strictly more expensive than not probing at all.
+            return
+        while pending:
+            batch, pending = _take_probe_batch(pending)
+            if not budget.charge_remote_read():
+                # Not even the question fits the budget: leave the answers unknown so the per-path
+                # charge below fails closed with the budget refusal, exactly as before.
+                return
+            try:
+                answers = self._probe(list(batch))
+            except Exception:
+                logger.debug("lifecycle guard remote existence probe failed", exc_info=True)
+                self.disabled = True
+                return
+            if not isinstance(answers, dict):
+                self.disabled = True
+                return
+            for path_str in batch:
+                answer = answers.get(path_str)
+                self.answers[path_str] = answer if isinstance(answer, bool) else None
 
 
 def _capped_read_limit(max_bytes: Optional[int]) -> int:
@@ -1428,11 +1512,52 @@ def _scan_written_bodies(
     return len(bodies) > 1 and recurse("".join(bodies), cwd, executed)
 
 
+def _read_remote_candidate(
+    script_path: Path, candidates: list[tuple[Path, bool]], probe: Optional[_RemoteExistenceProbe],
+    budget: _LifecycleScanBudget, read_remote_script: _ReadRemoteScriptFn, *,
+    executed: bool, depth: int,
+) -> tuple[Optional[str], Optional[str]]:
+    """Read one referenced path from the backend, spending as few roundtrips as the walk can afford.
+
+    Returns ``(text, frame_action)``. ``text`` is the script content, or None when there is nothing
+    to read — which the caller already treats as "nothing to scan". ``frame_action`` is set only
+    when the caller must change the frame: ``"block"`` (an EXECUTED script could not be scanned;
+    ``budget.refusal`` says why) and ``"stop"`` (the read budget is gone and the rest of this frame
+    is mere mentions, exactly the pre-existing ``break``).
+
+    Existence is asked in batches rather than paid for per path: a large script names far more
+    absent paths than the remote-read ceiling, and a roundtrip is the expensive part (see
+    ``_RemoteExistenceProbe``). ``fill`` is idempotent per path, so asking once per candidate costs
+    nothing after the frame's first answer.
+    """
+    path_str = str(script_path)
+    if probe is not None:
+        probe.fill([str(path) for path, _ in candidates if not _on_cloud_path(path)], budget)
+        if probe.readable(path_str) is False:
+            return None, None  # the backend has nothing readable here: the verdict an empty read gives
+    if not budget.charge_remote_read():
+        _budget_exhausted(budget, "remote reads", depth)
+        return None, ("block" if executed else "stop")
+    text, unsafe = _sanitize_remote_script_text(
+        read_remote_script(path_str), max_bytes=budget.bytes_remaining,
+    )
+    if unsafe:
+        if not executed:
+            return None, None
+        _refuse_unreadable(
+            budget, script_path,
+            f"`{path_str}` read from the backend exceeds the scan cap "
+            f"({_MAX_REFERENCED_SCRIPT_BYTES} bytes) or the remaining walk budget",
+        )
+        return None, "block"
+    return text, None
+
+
 def _contains_unsafe_gateway_action(
     command: str, *, cwd: Optional[str], depth: int, visited: set[Path], budget: _LifecycleScanBudget,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None, executed: bool = True,
     written: Optional[dict[Path, list[str]]] = None, charge: bool = True,
-    gateway_pid: Optional[int] = None,
+    gateway_pid: Optional[int] = None, probe: Optional[_RemoteExistenceProbe] = None,
 ) -> bool:
     """``executed=False`` means *command* is the content of a file that is only MENTIONED in inert
     (masked) text: it is still scanned for a literal lifecycle command, but "could not scan" (budget,
@@ -1441,7 +1566,9 @@ def _contains_unsafe_gateway_action(
     *written* maps paths to the heredoc bodies written to them anywhere in the walk so far. It is
     shared by every depth so a nested ``sh -c 'bash P'`` / ``systemd-run bash -c P`` payload still
     resolves P to the body its parent wrote. ``charge=False`` is only for such a body: it is a
-    substring of text already charged, so its first scan is free and any repeat is charged."""
+    substring of text already charged, so its first scan is free and any repeat is charged.
+    *probe* is this scan's shared remote-existence cache (see ``_RemoteExistenceProbe``); it is
+    consulted only after a local read misses, and only for paths the walk has not read."""
     # Charge BEFORE _direct_lifecycle_scan: every scan in it tokenizes with shlex.
     if not budget.charge_text(command, written_body=not charge):
         return _budget_exhausted(budget, "text", depth) if executed else False
@@ -1452,7 +1579,7 @@ def _contains_unsafe_gateway_action(
         return _contains_unsafe_gateway_action(
             text, cwd=cwd, depth=depth + 1, visited=visited, budget=budget,
             read_remote_script=read_remote_script, executed=executed, written=written,
-            charge=charge, gateway_pid=gateway_pid,
+            charge=charge, gateway_pid=gateway_pid, probe=probe,
         )
 
     if _direct_lifecycle_scan(command) or (
@@ -1482,7 +1609,8 @@ def _contains_unsafe_gateway_action(
     # `/x/restart.sh` to os.system() executes it. Only the fail-closed verdicts (cloud placeholder,
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
-    for script_path, candidate_executed in _walk_candidates(command, walk_command, cwd, executed):
+    candidates = _walk_candidates(command, walk_command, cwd, executed)
+    for script_path, candidate_executed in candidates:
         if _scan_written_bodies(written.pop(_resolve_lenient(script_path), []), recurse, cwd, candidate_executed):
             return True
         # Do not touch a FileProvider path even to discover whether the file is hydrated.
@@ -1511,22 +1639,16 @@ def _contains_unsafe_gateway_action(
             continue
         if script_text is None and read_remote_script is not None:
             # Local path missing; the remote backend's output crosses the same trust boundary as a
-            # local read — sanitize identically (binary skip + size fail-closed).
-            if not budget.charge_remote_read():
-                if candidate_executed:
-                    return _budget_exhausted(budget, "remote reads", depth)
-                break
-            script_text, unsafe = _sanitize_remote_script_text(
-                read_remote_script(str(script_path)), max_bytes=budget.bytes_remaining
+            # local read — sanitize identically (binary skip + size fail-closed) — and its existence
+            # is answered in batches, not one roundtrip per path.
+            script_text, frame_action = _read_remote_candidate(
+                script_path, candidates, probe, budget, read_remote_script,
+                executed=candidate_executed, depth=depth,
             )
-            if unsafe:
-                if candidate_executed:
-                    return _refuse_unreadable(
-                        budget, script_path,
-                        f"`{script_path}` read from the backend exceeds the scan cap "
-                        f"({_MAX_REFERENCED_SCRIPT_BYTES} bytes) or the remaining walk budget",
-                    )
-                continue
+            if frame_action is not None:
+                if frame_action == "block":
+                    return True
+                break
         if not script_text:
             continue
         # Relative references inside a script resolve against that script's directory, not the cwd.
@@ -1538,12 +1660,15 @@ def _contains_unsafe_gateway_action(
 def scan_gateway_lifecycle(
     command: str, *, cwd: Optional[str] = None,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+    probe_remote_scripts: Optional[_ProbeRemoteScriptsFn] = None,
     gateway_pid: Optional[int] = None,
 ) -> tuple[bool, Optional[str]]:
     """``(unsafe, refusal)``: *refusal* names a non-lifecycle reason the walk failed closed (budget,
     size, device, live SQLite, cloud) so callers can tell the model; ``None`` when the verdict is a
     real lifecycle command or the command is allowed. *gateway_pid* additionally refuses executed
     literal-PID kills of that process; pass it only when the command runs in this PID namespace.
+    *probe_remote_scripts* is the batched existence seam of a remote backend (see
+    ``_RemoteExistenceProbe``); without it every referenced path costs its own read.
 
     Total by construction: never raises. Direct scans are pure string ops; the referenced-script
     walk (filesystem, remote backends, shlex on decoded bytes) is best-effort defense-in-depth — an
@@ -1555,10 +1680,11 @@ def scan_gateway_lifecycle(
     verdict.
     """
     budget = _LifecycleScanBudget()
+    probe = _RemoteExistenceProbe(probe_remote_scripts) if probe_remote_scripts is not None else None
     try:
         unsafe = _contains_unsafe_gateway_action(
             command, cwd=cwd, depth=0, visited=set(), budget=budget,
-            read_remote_script=read_remote_script, gateway_pid=gateway_pid,
+            read_remote_script=read_remote_script, gateway_pid=gateway_pid, probe=probe,
         )
         return unsafe, budget.refusal if unsafe else None
     except Exception:
@@ -1580,10 +1706,14 @@ def scan_gateway_lifecycle(
 def contains_gateway_lifecycle_command_or_referenced_script(
     command: str, *, cwd: Optional[str] = None,
     read_remote_script: Optional[_ReadRemoteScriptFn] = None,
+    probe_remote_scripts: Optional[_ProbeRemoteScriptsFn] = None,
 ) -> bool:
     """Detect lifecycle/submit commands, including bounded nested scripts (see
     ``scan_gateway_lifecycle`` for the contract)."""
-    return scan_gateway_lifecycle(command, cwd=cwd, read_remote_script=read_remote_script)[0]
+    return scan_gateway_lifecycle(
+        command, cwd=cwd, read_remote_script=read_remote_script,
+        probe_remote_scripts=probe_remote_scripts,
+    )[0]
 
 
 def check_gateway_lifecycle(prompt: Optional[str], script: Optional[str] = None) -> None:

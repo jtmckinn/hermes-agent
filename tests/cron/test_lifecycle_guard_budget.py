@@ -127,6 +127,156 @@ def test_cumulative_text_budget_bounds_recursive_scan(monkeypatch, tmp_path):
 
 
 
+# --- batched remote existence probe ----------------------------------------
+# A referenced-script candidate costs a full backend roundtrip, and a large script MENTIONS far
+# more path-shaped tokens than the remote-read ceiling, so the walk used to spend its whole budget
+# proving absent files are absent and fail an innocent command closed. The probe answers that whole
+# population in one roundtrip per batch; these tests pin that it may only ever skip what a read
+# could not have opened anyway.
+
+
+def _mentions(count: int) -> str:
+    return " && ".join(f"/remote/absent{index}.sh" for index in range(count))
+
+
+def test_probe_answers_absent_mentions_instead_of_reading_each_one(monkeypatch):
+    monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_SCAN_REMOTE_READS", 4)
+    command = _mentions(10)
+    probes: list[list[str]] = []
+    reads: list[str] = []
+
+    def remote(path: str) -> str:
+        reads.append(path)
+        return ""
+
+    def probe(paths: list[str]) -> dict[str, bool]:
+        probes.append(list(paths))
+        return dict.fromkeys(paths, False)
+
+    # Same ceiling, same absent population: without the probe the walk still fails closed, so the
+    # probe is the fix and the ceiling stays the containment it was.
+    assert guard(command, read_remote_script=remote) is True
+    assert len(reads) == 4  # four roundtrips bought four known-nothing answers
+    reads.clear()
+
+    assert guard(command, read_remote_script=remote, probe_remote_scripts=probe) is False
+    assert reads == []
+    assert [len(batch) for batch in probes] == [10]
+
+
+def test_probe_yes_paths_are_still_read_and_scanned(monkeypatch):
+    monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_SCAN_REMOTE_READS", 4)
+    reads: list[str] = []
+
+    def remote(path: str) -> str:
+        reads.append(path)
+        return "hermes gateway restart\n"
+
+    def probe(paths: list[str]) -> dict[str, bool]:
+        return dict.fromkeys(paths, True)
+
+    blocked = guard(
+        "/remote/a.sh && /remote/b.sh", read_remote_script=remote, probe_remote_scripts=probe,
+    )
+    assert blocked is True
+    assert reads == ["/remote/a.sh"]
+
+
+def test_probe_without_an_answer_falls_back_to_per_path_reads(monkeypatch):
+    monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_SCAN_REMOTE_READS", 2)
+    reads: list[str] = []
+
+    def remote(path: str) -> str:
+        reads.append(path)
+        return ""
+
+    # A backend that cannot answer (no `test`, transport error) is not a backend that says "absent".
+    # The question itself was still a roundtrip, so it is charged: one probe + one read, then the
+    # ceiling fails closed exactly as it did before the probe existed.
+    assert guard(_mentions(4), read_remote_script=remote, probe_remote_scripts=lambda p: None) is True
+    assert reads == ["/remote/absent0.sh"]
+    reads.clear()
+    # An answer dict missing some paths leaves exactly those unknown, and unknown costs a read.
+    assert guard(_mentions(2), read_remote_script=remote,
+                 probe_remote_scripts=lambda paths: {paths[0]: False}) is False
+    assert reads == ["/remote/absent1.sh"]
+
+
+def test_probe_exception_never_breaks_the_guard(monkeypatch):
+    monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_SCAN_REMOTE_READS", 8)
+    reads: list[str] = []
+
+    def remote(path: str) -> str:
+        reads.append(path)
+        return ""
+
+    def exploding_probe(paths: list[str]) -> dict[str, bool]:
+        raise RuntimeError("backend went away")
+
+    # Totality (#76762): a probe that raises is a roundtrip lost, not a verdict and not an exception.
+    assert guard(_mentions(3), read_remote_script=remote, probe_remote_scripts=exploding_probe) is False
+    assert len(reads) == 3  # disabled after the first failed question: the pre-probe walk
+
+
+def test_probe_batch_caps_charge_one_remote_read_per_roundtrip(monkeypatch):
+    monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_SCAN_REMOTE_READS", 8)
+    monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_PROBE_BATCH_PATHS", 3)
+    batches: list[int] = []
+
+    def probe(paths: list[str]) -> dict[str, bool]:
+        batches.append(len(paths))
+        return dict.fromkeys(paths, False)
+
+    assert guard(_mentions(7), read_remote_script=lambda path: "", probe_remote_scripts=probe) is False
+    assert batches == [3, 3, 1]
+
+
+def test_single_candidate_is_probed_no_more_expensively_than_reading_it(monkeypatch):
+    calls: list[list[str]] = []
+
+    def probe(paths: list[str]) -> dict[str, bool]:
+        calls.append(list(paths))
+        return dict.fromkeys(paths, False)
+
+    assert guard("/remote/lonely.sh", read_remote_script=lambda path: "", probe_remote_scripts=probe) is False
+    assert calls == []
+
+
+def test_locally_readable_script_is_never_read_through_the_backend(tmp_path):
+    script = tmp_path / "ok.sh"
+    script.write_text("echo ok\n", encoding="utf-8")
+    probes: list[list[str]] = []
+    reads: list[str] = []
+
+    def probe(paths: list[str]) -> dict[str, bool]:
+        probes.append(list(paths))
+        return dict.fromkeys(paths, False)
+
+    def remote(path: str) -> str:
+        reads.append(path)
+        return ""
+
+    command = f"bash {shlex.quote(str(script))} && /remote/other.sh"
+    assert guard(command, read_remote_script=remote, probe_remote_scripts=probe) is False
+    assert reads == []  # the local script was read at home; the absent mention was answered, not read
+    assert probes and "/remote/other.sh" in probes[0]
+
+
+def test_probe_exhaustion_still_fails_closed(monkeypatch):
+    monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_SCAN_REMOTE_READS", 1)
+    monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_PROBE_BATCH_PATHS", 2)
+    asked: list[int] = []
+
+    def probe(paths: list[str]) -> dict[str, bool]:
+        asked.append(len(paths))
+        return dict.fromkeys(paths, False)
+
+    # Ten mentions in batches of two: the first batch fits, the second cannot be paid for, and the
+    # unpaid path then fails closed exactly like an unreadable script.
+    assert guard(_mentions(10), read_remote_script=lambda path: "", probe_remote_scripts=probe) is True
+    assert asked == [2]
+
+
 def test_remote_script_sanitizer_honours_remaining_budget():
     text, unsafe = lifecycle_guard._sanitize_remote_script_text(
         "echo ok\n", max_bytes=4
