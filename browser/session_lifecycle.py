@@ -253,19 +253,22 @@ def emergency_cleanup_all_sessions() -> None:
 
 
 def reap_orphaned_browser_sessions() -> int:
-    """Stop Chromium / ``lightpanda serve`` processes whose owning Hermes process is gone (Chromium: in every
-    profile this process serves, incl. each live session's owning home)."""
+    """Stop Chromium / ``lightpanda serve`` / browser-harness daemon processes whose owning Hermes process is
+    gone (Chromium and harness daemons: in every profile this process serves, incl. each live session's
+    owning home). Harness daemons go first: each closes its tab in a browser that may be reaped next."""
     from browser.launcher import reap_orphaned_browsers
     from browser.lightpanda import reap_orphaned_lightpanda
+    from tools.browser_use_cli import reap_orphaned_harness_daemons  # health: allow PLC0415 -- the browser tool module registers its tools on import; teardown loads it only when it runs
     bs = _bs()
     with bs._cleanup_lock:
         session_homes = list(bs._session_owner_homes.values())
     reaped = 0
-    for name, reap in (("lightpanda", reap_orphaned_lightpanda),
+    for name, reap in (("browser-harness daemon", lambda: reap_orphaned_harness_daemons(session_homes)),
+                       ("lightpanda", reap_orphaned_lightpanda),
                        ("chromium", lambda: reap_orphaned_browsers(session_homes))):
         try:
             reaped += reap()
-        except OSError as exc:
+        except Exception as exc:  # health: allow BLE001 -- one reaper's failure must not skip the next class
             logger.debug("orphan reap (%s) failed: %s", name, exc)
     if reaped:
         logger.info("Reaped %d orphaned browser process(es) from previous run(s)", reaped)

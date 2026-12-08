@@ -5,6 +5,7 @@
 """
 import functools
 import logging
+import sys
 import threading
 import time
 from contextlib import suppress
@@ -208,8 +209,16 @@ class ClientLifecycleMixin:
                 if owner and owner != task_id:
                     clear_file_ops_cache(owner)
 
+        def stop_harness_daemons() -> None:
+            # A browser_exec daemon outlives its calls but not its task: a closed subagent's named
+            # session must not keep a daemon (and its tab) up for the rest of a long-lived gateway.
+            # Only daemons no other live task still drives stop; a lazy import keeps it free when unused.
+            if "tools.browser_use_cli" in sys.modules:
+                from tools.browser_use_cli import stop_task_harness_daemons
+                stop_task_harness_daemons({task_id, *getattr(self, "_process_owner_task_ids", ())})
+
         for step in (kill_processes, lambda: cleanup_vm(task_id), lambda: cleanup_browser(task_id),
-                     release_computer_use, forget_file_state):
+                     stop_harness_daemons, release_computer_use, forget_file_state):
             _quietly(step)
 
     def _client_log_context(self) -> str:
