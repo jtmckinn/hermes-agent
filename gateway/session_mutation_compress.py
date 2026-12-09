@@ -1,5 +1,6 @@
 """Summary preparation has no canonical store; publication owns the only write."""
 import asyncio
+from contextlib import contextmanager
 import json
 import logging
 from pathlib import Path
@@ -72,7 +73,8 @@ async def prepare_compress(authority, live, payload, prepared):
     owner = SimpleNamespace(context_compressor=None, platform=_platform(live.source), _gateway_session_key=live.route)
 
     def summarize():
-        with policy_scope(policy, authority=authority):
+        with _conversation_scope(resident, store, snapshot['target'], live.route, owner.platform), \
+                policy_scope(policy, authority=authority):
             from agent.conversation_compression import _pre_compress_memory_context
             memory_context = _pre_compress_memory_context(resident, head, False) if resident is not None else ''
             engine = _plugin_engine(authority, policy, config, model, runtime, resident, snapshot['target'], owner)
@@ -214,6 +216,39 @@ def _plugin_engine(authority, policy, config, model, runtime, resident, target, 
 def _platform(source):
     platform = getattr(source, 'platform', None)
     return getattr(platform, 'value', platform) or 'cli'
+
+
+@contextmanager
+def _conversation_scope(resident, store, target, route, platform):
+    """Publish, around the summary call, the conversation tag and routing scope this session's own
+    turns publish (``turn_facade``). No turn surrounds a ``session.mutate`` compression and
+    ``asyncio.to_thread`` copies the caller's empty context, so the summarizer's request otherwise
+    carries neither (no usage tag, no ``session_affinity_header``), unlike every compaction entry point
+    that goes through ``compression_facade``. A resident agent answers for itself; a cold session
+    resolves the same two values through an agent-shaped view of the same store and gateway key."""
+    from agent.portal_tags import (
+        reset_affinity_scope, reset_conversation_context, set_affinity_scope, set_conversation_context)
+    from agent.prompt_cache_scope import declared_conversation_scope_safe
+    agent = resident if resident is not None else SimpleNamespace(
+        session_id=target, _session_db=store, persistence=store, _gateway_session_key=route, platform=platform)
+    token = set_conversation_context(_conversation_root(agent))
+    affinity_token = set_affinity_scope(declared_conversation_scope_safe(agent))
+    try:
+        yield
+    finally:
+        reset_affinity_scope(affinity_token)
+        reset_conversation_context(token)
+
+
+def _conversation_root(agent):
+    """The session-lineage root the agent's turns tag (``AIAgent._conversation_root_id``); the
+    agent's own session id when the lineage walk cannot run."""
+    try:
+        from run_agent import AIAgent
+        return AIAgent._conversation_root_id(agent)
+    except Exception:
+        logger.debug('conversation root resolution failed', exc_info=True)
+        return getattr(agent, 'session_id', None)
 
 
 async def finish_compress_engine(authority, prepared, result):
