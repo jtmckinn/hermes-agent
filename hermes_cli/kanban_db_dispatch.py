@@ -1853,7 +1853,7 @@ def gateway_admission_hold() -> Optional[str]:
         if any(drain_requested(home=h) for h in homes):
             return "draining"
     except Exception:
-        return None
+        pass  # fail open: a broken probe must never strand dispatch on its own
     return None
 
 

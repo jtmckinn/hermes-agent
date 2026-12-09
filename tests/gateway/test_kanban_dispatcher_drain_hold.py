@@ -52,8 +52,9 @@ def test_a_draining_runner_without_a_named_reason_still_holds():
 
 
 # ---------------------------------------------------------------------------
-# The real loop obeys the gate: held ticks neither claim/spawn nor log, the release logs once,
-# and ticking resumes on the next tick after the owner is back.
+# The real loop obeys the gate: while held the tick's RECLAIM leg still runs (stale claims,
+# crash accounting, orphan reconcile) but the claim/spawn leg never fires and never logs; the
+# release logs once, and the very tick that reports the resume dispatches again.
 # ---------------------------------------------------------------------------
 
 
@@ -74,8 +75,10 @@ def _runner(tmp_path, monkeypatch, cfg_path):
     return runner
 
 
-def test_the_loop_never_ticks_the_dispatcher_while_the_gateway_drains(tmp_path, monkeypatch, caplog):
-    home_seen: dict = {"iterations": 0, "ticks": []}
+def test_the_loop_keeps_reclaim_running_but_never_dispatches_while_the_gateway_drains(tmp_path, monkeypatch, caplog):
+    # `ticks` = the whole tick ran (its reclaim leg included); `dispatch` = the claim/spawn leg
+    # of that tick actually ran. Held ticks must be in the first and absent from the second.
+    home_seen: dict = {"iterations": 0, "ticks": [], "dispatch": []}
 
     class _RecordingDispatcher(kwd._KanbanDispatcher):
         def auto_decompose_tick(self, auto_decompose_per_tick):
@@ -91,7 +94,8 @@ def test_the_loop_never_ticks_the_dispatcher_while_the_gateway_drains(tmp_path, 
     monkeypatch.setattr(kw, "_KanbanDispatcher", _RecordingDispatcher)
     monkeypatch.setattr(kw, "_kanban_dispatch_allowed", lambda: True)
     monkeypatch.setattr(kw, "_resolve_auto_decompose_settings", lambda _lc: (False, 3))
-    monkeypatch.setattr(kw, "_log_spawn_results", lambda _results: False)
+    monkeypatch.setattr(kw, "_log_spawn_results",
+                        lambda _results: home_seen["dispatch"].append(home_seen["iterations"]) or False)
     real_sleep = asyncio.sleep
 
     runner = _runner(tmp_path, monkeypatch, tmp_path / "cfg.yaml")
@@ -115,11 +119,13 @@ def test_the_loop_never_ticks_the_dispatcher_while_the_gateway_drains(tmp_path, 
 
     asyncio.run(runner._kanban_dispatcher_watcher())
 
-    # The drain starts after the first tick and clears at iteration 5. Iterations 2-4 were
-    # held and dispatched nothing; the first round after the clear reports the resume, and
-    # dispatch itself continues on the very next round — the drain never re-opens admission
-    # by itself, the successor owner does.
-    assert home_seen["ticks"] == [1, 6]
+    # The drain starts after the first tick and clears at iteration 5. Every round ticked, so
+    # the reclaim leg kept converging the live-claim census all the way through the drain; only
+    # rounds 1, 5 and 6 ran the claim/spawn leg — the held rounds 2-4 dispatched nothing, and
+    # the first round after the clear both reports the resume and dispatches in the same tick.
+    # Dispatch itself never re-opens admission by itself, the successor owner does.
+    assert home_seen["ticks"] == [1, 2, 3, 4, 5, 6]
+    assert home_seen["dispatch"] == [1, 5, 6]
     hold_lines = [r.getMessage() for r in caplog.records if "dispatch held" in r.getMessage()]
     resume_lines = [r.getMessage() for r in caplog.records if "dispatch resumed" in r.getMessage()]
     # One enter line, one exit line; the held ticks in between log nothing.

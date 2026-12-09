@@ -304,14 +304,23 @@ class GatewayKanbanWatchersMixin:
                 drain = runner_dispatch_hold(self)
                 hold = f"draining ({drain})" if drain else (
                     None if _kanban_dispatch_allowed() else "paused (hermes pause)")
-                if hold:
-                    bad_ticks = 0
-                    if hold_logged is None:
-                        logger.info("kanban dispatcher: dispatch held — gateway %s", hold)
-                    hold_logged = hold
+                if hold and hold_logged is None:
+                    logger.info("kanban dispatcher: dispatch held — gateway %s", hold)
                 elif hold_logged is not None:
                     logger.info("kanban dispatcher: dispatch resumed after %s", hold_logged)
                     hold_logged = None
+                if hold:
+                    hold_logged = hold
+                    bad_ticks = 0
+                    # Only the claim/spawn leg is held. The tick still runs so its reclaim
+                    # leg keeps releasing stale claims, accounting for crashed runs and
+                    # reconciling orphans — that is what converges the live-claim census on
+                    # the zero-worker window a checked restart waits for. Skipping the tick
+                    # for the whole drain would strand a card orphaned mid-drain in exactly
+                    # the state this fix exists to drain. The admission gate inside
+                    # dispatch_once sits after reclaim, so a held tick claims and spawns
+                    # nothing while the census keeps shrinking.
+                    results = await _to_thread_process_service(dispatcher.tick_once)
                 else:
                     # Re-read the auto-decompose toggle live so disabling it
                     # takes effect on the next tick, not on restart.
