@@ -270,17 +270,21 @@ class _KanbanDispatcher:
         self.disabled_corrupt_boards.pop(slug, None)
         return True
 
-    def tick_once_for_board(self, slug: str) -> Optional[object]:
+    def tick_once_for_board(self, slug: str, *, spawn_fn=None) -> Optional[object]:
         """Run one dispatch_once for a specific board.
 
         The per-board DB is opened explicitly so boards never share a
-        connection or claim across each other.
+        connection or claim across each other. ``spawn_fn`` is an optional
+        ``dispatch_once`` override (tests); ``None`` keeps the production
+        default spawn, so the shipped path is untouched.
         """
         conn = None
         fingerprint = self.board_db_fingerprint(slug)
         if not self._quarantine_lifted(slug, fingerprint):
             return None
         kwargs = {k: v for k, v in asdict(self.settings).items() if k != "interval"}
+        if spawn_fn is not None:
+            kwargs["spawn_fn"] = spawn_fn
         try:
             # No explicit init_db(): connect() runs the migration once per
             # process (see the matching note in the notifier collector).
@@ -312,9 +316,92 @@ class _KanbanDispatcher:
                 with contextlib.suppress(Exception):
                     conn.close()
 
-    def tick_once(self) -> list[tuple[str, Optional[object]]]:
-        """Run one dispatch_once per board. Returns (slug, result) pairs."""
-        return [(slug, self.tick_once_for_board(slug)) for slug in self._board_slugs()]
+    def _board_candidate(self, slug: str) -> Optional[tuple[int, int]]:
+        """Best-ranked unclaimed spawnable candidate on one board as
+        ``(priority, created_at)``; ``None`` when there is none or the peek
+        fails.
+
+        Read-only probe for :meth:`ordered_board_slugs`. It mirrors the
+        dispatcher's own lane order (``_lane_rows``: unclaimed rows, priority
+        DESC then age; the review lane only while review dispatch is on, and
+        only ready rows may lean on ``default_assignee``) but deliberately
+        does NOT re-run the profile/respawn/per-profile gates: a top row the
+        lane loop would refuse this tick merely ranks its board first and
+        spawns nothing, and the untouched budget still reaches the next board
+        in the same tick. Fails open to ``None`` (rank last) on any read
+        error — a broken board must never brick the tick ordering.
+        """
+        statuses = ["ready"]
+        if _kbd().review_dispatch_enabled():
+            statuses.append("review")
+        conn = None
+        try:
+            from hermes_cli import kanban_db as _kb
+            with _kb.pin_first_board_resolution():
+                conn = _kbc().connect(board=slug)
+            row = conn.execute(
+                f"SELECT priority, created_at FROM tasks "
+                f"WHERE status IN ({','.join('?' * len(statuses))}) "
+                "AND claim_lock IS NULL "
+                "AND (assignee IS NOT NULL OR (status = 'ready' AND ?)) "
+                "ORDER BY priority DESC, created_at ASC LIMIT 1",
+                (*statuses, self.settings.default_assignee is not None),
+            ).fetchone()
+        except Exception:
+            return None
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        if row is None:
+            return None
+        return (int(row["priority"] or 0), int(row["created_at"] or 0))
+
+    def ordered_board_slugs(self) -> list:
+        """This tick's board order: the board holding the globally-best card
+        dispatches first.
+
+        ``max_in_progress`` is a HOST cap — every board's running workers
+        count against one budget (``count_running_tasks_other_boards``) — but
+        the loop dispatched boards in enumeration order, which is always
+        ``default`` first. With a shared cap, board order IS allocation: the
+        first board with any spawnable card took every freed slot whatever
+        its priority or age, and later boards starved (measured 2026-12-08: a
+        non-default board with 0 run starts for 7h while ``default`` started
+        ~12). So when the host cap is in force, rank boards by their best
+        candidate (priority DESC, then age ASC) — global priority-then-age at
+        board granularity; the board with the global winner claims the freed
+        slot first, and the claim lands before any other board re-reads the
+        budget. Boards with no candidate keep the old enumeration order
+        behind the ranked ones, and ties fall back to enumeration order, so a
+        tick where nothing is spawnable dispatches exactly the old loop. With
+        the host cap unset the boards do not contend for a slot at all, so
+        the enumeration order is returned untouched — single-board and
+        uncapped behaviour are byte-for-byte unchanged.
+        """
+        slugs = self._board_slugs()
+        if len(slugs) < 2 or self.settings.max_in_progress is None:
+            return slugs
+        ranked = []
+        for idx, slug in enumerate(slugs):
+            candidate = self._board_candidate(slug)
+            if candidate is None:
+                ranked.append(((1, 0, 0, idx), slug))
+            else:
+                priority, created_at = candidate
+                ranked.append(((0, -priority, created_at, idx), slug))
+        ranked.sort(key=lambda entry: entry[0])
+        return [slug for _key, slug in ranked]
+
+    def tick_once(self, *, spawn_fn=None) -> list[tuple[str, Optional[object]]]:
+        """Run one dispatch_once per board, in host-fair board order
+        (:meth:`ordered_board_slugs`). Returns (slug, result) pairs in the
+        order the boards were dispatched. ``spawn_fn`` is an optional
+        ``dispatch_once`` override (tests)."""
+        return [
+            (slug, self.tick_once_for_board(slug, spawn_fn=spawn_fn))
+            for slug in self.ordered_board_slugs()
+        ]
 
     def ready_nonempty(self) -> bool:
         """Is there a ready+assigned+unclaimed task on ANY board the dispatcher would spawn for?
