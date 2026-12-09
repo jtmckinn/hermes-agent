@@ -445,6 +445,20 @@ def _terminate_reclaimed_worker(
     if not str(claim_lock).startswith(_kb._host_prefix()):
         return info
     info["host_local"] = True
+    if _kb.is_session_claim(claim_lock):
+        # A SESSION claim's worker_pid is the session's host process (gateway
+        # / CLI chat), not a worker this reclaim spawned (t_3ac9eb79).
+        # Signalling it would kill every other session the host multiplexes,
+        # so nothing is ever killed here. Reaching this branch already means
+        # the release loop found the owner dead OR the 1 h heartbeat backstop
+        # fired (a live owner with a fresh heartbeat was EXTENDED, not
+        # terminated, upstream) — so the reclaim proceeds: ``terminated``
+        # reports whether the owner is gone for the audit payload, and
+        # ``session_owner`` keeps ``_worker_survived_termination`` from
+        # deferring on a host process that was never ours to kill.
+        info["terminated"] = not _kb._pid_alive(pid)
+        info["session_owner"] = True
+        return info
 
     kill = _kill_fn(signal_fn)
     if kill is None:
@@ -2003,7 +2017,13 @@ def _dispatch_lane_task(
         _count_spawn(assignee)
         return True
     claim = _kb.claim_review_task if lane == "review" else _kb.claim_task  # reassigned since the gates: CAS loses (#147534)
-    claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee)
+    # Lock the spawn lane as a PROCESS even when this tick inherits a session
+    # env (a dispatcher launched from a session terminal): a session lock
+    # would make the reclaim path treat the shared gateway host as the
+    # killable worker and never signal the worker we actually spawned
+    # (t_3ac9eb79).
+    claimed = claim(conn, task_id, ttl_seconds=ttl_seconds, expect_assignee=assignee,
+                    claimer=_kb.pid_claimer_id())
     if claimed is None:
         return False
     try:

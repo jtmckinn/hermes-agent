@@ -158,6 +158,11 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "HERMES_SESSION_THREAD_ID",
     "HERMES_SESSION_SOURCE",
     "HERMES_SESSION_KEY",
+    # Session-claim identity (t_3ac9eb79): a test run launched from a live
+    # agent session inherits these, and kanban_db would turn inherited
+    # session identity into session claim locks in unrelated tests.
+    "HERMES_SESSION_ID",
+    "HERMES_SESSION_OWNER_PID",
     "HERMES_GATEWAY_SESSION",
     "HERMES_CRON_SESSION",
     "_HERMES_GATEWAY",

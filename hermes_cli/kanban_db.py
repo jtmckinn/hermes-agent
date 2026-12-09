@@ -992,14 +992,107 @@ def _new_task_id() -> str:
     return "t_" + secrets.token_hex(4)
 
 
-def _claimer_id() -> str:
-    """Return a ``host:pid`` string that identifies this claimer."""
+def _hostname() -> str:
     import socket
     try:
-        host = socket.gethostname() or "unknown"
+        return socket.gethostname() or "unknown"
     except Exception:
-        host = "unknown"
-    return f"{host}:{os.getpid()}"
+        return "unknown"
+
+
+# --- Session claim identity (t_3ac9eb79, 2026-12-09 decision) ---------------
+# A ``hermes kanban claim`` issued from inside an agent session used to lock
+# the card to ``host:<cli-pid>`` of a process that exits immediately. Every
+# later heartbeat / completion from that session arrives from a different pid,
+# can never match the lock, and is refused; with ``worker_pid`` NULL as well,
+# ``release_stale_claims`` cannot take the ``_extend_live_stale_claim`` path
+# and reclaims at TTL, re-dispatching a card that is actively being worked
+# (t_3f9e7a83, ~5 h lost). An in-session claim therefore binds to the SESSION:
+#
+#   claim_lock  = <host>:session:<HERMES_SESSION_ID>
+#   worker_pid  = the long-lived owner process (gateway / CLI chat host) that
+#                 publishes HERMES_SESSION_OWNER_PID, with its start fingerprint
+#
+# so heartbeat/complete from the same session present the same lock, the live
+# owner keeps the claim through TTL via the existing extension path, and the
+# 1 h ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` backstop (fed by
+# ``_touch_activity`` → ``heartbeat_session_claims_from_ctx``) plus owner death
+# remain the reclaim routes. The session identity engages only for a *child* of
+# the session host (a transient CLI) or for a call bound to a session inside
+# the host; the host itself (dispatcher ticks, plain shell) keeps the
+# historical ``host:pid`` claim, and dispatcher workers always pass their
+# explicit ``HERMES_KANBAN_CLAIM_LOCK``.
+
+def bound_session_id() -> str:
+    """Session id bound to THIS context (gateway ContextVar), else "".
+
+    Imported lazily and defensively: kanban_db must not hard-depend on the
+    gateway for CLI / daemon use."""
+    try:
+        from gateway.session_context import bound_session_env
+        return str(bound_session_env("HERMES_SESSION_ID") or "").strip()
+    except Exception:
+        return ""
+
+
+def _session_claim_context() -> Optional[tuple[str, int]]:
+    """``(session_id, owner_pid)`` when this call runs as a session, else None.
+
+    * Inside the session host with the session bound to the current context
+      (gateway kanban tool call): id from the ContextVar, owner = this process.
+    * A transient child of the host (``hermes`` CLI spawned by the terminal
+      tool): id from ``HERMES_SESSION_ID`` and owner from the
+      ``HERMES_SESSION_OWNER_PID`` the host publishes next to it — the owner
+      differing from us is exactly what marks this process as transient.
+    * Plain shell / dispatcher tick inside the host with only leftover env:
+      None — the historical ``host:pid`` claim is kept.
+    """
+    if os.environ.get("HERMES_KANBAN_CLAIM_LOCK"):
+        # Explicit worker claimer wins; the caller passes it through the
+        # ``claimer=`` parameter anyway, this is belt-and-braces for the
+        # default path of a dispatcher worker whose env leaked a session id.
+        return None
+    owner_raw = (os.environ.get("HERMES_SESSION_OWNER_PID") or "").strip()
+    owner = int(owner_raw) if owner_raw.isdigit() else 0
+    sid = bound_session_id()
+    if sid:
+        # Context-bound call inside the host: this process IS the owner.
+        return sid, owner if owner > 0 else os.getpid()
+    sid = (os.environ.get("HERMES_SESSION_ID") or "").strip()
+    if sid and owner > 0 and owner != os.getpid():
+        return sid, owner
+    return None
+
+
+def session_claim_lock(session_id: str) -> str:
+    """The lock string the session ``session_id`` presents from any process."""
+    return f"{_hostname()}:session:{session_id}"
+
+
+def is_session_claim(claim_lock) -> bool:
+    """True when ``claim_lock`` is a session-bound lock from any session."""
+    return f":session:" in str(claim_lock or "")
+
+
+def _claimer_id() -> str:
+    """Default claim identity: ``host:session:<sid>`` from inside an agent
+    session, else the historical ``host:pid``."""
+    ctx = _session_claim_context()
+    if ctx is not None:
+        return session_claim_lock(ctx[0])
+    return f"{_hostname()}:{os.getpid()}"
+
+
+def pid_claimer_id() -> str:
+    """The historical ``host:pid`` claim identity, ignoring session context.
+
+    The dispatcher's tick claims ON BEHALF of a worker process it is about to
+    spawn; a session-bound lock would misroute the reclaim kill (a session
+    claim's worker_pid is the shared gateway host, never signalled). A
+    dispatcher tick launched from a session terminal inherits the session env,
+    so the default claimer would be a session lock here — spawn lanes pass
+    this explicitly (t_3ac9eb79)."""
+    return f"{_hostname()}:{os.getpid()}"
 
 
 def _host_prefix() -> str:
@@ -2127,6 +2220,44 @@ def _claim_and_open_run(
     return run_id
 
 
+def _bind_session_claim_owner(
+    conn: sqlite3.Connection, task_id: str, run_id: Optional[int], lock: str,
+) -> None:
+    """Record the session's owner process on a just-taken session claim.
+
+    Only called inside the claim transaction when the lock is a session lock.
+    ``worker_pid`` becomes the long-lived session host (gateway / CLI chat),
+    so ``_worker_alive`` keeps the claim through TTL via the existing
+    live-worker extension and owner death reclaims it; the fingerprint makes a
+    recycled owner pid fail closed. Mirrored onto the run row like a spawned
+    worker's identity."""
+    ctx = _session_claim_context()
+    if ctx is None:
+        return
+    _sid, owner = ctx
+    started = None
+    try:
+        from hermes_cli.kanban_db_dispatch import _process_fingerprint
+        started = _process_fingerprint(owner)
+    except Exception:
+        started = None
+    conn.execute(
+        "UPDATE tasks SET worker_pid = ?, worker_started_at = ?, session_id = COALESCE(session_id, ?) "
+        "WHERE id = ? AND claim_lock = ?",
+        (owner, started, _sid, task_id, lock),
+    )
+    if run_id is not None:
+        conn.execute(
+            "UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+            (owner, started, run_id),
+        )
+    _append_event(
+        conn, task_id, "session_owner_bound",
+        {"owner_pid": owner, "session_id": _sid, "fingerprint": started is not None},
+        run_id=run_id,
+    )
+
+
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
@@ -2157,6 +2288,8 @@ def claim_task(
         run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
         if run_id is None:
             return None
+        if is_session_claim(lock):
+            _bind_session_claim_owner(conn, task_id, run_id, lock)
         claimed = get_task(conn, task_id)
     _fire_task_hook("kanban_task_claimed", claimed, task_id, run_id)
     return claimed
@@ -2189,6 +2322,8 @@ def claim_review_task(
             expect_assignee=expect_assignee)
         if run_id is None:
             return None
+        if is_session_claim(lock):
+            _bind_session_claim_owner(conn, task_id, run_id, lock)
         return get_task(conn, task_id)
 
 
@@ -2254,15 +2389,57 @@ def heartbeat_claim(
     """Extend a running claim; True if we still own it."""
     expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
     lock = claimer or _claimer_id()
+    now = int(time.time())
     with write_txn(conn):
         cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
+            "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? "
+            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, now, task_id, lock),
         )
         if cur.rowcount != 1:
             return False
-        _extend_run_claim(conn, task_id, expires)
+        run_id = _extend_run_claim(conn, task_id, expires)
+        if run_id is not None:
+            conn.execute("UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?", (now, run_id))
         return True
+
+
+def heartbeat_session_claims(
+    conn: sqlite3.Connection, *, session_id: Optional[str] = None,
+    ttl_seconds: Optional[int] = None,
+) -> int:
+    """Refresh every ``running`` claim this session holds on THIS board.
+
+    The liveness stamp for cards claimed from inside an agent session: they
+    have no dispatcher worker loop, so ``_touch_activity`` →
+    ``heartbeat_session_claims_from_ctx`` is their only recurring heartbeat.
+    Stamps ``last_heartbeat_at`` (what the 1 h wedge backstop measures) and
+    extends ``claim_expires`` while the session stays active. Returns the
+    number of task rows refreshed (0 when the session owns nothing here — a
+    cheap no-op safe to call on every board)."""
+    sid = (session_id or "").strip() or (os.environ.get("HERMES_SESSION_ID") or "").strip()
+    if not sid:
+        return 0
+    lock = session_claim_lock(sid)
+    now = int(time.time())
+    expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
+    with write_txn(conn):
+        rows = conn.execute(
+            "SELECT id, current_run_id FROM tasks WHERE status = 'running' AND claim_lock = ?",
+            (lock,),
+        ).fetchall()
+        if not rows:
+            return 0
+        conn.execute(
+            "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? "
+            "WHERE status = 'running' AND claim_lock = ?", (expires, now, lock),
+        )
+        for r in rows:
+            if r["current_run_id"] is not None:
+                conn.execute(
+                    "UPDATE task_runs SET claim_expires = ?, last_heartbeat_at = ? WHERE id = ?",
+                    (expires, now, r["current_run_id"]),
+                )
+        return len(rows)
 
 
 def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> Optional[int]:
@@ -2574,11 +2751,26 @@ class LiveClaimError(ValueError):
     that is still executing. A ``ValueError`` so tool error handlers treat it
     as recoverable."""
 
-    def __init__(self, task_id: str):
+    def __init__(self, task_id: str, *, claim_lock=None, run_id=None, worker_pid=None):
+        # Actionable by default (t_3ac9eb79): the silent refusal cost ~5 h of
+        # blind completion retries on t_3f9e7a83. Name the current lock, the
+        # holder, the run that holds it, and the exact recovery commands.
+        holder = []
+        if claim_lock:
+            holder.append(f"claim_lock={claim_lock!r}")
+        if worker_pid:
+            holder.append(f"holder pid {int(worker_pid)}")
+        if run_id is not None:
+            holder.append(f"run {int(run_id)}")
+        detail = (" Currently: " + ", ".join(holder) + ".") if holder else ""
         super().__init__(
             f"{task_id} is running under a live worker claim; pass expected_run_id "
             "(worker ownership) or force=True (explicit operator override) instead "
             "of closing the live run"
+            + detail
+            + f" Recovery: wait for the holder, or take the card over with "
+              f"`hermes kanban reclaim {task_id} --reason '<why>'`, or as an operator "
+              f"complete through the claim with `hermes kanban complete {task_id} --force`."
         )
 
 
@@ -2594,6 +2786,34 @@ def _claim_is_live(trow) -> bool:
         and trow["worker_pid"]
         and _worker_alive(trow["worker_pid"], trow["worker_started_at"])
     )
+
+
+def _session_claim_ownership(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """The task's current run id when THIS call context is the session that
+    owns its live claim, else ``None`` (t_3ac9eb79).
+
+    A card claimed from inside an agent session stores the stable lock
+    ``host:session:<sid>`` and the session host as ``worker_pid``. A later
+    heartbeat / completion from the same session presents the same lock —
+    identity proven by the lock itself — so it receives the current run id to
+    pass as ``expected_run_id``: the same CAS binding a worker gets from its
+    spawn-time run, keeping the duplicate-writer race closed (the rejected
+    expired-lock bypass would have re-opened it). A different session
+    presents a different lock and gets ``None`` — the live-claim refusal
+    stands, now with an actionable error."""
+    trow = conn.execute(
+        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if trow is None or not _claim_is_live(trow):
+        return None
+    lock = str(trow["claim_lock"] or "")
+    if not is_session_claim(lock):
+        return None
+    ctx = _session_claim_context()
+    if ctx is None or session_claim_lock(ctx[0]) != lock:
+        return None
+    return _current_run_id(conn, task_id)
 
 
 def complete_task(
@@ -2630,6 +2850,11 @@ def complete_task(
         conn, task_id, metadata, summary=summary, result=result,
     )
     handoff_summary = summary if summary is not None else result
+    # t_3ac9eb79: a card this SESSION claimed presents the same session lock
+    # as proof of ownership — bind its run so the acceptance gate and the CAS
+    # below behave exactly as for a worker's spawn-time expected_run_id.
+    if expected_run_id is None and not force:
+        expected_run_id = _session_claim_ownership(conn, task_id)
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
@@ -2647,9 +2872,14 @@ def complete_task(
         prior_status = trow["status"] if trow else None
         # Refuse to close a LIVE worker's run without proof of ownership
         # (expected_run_id) or an explicit human override (force=True); see
-        # _claim_is_live for what "live" means.
+        # _claim_is_live for what "live" means. The refusal names the current
+        # lock, the holder and the run, plus the recovery command — a bare
+        # stale_lock cost ~5 h of blind retries on t_3f9e7a83.
         if expected_run_id is None and not force and trow and _claim_is_live(trow):
-            raise LiveClaimError(task_id)
+            raise LiveClaimError(
+                task_id, claim_lock=trow["claim_lock"],
+                run_id=_current_run_id(conn, task_id), worker_pid=trow["worker_pid"],
+            )
         sql = """
                 UPDATE tasks
                    SET status       = 'done',
@@ -3263,13 +3493,23 @@ def request_review(
                 return _ret(False, "task not found")
             # Refuse to clear a live worker's claim without proof of ownership
             # (expected_run_id) or an explicit human override (force=True);
-            # the same fence as complete_task (_claim_is_live).
+            # the same fence as complete_task (_claim_is_live). A same-session
+            # request proves ownership through the session lock (t_3ac9eb79);
+            # the refusal names lock/holder/run and the recovery command.
             if expected_run_id is None and not force and _claim_is_live(trow):
-                return _ret(
-                    False, "task is running under a live claim; pass expected_run_id "
-                    "(worker ownership) or force=True (explicit operator "
-                    "override) instead of clearing the live run's claim",
-                )
+                owned_run = _session_claim_ownership(conn, task_id)
+                if owned_run is not None:
+                    expected_run_id = owned_run
+                else:
+                    return _ret(
+                        False,
+                        "task is running under a live claim (claim_lock="
+                        f"{trow['claim_lock']!r}, run {trow['current_run_id']}, "
+                        f"holder pid {trow['worker_pid']}); pass expected_run_id "
+                        "(worker ownership) or force=True (explicit operator "
+                        "override), or take the card over with "
+                        f"`hermes kanban reclaim {task_id} --reason '<why>'`",
+                    )
             if reviewer is None:
                 reviewer = _prior_reviewer(conn, task_id)
                 if reviewer is False:

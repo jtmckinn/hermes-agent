@@ -22,6 +22,9 @@ def _publish_session_id(session_id: str) -> None:
             delegated_child = False
         if not delegated_child:
             os.environ["HERMES_SESSION_ID"] = session_id
+            # t_3ac9eb79: same owner publication as gateway.session_context —
+            # this process is the long-lived session host for a direct CLI chat.
+            os.environ["HERMES_SESSION_OWNER_PID"] = str(os.getpid())
 
 
 def writer_interface(persistence, store):

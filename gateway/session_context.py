@@ -98,6 +98,12 @@ def set_current_session_id(session_id: str) -> None:
     except Exception:
         pass
     os.environ["HERMES_SESSION_ID"] = session_id
+    # Publish the long-lived owner of this session next to the id (t_3ac9eb79):
+    # a card claimed from inside the session binds its claim lock to the
+    # SESSION, and worker_pid to this process, so heartbeats/completions from
+    # transient CLI children of the same session present the same lock and
+    # ``_extend_live_stale_claim`` keeps the claim while this host lives.
+    os.environ["HERMES_SESSION_OWNER_PID"] = str(os.getpid())
 
 
 @contextmanager

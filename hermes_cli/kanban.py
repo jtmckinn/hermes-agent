@@ -922,10 +922,12 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
                                         expected_run_id=_worker_run_id_for(tid),
                                         force=bool(getattr(args, "force", False)))
-            except kb.LiveClaimError:
-                fail_msg[tid] = (f"cannot complete {tid}: a live worker is running it. Wait for the "
-                                 f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
-                                 f"--force to close its run and complete anyway.")
+            except kb.LiveClaimError as live_err:
+                # The exception already names the current lock, the holder pid,
+                # the holding run and the recovery commands (t_3ac9eb79) —
+                # surface them; a silent/generic refusal cost ~5 h blind
+                # retries on t_3f9e7a83.
+                fail_msg[tid] = f"cannot complete {tid}: {live_err}"
                 return False
             except kb.EmptyCompletionError as empty_err:
                 fail_msg[tid] = (f"cannot complete {tid}: {empty_err}. Pass --result/--summary "

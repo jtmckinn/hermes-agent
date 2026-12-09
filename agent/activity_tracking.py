@@ -80,6 +80,14 @@ class ActivityTrackingMixin:
                 heartbeat_current_worker_from_env()
                 # Fold new operator notes into the running turn (OUT-OF-BAND steer).
                 inject_new_comments_from_env(self)
+        elif os.environ.get("HERMES_SESSION_ID"):
+            # A chat session that claimed a card from inside the session keeps
+            # that claim alive with the same activity stamp (t_3ac9eb79): the
+            # 1 h wedge backstop measures last_heartbeat_at, and this loop is
+            # the only liveness source such a claim has.
+            with suppress(Exception):
+                from tools.kanban_tools import heartbeat_session_claims_from_env
+                heartbeat_session_claims_from_env()
         if force_persist or is_terminal_compression_provenance(resolved_provenance):
             # A terminal compression stamp must land durably NOW. The heartbeat wrote "context compression
             # in progress" moments ago, so deferring this write to the next 60s window leaves the durable

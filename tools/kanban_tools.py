@@ -628,6 +628,39 @@ def heartbeat_current_worker_from_env() -> bool:
         return False
 
 
+# Session-claim liveness (t_3ac9eb79): a card claimed from inside an agent
+# session has no dispatcher worker loop to beat for it, so the agent loop's
+# own activity is the heartbeat. Without this bridge the claim only survives
+# via the owner-pid extension and dies at the 1 h heartbeat backstop the
+# moment the session goes quiet for an hour mid-work.
+_session_hb_last_attempt: float = 0.0
+
+
+def heartbeat_session_claims_from_env() -> bool:
+    """Refresh every in-session claim this agent session holds on its board.
+
+    True iff at least one claim was refreshed. No-op (False, no connection)
+    when the context carries no session identity, is a delegate child, or is
+    a dispatcher-owned worker (that worker heartbeats through
+    ``heartbeat_current_worker_from_env`` with its spawn-time claim lock).
+    Rate-limited by the same window as the worker heartbeat."""
+    global _session_hb_last_attempt
+    if os.environ.get("HERMES_KANBAN_TASK") or not os.environ.get("HERMES_SESSION_ID"):
+        return False
+    if _is_delegated_child_context() or _delegation_ctx("is_delegated_child_process_context", False):
+        return False
+    now = time.monotonic()
+    if (now - _session_hb_last_attempt) < _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS:
+        return False
+    _session_hb_last_attempt = now
+    try:
+        with _board(None, quiet_close=True) as (kb, conn):
+            return kb.heartbeat_session_claims(conn) > 0
+    except Exception:
+        logger.debug("session-claim heartbeat failed", exc_info=True)
+        return False
+
+
 # Live operator-note injection: poll the task for new comments and steer them in
 # OUT-OF-BAND, so a user can talk to a running task without block → comment → unblock.
 # Watermarked per task (seeded on first poll: that history is already in the context).
