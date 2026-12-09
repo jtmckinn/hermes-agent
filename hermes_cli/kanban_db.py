@@ -1071,7 +1071,7 @@ def session_claim_lock(session_id: str) -> str:
 
 def is_session_claim(claim_lock) -> bool:
     """True when ``claim_lock`` is a session-bound lock from any session."""
-    return f":session:" in str(claim_lock or "")
+    return ":session:" in str(claim_lock or "")
 
 
 def _claimer_id() -> str:
