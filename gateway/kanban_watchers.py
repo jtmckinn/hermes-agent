@@ -304,8 +304,16 @@ class GatewayKanbanWatchersMixin:
                 drain = runner_dispatch_hold(self)
                 hold = f"draining ({drain})" if drain else (
                     None if _kanban_dispatch_allowed() else "paused (hermes pause)")
-                if hold and hold_logged is None:
-                    logger.info("kanban dispatcher: dispatch held — gateway %s", hold)
+                # `not hold` is load-bearing on the elif: during a held round
+                # hold_logged is already set, so a bare `elif hold_logged is
+                # not None` would fire on every held tick — logging a bogus
+                # "resumed" while still draining and clearing the marker, so
+                # the real resume line was emitted once per held round plus
+                # the release. The resume must name only the round that
+                # clears the hold.
+                if hold:
+                    if hold_logged is None:
+                        logger.info("kanban dispatcher: dispatch held — gateway %s", hold)
                 elif hold_logged is not None:
                     logger.info("kanban dispatcher: dispatch resumed after %s", hold_logged)
                     hold_logged = None
