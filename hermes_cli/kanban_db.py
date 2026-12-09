@@ -315,6 +315,11 @@ KANBAN_RATE_LIMIT_EXIT_CODE = 75
 # the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
 KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
 
+# Worker exit "provider content policy rejected this exact context": repeating the unchanged
+# whole card is not useful, so preserve a typed terminal outcome and park it after one attempt.
+# 77 == BSD EX_NOPERM.
+KANBAN_CONTENT_POLICY_EXIT_CODE = 77
+
 
 def _resolve_crash_grace_seconds() -> int:
     """``HERMES_KANBAN_CRASH_GRACE_SECONDS`` (0 = immediate, for tests) else default."""

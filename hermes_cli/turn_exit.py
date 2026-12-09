@@ -36,6 +36,9 @@ def turn_exit_code(
         if reason in transient_reasons:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
             return KANBAN_RATE_LIMIT_EXIT_CODE
+        if reason == "content_policy_blocked":
+            from hermes_cli.kanban_db import KANBAN_CONTENT_POLICY_EXIT_CODE
+            return KANBAN_CONTENT_POLICY_EXIT_CODE
         if reason in terminal_reasons:
             from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
             return KANBAN_TERMINAL_PROVIDER_EXIT_CODE

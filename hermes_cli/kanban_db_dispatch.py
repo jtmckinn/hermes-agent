@@ -232,6 +232,8 @@ def _exit_code_kind(code: int) -> tuple[str, int]:
         return ("clean_exit", 0)
     if code == _kb.KANBAN_RATE_LIMIT_EXIT_CODE:
         return ("rate_limited", code)
+    if code == _kb.KANBAN_CONTENT_POLICY_EXIT_CODE:
+        return ("content_policy_blocked", code)
     if code == _kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE:
         return ("terminal_provider", code)
     return ("nonzero_exit", code)
@@ -1043,6 +1045,8 @@ class _DeadWorker:
     event_payload: dict
     protocol_violation: bool = False
     rate_limited: bool = False
+    content_policy_blocked: bool = False
+    """Provider rejected this exact context; retrying the whole card unchanged is terminal."""
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
@@ -1051,7 +1055,11 @@ class _DeadWorker:
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
         # doesn't show a phantom crash for a quota wall.
-        return "rate_limited" if self.rate_limited else "crashed"
+        if self.rate_limited:
+            return "rate_limited"
+        if self.content_policy_blocked:
+            return "content_policy_blocked"
+        return "crashed"
 
 
 def _classify_dead_worker(
@@ -1118,6 +1126,21 @@ def _classify_dead_worker_exit(
             "rate_limited",
             {"pid": pid, "claimer": claimer, "exit_code": code},
             rate_limited=True,
+        )
+    if kind == "content_policy_blocked":
+        return _DeadWorker(
+            kind, code,
+            f"pid {pid} exited on a provider content policy block (exit {code}): "
+            "retrying the unchanged card context is not permitted.",
+            "content_policy_blocked",
+            {
+                "pid": pid,
+                "claimer": claimer,
+                "exit_kind": kind,
+                "exit_code": code,
+                "content_policy_blocked": True,
+            },
+            content_policy_blocked=True,
         )
     if kind == "terminal_provider":
         # The worker classified its own provider failure as unhealable (credential
@@ -1280,6 +1303,20 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                     "claimer": claimer,
                     "protocol_violations": streak,
                     "protocol_violation_limit": violation_limit,
+                },
+            )
+        elif dead.content_policy_blocked:
+            tripped = _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="content_policy_blocked",
+                force_trip=True,
+                release_claim=False,
+                end_run=False,
+                event_payload_extra={
+                    "pid": pid,
+                    "claimer": claimer,
+                    "content_policy_blocked": True,
                 },
             )
         elif dead.terminal_provider:
