@@ -38,6 +38,8 @@ from agent.auxiliary_custom_credentials import (
     fast_catalog_provider)
 from agent.errors import InvalidProviderResponseError
 from agent.auxiliary_fallback_recovery import reapply_repairs
+from agent.auxiliary_destination_guard import (
+    _guard_task_scheduling_priority, _with_custom_endpoint_extra_body)
 from agent.auxiliary_managed_local import _is_managed_local_endpoint
 from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
 from agent.auxiliary_profile_gates import (
@@ -6115,34 +6117,6 @@ def _effective_aux_timeout(task: str, timeout: Optional[float]) -> float:
     return max(effective, _COMPRESSION_TIMEOUT_FLOOR_SECONDS) if task == "compression" else effective
 
 
-def _with_custom_endpoint_extra_body(
-    extra_body: Optional[dict], provider: str, model: Optional[str], base_url: Optional[str],
-) -> Optional[dict]:
-    """Layer the destination custom provider's ``extra_body`` UNDER the task/caller body.
-
-    The main agent merges a ``custom_providers`` / ``providers:`` entry's ``extra_body`` into every
-    request to that endpoint (``agent_init._merge_custom_provider_extra_body``); an aux request routed
-    to the same entry must carry it too, or a proxy that 400s without e.g. a ``user`` field breaks
-    smart approval, titles and compression (#103738). Resolved per destination with the agent's own
-    matcher, so a fallback to another provider never inherits it; ``auxiliary.<task>.extra_body`` and
-    caller keys win on conflict, as request_overrides win over the entry on the main path."""
-    if not base_url:
-        return extra_body
-    try:
-        from agent.agent_init import _custom_provider_extra_body_for_agent
-        from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
-        inherited = _custom_provider_extra_body_for_agent(
-            provider=provider or "", model=model or "", base_url=str(base_url),
-            custom_providers=get_compatible_custom_providers(load_config_readonly()),
-        )
-    except Exception:
-        logger.debug("custom provider extra_body lookup failed for aux request", exc_info=True)
-        return extra_body
-    if not inherited:
-        return extra_body
-    return {**inherited, **(extra_body or {})}
-
-
 def _get_task_extra_body(task: str) -> dict[str, Any]:
     """Shallow copy of ``auxiliary.<task>.extra_body`` with ``reasoning_effort`` folded into
     ``reasoning`` unless one is configured (more specific wins). MoA tasks are excluded: their
@@ -7210,7 +7184,8 @@ def _prepare_aux_request(
         task, provider, model, base_url, api_key)
     if api_mode:
         resolved_api_mode = api_mode
-    effective_extra_body = _get_task_extra_body(task)
+    task_extra_body = _get_task_extra_body(task)
+    effective_extra_body = dict(task_extra_body)
     effective_extra_body.update(extra_body or {})
     client, final_model, resolved_provider, effective_provider = _resolve_call_client(
         task, provider=provider, model=model, base_url=base_url, api_key=api_key,
@@ -7244,6 +7219,11 @@ def _prepare_aux_request(
             logger.info("Auxiliary %s: using %s (%s)%s",
                          task, request_provider or "auto", final_model or "default",
                          f" at {base_info}" if base_info and "openrouter" not in base_info else "")
+    # The task-body scheduling tier is destination-specific (2026-12-09 compaction storm):
+    # judge it against what this call actually resolved to, before any kwargs or the retry /
+    # fallback candidate snapshot (effective_extra_body) are built from it.
+    _guard_task_scheduling_priority(task, task_extra_body, effective_extra_body,
+                                    request_provider, base_info or resolved_base_url)
     # Client's actual base_url so endpoint-specific temperature overrides work on
     # auto-detected routes (api.moonshot.ai vs api.kimi.com/coding).
     kwargs = _build_call_kwargs(
