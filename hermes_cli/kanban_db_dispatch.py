@@ -645,7 +645,11 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     SIGTERM, short grace, then SIGKILL. Emits ``timed_out`` and restores the
     task's source phase so the next tick re-spawns the same kind of worker —
     unless the circuit breaker already gave up, leaving it blocked. Host-local
-    only (same reasoning as ``detect_crashed_workers``). ``signal_fn`` is a test hook.
+    only (same reasoning as ``detect_crashed_workers``). ``signal_fn`` is a test
+    hook. SESSION claims (``claim_lock`` containing ``:session:``) are released
+    and booked with NO signal at all: their ``worker_pid`` is the session's host
+    process (gateway / CLI chat), not a worker this enforcer spawned — killing
+    it would take the whole gateway down (t_3e31d272).
     """
     timed_out: list[str] = []
     now = int(time.time())
@@ -678,7 +682,16 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         pid = int(row["worker_pid"])
         tid = row["id"]
         started_at = _kb._row_get(row, "worker_started_at")
-        if started_at == UNVERIFIED_WORKER_FINGERPRINT and _kb._pid_alive(pid):
+        # A SESSION claim's worker_pid is the session's host process (gateway /
+        # CLI chat), never a worker this enforcer spawned (t_3ac9eb79). Never
+        # signal it (t_3e31d272): same rule as _terminate_reclaimed_worker's
+        # session branch. The bookkeeping below still releases the claim and
+        # books ``timed_out`` with no signal at all — a late completion from the
+        # surviving session is fenced by the stale-lock refusal, and a dead
+        # owner is reclaimed without a hand laid on the pid.
+        session_owner = _kb.is_session_claim(lock)
+        if (not session_owner and started_at == UNVERIFIED_WORKER_FINGERPRINT
+                and _kb._pid_alive(pid)):
             # Fingerprint capture failed at spawn: we cannot prove this live PID is our worker, so
             # it is neither signalled nor released beside (duplicate). It is reclaimed once it exits.
             _kb._log.warning("kanban: task %s worker pid %s exceeded max runtime but has no verified "
@@ -689,7 +702,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # mismatch) is never signalled: the worker is already gone.
         killed = False
         kill = _kill_fn(signal_fn)
-        if kill is not None and not (_kb._pid_alive(pid) and _pid_recycled(pid, started_at)):
+        if (not session_owner and kill is not None
+                and not (_kb._pid_alive(pid) and _pid_recycled(pid, started_at))):
             with contextlib.suppress(ProcessLookupError, OSError):
                 kill(pid, signal.SIGTERM)
             # Short polling wait — no time.sleep on the write txn.
@@ -701,7 +715,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         with _kb.write_txn(conn):
             # Again under the write lock, after the kill wait: an interpreter that bound
             # meanwhile is invisible to the pid/claim CAS below. Host-local by the filter above.
-            if owner_reclaim_blocked_after_kill(conn, tid, signalled=True):
+            if owner_reclaim_blocked_after_kill(conn, tid, signalled=killed or session_owner):
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             cur = conn.execute(

@@ -1079,11 +1079,75 @@ def is_session_claim(claim_lock) -> bool:
     return ":session:" in str(claim_lock or "")
 
 
+def _session_claims_supported() -> bool:
+    """Mixed-version fence (t_3e31d272): may NEW session claims be written right now?
+
+    Session claims outlive the CLI that writes them, but their reclaim and
+    max-runtime enforcement run in the long-lived dispatcher — the gateway's
+    resident loop, which keeps the module versions loaded at boot. While a
+    gateway that predates the session-owner guard is live, an unguarded
+    ``enforce_max_runtime`` / reclaim in it SIGTERM+SIGKILLs any session claim's
+    ``worker_pid`` it finds: the gateway itself or an operator's CLI chat. So a
+    NEW session claim is written only when the dispatcher that would reap it
+    provably carries the guard:
+
+    * ``HERMES_KANBAN_SESSION_CLAIMS`` is the operator kill-switch: ``0/off``
+      forces the legacy ``host:pid`` claim, ``1/on`` forces the session claim
+      (both override the automatic check);
+    * no live gateway (no ``gateway_state.json``, dead/stale pid) → the board is
+      dispatched standalone from this checkout — the very code writing the
+      claim, which carries the guard → allow;
+    * live gateway → allow only when the ``code_sha`` it stamped into
+      ``gateway_state.json`` at boot equals this process's own code identity
+      (self-heals at the restart that adopts the guard; a checkout that moved
+      ahead of the running gateway conservatively closes the fence until then);
+    * anything unprovable (missing stamp, unknown own identity) fails closed to
+      the legacy claim: a session claim that can be killed by an unguarded
+      enforcer is worse than no session claim.
+
+    The gate applies to claim-time identity selection only. A session claim
+    already held keeps its lock and lifecycle (``heartbeat_session_claims`` keys
+    on the session id directly; completion matches through the session-run
+    matcher), so a closing fence can never orphan one.
+    """
+    raw = (os.environ.get("HERMES_KANBAN_SESSION_CLAIMS") or "").strip().lower()  # health: allow HX002 -- mixed-version kill-switch required by t_3e31d272: it must be reachable from every already-running host (CLI chats, gateways) with no restart and no config migration, which config.yaml reload semantics cannot promise
+    if raw in ("0", "off", "false", "no"):
+        return False
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    try:
+        from hermes_constants import get_default_hermes_root
+        data = json.loads(
+            (get_default_hermes_root() / "gateway_state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True  # no readable state file: no resident gateway to mis-kill us
+    except Exception:
+        _log.debug("kanban session-claim fence: gateway-state probe failed", exc_info=True)
+        return False  # unexpected dependency failure: legacy claim (fail closed)
+    if not isinstance(data, dict):
+        return False
+    pid = data.get("pid")
+    if not isinstance(pid, int) or pid <= 0 or not _pid_alive(pid):
+        return True  # retained record of a dead process: nothing resident reaps here
+    running = str(data.get("code_sha") or "").strip().lower()
+    if not running:
+        return False  # predates code-identity stamping: cannot prove the guard
+    try:
+        from hermes_cli.version_info import get_code_identity
+        own = str((get_code_identity() or {}).get("sha") or "").strip().lower()
+    except Exception:
+        _log.debug("kanban session-claim fence: own code identity unavailable", exc_info=True)
+        own = ""
+    return bool(own) and running == own
+
+
 def _claimer_id() -> str:
     """Default claim identity: ``host:session:<sid>`` from inside an agent
-    session, else the historical ``host:pid``."""
+    session while the mixed-version fence (:func:`_session_claims_supported`) is
+    open, else the historical ``host:pid``. A session claim already taken keeps
+    presenting its session lock regardless of the fence."""
     ctx = _session_claim_context()
-    if ctx is not None:
+    if ctx is not None and _session_claims_supported():
         return session_claim_lock(ctx[0])
     return f"{_hostname()}:{os.getpid()}"
 

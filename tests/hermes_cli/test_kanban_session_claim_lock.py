@@ -21,7 +21,9 @@ The fix (decision of 2026-12-09, t_3ac9eb79):
 
 from __future__ import annotations
 
+import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -281,3 +283,232 @@ def test_dispatcher_tick_in_session_env_locks_as_process(conn, monkeypatch, dead
     info = kbd._terminate_reclaimed_worker(
         2, f"{kb._host_prefix()}session:sess-X", signal_fn=spy, started_at=fp)
     assert signalled == [] and info.get("session_owner") is True
+
+
+# ---------------------------------------------------------------------------
+# Max-runtime enforcement must never signal a session claim's owner
+# (t_3e31d272, review verdict on 0a8abcc7f1).
+#
+# ``enforce_max_runtime`` selects running cards with ``max_runtime_seconds``
+# and a ``worker_pid`` filtered only by the host prefix: a session claim
+# ``host:session:<sid>`` passes, and its worker_pid is the session's HOST
+# process — the gateway itself, or the operator's CLI chat. Pre-fix the
+# enforcer SIGTERM'd it, waited 5 s, then SIGKILL'd it: the whole gateway
+# died (48 of 161 default-board cards in the prior 7 days carry
+# ``max_runtime_seconds``).
+# ---------------------------------------------------------------------------
+
+def _backdate_run(conn, tid: str, seconds: int = 3600) -> None:
+    """Push both start stamps into the past so elapsed > max_runtime_seconds
+    under the per-attempt runtime model (active run row, else tasks.started_at)."""
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET started_at = started_at - ? WHERE id = ?",
+                     (seconds, tid))
+        conn.execute("UPDATE task_runs SET started_at = started_at - ? WHERE task_id = ?",
+                     (seconds, tid))
+
+
+def test_max_runtime_never_signals_session_owner(conn, monkeypatch, owner_proc):
+    """@hermes's review probe, made permanent.
+
+    RED on 0a8abcc7f1: ``session owner signalled: [(2, SIGTERM), (2, SIGKILL)]``.
+    """
+    from hermes_cli import kanban_db_dispatch as kd
+    _in_session(monkeypatch, "probe-sess", owner_proc)
+    _not_this_pid(monkeypatch)
+    sent: list[tuple[int, int]] = []
+    tid = kb.create_task(conn, title="probe", assignee="x", max_runtime_seconds=1)
+    assert kb.claim_task(conn, tid) is not None
+    row = conn.execute("SELECT claim_lock, worker_pid FROM tasks WHERE id=?", (tid,)).fetchone()
+    assert ":session:" in row["claim_lock"], row["claim_lock"]
+    assert int(row["worker_pid"]) == owner_proc
+    _backdate_run(conn, tid)
+    timed_out = kd.enforce_max_runtime(conn, signal_fn=lambda pid, sig: sent.append((pid, sig)))
+    assert not [s for s in sent if s[0] == owner_proc], f"session owner signalled: {sent}"
+    # The card still books timed_out and returns to its source phase — only the
+    # signal is gone. A late completion from the surviving session is fenced by
+    # the stale-lock refusal shipped with 0a8abcc7f1.
+    assert tid in timed_out
+    task = kb.get_task(conn, tid)
+    assert task is not None and task.status == "ready"
+    kinds = [r["kind"] for r in conn.execute(
+        "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,))]
+    assert "timed_out" in kinds
+
+
+def test_max_runtime_dead_session_owner_reclaims_without_signal(conn, monkeypatch, dead_pid):
+    """Sibling: owner already DEAD when max runtime hits. Nothing may be signalled
+    — not even the dead pid (the crash sweep normally reclaims first; if the
+    enforcer wins the race it must still lay no hand on the owner)."""
+    from hermes_cli import kanban_db_dispatch as kd
+    _in_session(monkeypatch, "sess-dead", dead_pid)
+    _not_this_pid(monkeypatch)
+    sent: list[tuple[int, int]] = []
+    tid = kb.create_task(conn, title="dead-owner", assignee="x", max_runtime_seconds=1)
+    assert kb.claim_task(conn, tid) is not None
+    row = conn.execute("SELECT claim_lock, worker_pid FROM tasks WHERE id=?", (tid,)).fetchone()
+    assert ":session:" in row["claim_lock"] and int(row["worker_pid"]) == dead_pid
+    _backdate_run(conn, tid)
+    timed_out = kd.enforce_max_runtime(conn, signal_fn=lambda pid, sig: sent.append((pid, sig)))
+    assert sent == [], f"dead session owner signalled: {sent}"
+    assert tid in timed_out
+    task = kb.get_task(conn, tid)
+    assert task is not None and task.status == "ready"
+
+
+def test_max_runtime_pid_worker_still_sigterm_then_sigkill(conn, monkeypatch, owner_proc):
+    """Neighbor regression: the fix may NOT blunt the real worker kill. A
+    dispatcher-shaped claim (``host:pid`` lock, live bound pid, matching
+    fingerprint) past max runtime is still SIGTERM'd and, when the TERM does not
+    win the grace poll, SIGKILL'd. Green on base by contract."""
+    from hermes_cli import kanban_db_dispatch as kd
+    tid = kb.create_task(conn, title="worker", assignee="coder", max_runtime_seconds=1)
+    task = kb.claim_task(conn, tid)  # raw-shell claim: host:pid lock, no session env
+    assert task is not None and not kb.is_session_claim(task.claim_lock)
+    fp = kd._process_fingerprint(owner_proc)
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+            (owner_proc, fp, tid))
+    _backdate_run(conn, tid)
+    monkeypatch.setattr(kd.time, "sleep", lambda s: None)  # grace poll must not stall the suite
+    sent: list[tuple[int, int]] = []
+    timed_out = kd.enforce_max_runtime(conn, signal_fn=lambda pid, sig: sent.append((pid, sig)))
+    assert sent == [(owner_proc, signal.SIGTERM), (owner_proc, signal.SIGKILL)]
+    assert tid in timed_out
+    task = kb.get_task(conn, tid)
+    assert task is not None and task.status == "ready"
+
+
+# ---------------------------------------------------------------------------
+# Mixed-version fence (t_3e31d272): NEW session claims are only written while
+# the dispatcher that reclaims this board provably runs session-guarded code.
+#
+# Session claims outlive the CLI that writes them, but enforcement runs in the
+# long-lived dispatcher — the gateway's resident loop, which keeps the module
+# versions loaded at boot. While a gateway that predates the guard is live, an
+# unguarded ``enforce_max_runtime``/reclaim in it SIGTERM+SIGKILLs any session
+# claim's owner pid it finds (the gateway itself or an operator CLI chat). The
+# fence therefore refuses to WRITE session claims until the live gateway's
+# boot-stamped ``code_sha`` (gateway_state.json) equals this process's own code
+# identity — self-healing at the restart that adopts the guard. It gates NEW
+# claims only: heartbeat/completion of an already-held session claim ignore it.
+# ---------------------------------------------------------------------------
+
+def _gateway_state(tmp_path, *, pid: int = 2, code_sha: str | None = "0" * 40) -> None:
+    """Write a ``gateway_state.json`` into the fixture home (what the gateway
+    stamps at boot: pid + the code identity it loaded)."""
+    payload: dict = {"pid": pid, "kind": "hermes-gateway"}
+    if code_sha is not None:
+        payload["code_sha"] = code_sha
+    (tmp_path / ".hermes" / "gateway_state.json").write_text(
+        json.dumps(payload), encoding="utf-8")
+
+
+def _own_identity(monkeypatch, sha: str) -> None:
+    monkeypatch.setattr(
+        "hermes_cli.version_info.get_code_identity",
+        lambda refresh=False: {"sha": sha, "short_sha": sha[:8], "version": "test"},
+    )
+
+
+def test_fence_legacy_claim_while_live_gateway_predates_guard(conn, monkeypatch, tmp_path,
+                                                              owner_proc):
+    _in_session(monkeypatch, "sess-A", owner_proc)
+    _not_this_pid(monkeypatch)
+    _gateway_state(tmp_path, pid=2, code_sha="0" * 40)
+    _own_identity(monkeypatch, "f" * 40)  # this code carries the guard; the gateway does not
+    tid = kb.create_task(conn, title="fenced", assignee="coder")
+    task = kb.claim_task(conn, tid)
+    assert task is not None
+    assert not kb.is_session_claim(task.claim_lock), task.claim_lock
+    row = conn.execute("SELECT worker_pid FROM tasks WHERE id=?", (tid,)).fetchone()
+    assert row["worker_pid"] is None  # pure legacy host:pid shape
+
+
+def test_fence_allows_session_claim_when_gateway_identity_matches(conn, monkeypatch, tmp_path,
+                                                                  owner_proc):
+    _in_session(monkeypatch, "sess-A", owner_proc)
+    _not_this_pid(monkeypatch)
+    _gateway_state(tmp_path, pid=2, code_sha="a" * 40)
+    _own_identity(monkeypatch, "a" * 40)  # post-restart steady state
+    tid = kb.create_task(conn, title="guarded", assignee="coder")
+    task = kb.claim_task(conn, tid)
+    assert task is not None and kb.is_session_claim(task.claim_lock)
+
+
+def test_fence_allows_session_claim_with_no_live_gateway(conn, monkeypatch, tmp_path, owner_proc):
+    """No gateway_state.json: the board is dispatched standalone from THIS
+    checkout — the claiming code itself, which carries the guard."""
+    _in_session(monkeypatch, "sess-A", owner_proc)
+    _not_this_pid(monkeypatch)
+    tid = kb.create_task(conn, title="standalone", assignee="coder")
+    task = kb.claim_task(conn, tid)
+    assert task is not None and kb.is_session_claim(task.claim_lock)
+
+
+def test_fence_stale_gateway_pid_allows_session_claim(conn, monkeypatch, tmp_path, owner_proc,
+                                                      dead_pid):
+    _in_session(monkeypatch, "sess-A", owner_proc)
+    _not_this_pid(monkeypatch)
+    _gateway_state(tmp_path, pid=dead_pid, code_sha="0" * 40)
+    _own_identity(monkeypatch, "f" * 40)
+    tid = kb.create_task(conn, title="stale-gw", assignee="coder")
+    task = kb.claim_task(conn, tid)
+    assert task is not None and kb.is_session_claim(task.claim_lock)
+
+
+def test_fence_unstampable_gateway_fails_closed(conn, monkeypatch, tmp_path, owner_proc):
+    """A live gateway whose state file carries no code_sha cannot be proven
+    guarded: fall back to the legacy claim."""
+    _in_session(monkeypatch, "sess-A", owner_proc)
+    _not_this_pid(monkeypatch)
+    _gateway_state(tmp_path, pid=2, code_sha=None)
+    tid = kb.create_task(conn, title="unstampable", assignee="coder")
+    task = kb.claim_task(conn, tid)
+    assert task is not None and not kb.is_session_claim(task.claim_lock)
+
+
+def test_session_claims_kill_switch_overrides_both_ways(conn, monkeypatch, tmp_path, owner_proc):
+    """``HERMES_KANBAN_SESSION_CLAIMS`` is the operator kill-switch: 0/off forces
+    the legacy claim even when the fence is open; 1/on forces the session claim
+    even when the auto fence is closed (and lifecycle then works — see next test)."""
+    monkeypatch.setattr("hermes_cli.version_info.get_code_identity",
+                        lambda refresh=False: {"sha": "f" * 40})
+    _gateway_state(tmp_path, pid=2, code_sha="0" * 40)  # auto fence closed
+    _in_session(monkeypatch, "sess-on", owner_proc)
+    _not_this_pid(monkeypatch)
+    monkeypatch.setenv("HERMES_KANBAN_SESSION_CLAIMS", "1")
+    tid_on = kb.create_task(conn, title="forced-on", assignee="coder")
+    task_on = kb.claim_task(conn, tid_on)
+    assert task_on is not None and kb.is_session_claim(task_on.claim_lock)
+
+    monkeypatch.setenv("HERMES_KANBAN_SESSION_CLAIMS", "0")
+    (tmp_path / ".hermes" / "gateway_state.json").unlink()  # fence open by absence...
+    tid_off = kb.create_task(conn, title="forced-off", assignee="coder")
+    task_off = kb.claim_task(conn, tid_off)
+    assert task_off is not None and not kb.is_session_claim(task_off.claim_lock)
+
+
+def test_fence_never_orphans_a_held_session_claim(conn, monkeypatch, owner_proc):
+    """Lifecycle of a claim taken while the fence was OPEN keeps working after the
+    fence CLOSES (disk moved past the running gateway, or an operator flipped the
+    switch). The fence gates claim-time identity selection only — it can never
+    strand a held claim: the session's liveness heartbeat is keyed to the session
+    id directly (``heartbeat_session_claims``) and completion is matched through
+    the fence-free session-run matcher. Green on base by contract (the invariant
+    must hold regardless of the fence)."""
+    monkeypatch.setenv("HERMES_KANBAN_SESSION_CLAIMS", "1")
+    _in_session(monkeypatch, "sess-A", owner_proc)
+    _not_this_pid(monkeypatch)
+    tid = kb.create_task(conn, title="orphan-proof", assignee="coder")
+    task = kb.claim_task(conn, tid)
+    assert task is not None and kb.is_session_claim(task.claim_lock)
+    # Fence closes for NEW claims; this held claim keeps beating and closes.
+    monkeypatch.setenv("HERMES_KANBAN_SESSION_CLAIMS", "0")
+    prev = os.getpid()  # yet another transient CLI of the same session
+    monkeypatch.setattr(kb.os, "getpid", lambda: prev + 2000)
+    assert kb.heartbeat_session_claims(conn, session_id="sess-A") == 1
+    assert kb.complete_task(conn, tid, result="closed under a closed fence") is True
+    task = kb.get_task(conn, tid)
+    assert task is not None and task.status == "done"
