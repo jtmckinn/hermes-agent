@@ -790,6 +790,28 @@ def bot_chat_message(job: dict, content: str) -> str:
     )
 
 
+def _owner_state_refusals() -> frozenset:
+    """The gateway's own set of refusals that promise a same-id resend.
+
+    Single semantic owner: ``gateway.session_bot.OWNER_STATE_REFUSALS`` is what makes the authority
+    withdraw its pin and re-admit this delivery id later, so cron must not keep its own opinion of
+    which refusals are retryable. The literal below is only a fallback for an environment where the
+    gateway module is not importable (a cron-only harness), and the contract test keeps the two in
+    step so drift is caught by a test rather than by a lost alert.
+    """
+    try:
+        from gateway.session_bot import OWNER_STATE_REFUSALS
+        return OWNER_STATE_REFUSALS
+    except Exception:  # noqa: BLE001 - an unimportable gateway must not break delivery reporting
+        return _OWNER_STATE_REFUSALS_FALLBACK
+
+
+_OWNER_STATE_REFUSALS_FALLBACK = frozenset({
+    "queue_full", "runtime_draining", "runtime_retired", "stale_epoch", "stale_generation",
+    "storage_unavailable", "runtime_coordination_required", "session_busy", "not_found",
+})
+
+
 def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                          for_failure: bool = False) -> Optional[str]:
     """Admit job output to the target profile's authority as a real inbound Bot Chat turn.
@@ -798,8 +820,10 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     ``suppressed`` — a durable disposition, never a send — and flagged on the job); anything
     else is an explicit unverified status string so Optional[str] callers cannot misreport
     admission as delivery. ``profile`` is ``""`` for the job's own profile. There is no
-    second-writer fallback: a target whose authority is not ready gets the payload parked under
-    the same delivery id (``cron.bot_chat_legacy.defer``) and admitted by a later tick.
+    second-writer fallback: a target whose authority is not ready, or which refused for its own
+    state (``OWNER_STATE_REFUSALS`` — a full inbound FIFO, a drain, a fenced epoch), gets the
+    payload parked under the same delivery id (``cron.bot_chat_legacy.defer``) and admitted by a
+    later tick, so a busy target defers an alert and never loses it.
     """
     import hashlib
     import json
@@ -813,6 +837,9 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     job_id = job.get("id", "?")
     profile_label = profile or "(own)"
     message = bot_chat_message(job, content)
+    # Bound before the try: the transient-refusal handler below parks under the SAME id it was
+    # refused with, and an exception raised earlier must not invent an unbound one.
+    key = home = target = None
     try:
         source_home = get_hermes_home().resolve()
         home = (get_profile_dir(profile) if profile else source_home).resolve()
@@ -868,6 +895,25 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                   else receipt.get("error") or receipt.get("reason") or "not completed")
         return f"{target} {status} (receipt {key}): {detail}"
     except Exception as exc:
+        # A refusal about the TARGET's state (its inbound FIFO at the admission cap, a drain for a
+        # restart/update, a fenced epoch, storage) commits nothing under this id: the authority
+        # withdraws the pin precisely so the same id admits later. Until 2026-12-11 cron called that
+        # terminal, so every alert aimed at a busy Bot Chat was lost with no retry (measured: two
+        # real Facebook auth-drift alerts plus this lane's own watch pages, FIFO pinned 32/32). Park
+        # it under the same id like the not-running case and let a later tick hand it off. A refusal
+        # marked ``admitted=False`` keeps its explicit unverified string: its outcome is unknown, so
+        # parking it could double-send, and only ``settle`` can tell a no-send from an admission.
+        reason = str(getattr(exc, "reason", "") or "")
+        if (reason and reason in _owner_state_refusals()
+                and getattr(exc, "admitted", True) is not False and key and home and target):
+            from cron.bot_chat_legacy import defer
+            defer(key, job, content, home, for_failure=for_failure)
+            job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
+                "status": "queued", "delivery_id": key}
+            logger.warning("Job '%s': Bot Chat %s refused (%s) — parked under receipt %s for a later "
+                           "tick", job_id, profile_label, reason, key)
+            return f"{target} queued (receipt {key}): target Bot Chat refused ({reason}); admitted once it clears"
+        logger.warning("Job '%s': Bot Chat %s delivery unverified: %s", job_id, profile_label, exc)
         return f"bot-chat delivery to profile '{profile_label}' unverified: {exc}"
 
 

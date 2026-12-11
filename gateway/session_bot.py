@@ -33,7 +33,10 @@ _BOT_DM_MAX_CHARS = 16200
 # retirement, a fenced epoch or generation, storage, a live CLI holding the session, or a target
 # that moved before the write: the resend resolves it again). Every other refusal (permission_denied,
 # invalid_params, admission_conflict, profile_mismatch, ...) is final for that delivery: ``refuse_pin``.
-_OWNER_STATE_REFUSALS = frozenset({
+# Public because a producer decides with the SAME set whether its send is retryable: a refusal here
+# is a promise that the same delivery id admits later, so parking it (``cron.bot_chat_legacy.defer``)
+# is durable and treating it as terminal silently loses the alert (#queue_full drop, 2026-12-11).
+OWNER_STATE_REFUSALS = frozenset({
     'queue_full', 'runtime_draining', 'runtime_retired', 'stale_epoch', 'stale_generation',
     'storage_unavailable', 'runtime_coordination_required', 'session_busy', 'not_found',
 })
@@ -981,7 +984,7 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
     except AuthorityRefusal as exc:
         if _admission_at(authority, ref.session_id, 'bot:' + key) is not None:
             raise  # committed after all: the pin stays the explicit unknown record
-        if exc.reason in _OWNER_STATE_REFUSALS:
+        if exc.reason in OWNER_STATE_REFUSALS:
             if legacy is None:
                 # Refused before any INSERT, not for the delivery itself: the same-id resend admits.
                 await withdraw_pin(home, key)
