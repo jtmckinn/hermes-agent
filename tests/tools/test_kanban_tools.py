@@ -1539,3 +1539,74 @@ class TestDefaultTaskId:
         assert kt._default_task_id("") == worker_env
         assert kt._default_task_id("   ") == worker_env
         assert kt._default_task_id(None) == worker_env
+
+
+# ---------------------------------------------------------------------------
+# Worker board fence: kanban_show miss wording (t_04c33aa8 half 1)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def pinned_worker(worker_env, monkeypatch):
+    """Dispatcher-shaped worker: HERMES_KANBAN_DB pinned to its own board,
+    one real card sitting on a SECOND board (the shape that made a fenced
+    miss read as a phantom id)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_boards as kbb
+    from hermes_cli import kanban_db_connect as kbc
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_home() / "kanban.db"))
+    kbb.create_board("beta")
+    kb._INITIALIZED_PATHS.clear()
+    # connect(board="beta") would itself resolve through the worker pin;
+    # seed the other board by its physical path.
+    conn = kbc.connect(db_path=kb.board_dir("beta") / "kanban.db")
+    try:
+        off_id = kb.create_task(conn, title="off-board-card", assignee="other")
+    finally:
+        conn.close()
+    return {"own": worker_env, "off": off_id}
+
+
+def test_show_off_pinned_board_is_scoped_miss_not_phantom(pinned_worker):
+    """Half 1: an explicit board= cannot cross the worker board fence
+    (5ec6baa). The miss must read as scoped to the pinned board — naming
+    where the card actually lives — not as a bare "not found" that a
+    worker reads as "phantom id" and re-derives from scratch."""
+    from tools import kanban_tools as kt
+    out = json.loads(kt._handle_show(
+        {"task_id": pinned_worker["off"], "board": "beta"}))
+    err = out.get("error", "")
+    assert "error" in out, out
+    assert "not found" in err
+    assert "pinned" in err, err
+    assert "beta" in err, err  # points at the board that really holds it
+
+
+def test_show_unknown_id_for_worker_reads_scoped_not_everywhere(pinned_worker):
+    """A fenced worker's unknown id must not read as global absence either:
+    the message still names the session's pinned-board scope."""
+    from tools import kanban_tools as kt
+    out = json.loads(kt._handle_show({"task_id": "t_deadbeef01"}))
+    err = out.get("error", "")
+    assert "error" in out, out
+    assert "not found" in err
+    assert "pinned" in err, err
+
+
+def test_show_not_found_outside_fence_keeps_plain_message(monkeypatch, tmp_path):
+    """Guard (no behavior change outside the fence): an orchestrator/chat
+    session's not-found stays the plain miss — the scoped wording is a
+    worker-context affordance, and the mutation fence itself is untouched."""
+    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID",
+                "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD"):
+        monkeypatch.delenv(var, raising=False)
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    from pathlib import Path as _Path
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    from hermes_cli import kanban_db as kb
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    from tools import kanban_tools as kt
+    out = json.loads(kt._handle_show({"task_id": "t_ffffffff01"}))
+    assert out.get("error") == "task t_ffffffff01 not found", out

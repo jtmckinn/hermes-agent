@@ -1482,6 +1482,111 @@ def _missing_task_ids(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]
     return [p for p in ids if p not in present]
 
 
+def _raw_board_db_path(board: Optional[str]) -> Path:
+    """Physical location of a board's ``kanban.db`` ignoring env pins and
+    fences (``default`` -> ``<root>/kanban.db``, else ``board_dir(slug)``):
+    the pin-free mirror of :func:`kanban_db_path`'s no-pin branch, used by
+    the read-only cross-board probes below."""
+    slug = _slug_or_default(board)
+    if slug == DEFAULT_BOARD:
+        return kanban_home() / "kanban.db"
+    return board_dir(slug) / "kanban.db"
+
+
+def _board_slugs(*, include_archived: bool = True) -> list[str]:
+    """Every board slug in this Hermes home (``default`` first). Advisory:
+    enumeration failure yields whatever was collected, never a raise."""
+    slugs = [DEFAULT_BOARD]
+    try:
+        from hermes_cli import kanban_db_boards
+        for meta in kanban_db_boards.list_boards(include_archived=include_archived):
+            slug = str(meta.get("slug") or "")
+            if slug and slug not in slugs:
+                slugs.append(slug)
+    except Exception:  # health: allow BLE001 -- advisory enumeration; callers degrade, never break
+        _log.debug("board enumeration failed", exc_info=True)
+    return slugs
+
+
+def board_slug_for_db_path(path: os.PathLike[str] | str) -> Optional[str]:
+    """Which board slug physically owns the DB at ``path``; ``None`` when no
+    board's raw path matches (e.g. a staging-home pin outside the board
+    root)."""
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except OSError:
+        return None
+    for slug in _board_slugs():
+        try:
+            if _raw_board_db_path(slug).resolve() == resolved:
+                return slug
+        except OSError:
+            continue
+    return None
+
+
+def _conn_db_path(conn: sqlite3.Connection) -> Optional[Path]:
+    """File backing ``conn``'s main database; ``None`` for in-mem/temp or a
+    failed PRAGMA."""
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        raw = (row[2] or "") if row and len(row) > 2 else ""
+        return Path(raw).expanduser().resolve() if raw else None
+    except sqlite3.Error:
+        _log.debug("PRAGMA database_list failed", exc_info=True)
+        return None
+
+
+def find_task_on_other_boards(
+    task_id: str, *, exclude_db_path: Optional[Path] = None,
+) -> list[str]:
+    """Slugs of every board EXCEPT ``exclude_db_path``'s whose ``tasks``
+    table holds ``task_id``.
+
+    Read-only ``mode=ro`` probes so a fenced flow — a worker's
+    ``kanban_show`` miss message, the completion-time phantom scan — can
+    tell "real, but on another board" from "hallucinated" WITHOUT crossing
+    the board fence: nothing is created, migrated, or written, and a
+    missing/locked/uninitialised board DB is simply skipped. Advisory: any
+    enumeration or probe failure yields whatever was found, never a raise.
+    """
+    found: list[str] = []
+    excluded: Optional[Path] = None
+    if exclude_db_path is not None:
+        try:
+            excluded = Path(exclude_db_path).expanduser().resolve()
+        except OSError:
+            excluded = None
+    for slug in _board_slugs():
+        path = _raw_board_db_path(slug)
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if excluded is not None and resolved == excluded:
+            continue
+        if not path.is_file():
+            continue  # a probe never creates another board's DB
+        try:
+            probe = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True)
+        except sqlite3.Error:
+            _log.debug("cross-board probe open failed for %s", slug, exc_info=True)
+            continue
+        try:
+            if probe.execute(
+                "SELECT 1 FROM tasks WHERE id = ? LIMIT 1", (task_id,)
+            ).fetchone():
+                found.append(slug)
+        except sqlite3.Error:
+            _log.debug("cross-board probe read failed for %s", slug, exc_info=True)
+        finally:
+            try:
+                probe.close()
+            except sqlite3.Error:
+                _log.debug("cross-board probe close failed for %s", slug, exc_info=True)
+    return found
+
+
 def _inherit_notify_subs(
     conn: sqlite3.Connection, child_id: str, parents: Iterable[str], *,
     created_at: Optional[int] = None,
@@ -3124,17 +3229,45 @@ def _flag_phantom_prose_refs(
 ) -> None:
     """Advisory post-commit scan of summary+result for unresolvable ``t_<hex>``
     references; emits ``suspected_hallucinated_references`` in its own txn so
-    the completion is already durable. Never blocks."""
+    the completion is already durable. Never blocks.
+
+    A miss on the completing board is re-checked against the other boards
+    before it is called a phantom (t_04c33aa8): an id that exists on another
+    board is REAL, so it lands in ``off_board_refs`` context instead of
+    ``phantom_refs``, and a completion whose off-board references all resolve
+    emits no event at all. ``phantom_refs`` therefore means "no board of this
+    Hermes home holds it" — over-flagging real cross-board references trains
+    reviewers to ignore the check."""
     scan_text = " ".join(filter(None, [summary, result]))
     if not scan_text:
         return
-    phantom_refs = [p for p in _scan_prose_for_phantom_ids(conn, scan_text) if p not in set(verified_cards)]
-    if phantom_refs:
-        with write_txn(conn):
-            _append_event(
-                conn, task_id, "suspected_hallucinated_references",
-                {"phantom_refs": phantom_refs, "source": "completion_summary"}, run_id=run_id,
-            )
+    missing = [
+        p for p in _scan_prose_for_phantom_ids(conn, scan_text)
+        if p not in set(verified_cards)
+    ]
+    if not missing:
+        return
+    current_db = _conn_db_path(conn)
+    phantom_refs: list[str] = []
+    off_board_refs: dict[str, str] = {}
+    for ref in missing:
+        elsewhere = find_task_on_other_boards(ref, exclude_db_path=current_db)
+        if elsewhere:
+            off_board_refs[ref] = ", ".join(elsewhere)
+        else:
+            phantom_refs.append(ref)
+    if not phantom_refs:
+        return
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "suspected_hallucinated_references",
+            {
+                "phantom_refs": phantom_refs,
+                "off_board_refs": off_board_refs,
+                "source": "completion_summary",
+            },
+            run_id=run_id,
+        )
 
 
 def _merge_completion_prose_artifacts(

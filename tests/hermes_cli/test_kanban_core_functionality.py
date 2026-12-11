@@ -1391,3 +1391,81 @@ def test_dead_worker_reap_reads_the_log_of_the_dispatching_board(kanban_home):
         assert "no reassignment operation" in (task.last_failure_error or "")
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Completion-time prose scan: cross-board references (t_04c33aa8 half 2)
+# ---------------------------------------------------------------------------
+
+def _phantom_events(conn, task_id):
+    import json as _json
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? "
+        "AND kind = 'suspected_hallucinated_references' ORDER BY id",
+        (task_id,),
+    ).fetchall()
+    return [
+        _json.loads(r["payload"]) if isinstance(r["payload"], str) else r["payload"]
+        for r in rows
+    ]
+
+
+def _seed_other_board_task(slug, title):
+    from hermes_cli import kanban_db_boards as kbb
+    kbb.create_board(slug)
+    kb._INITIALIZED_PATHS.clear()
+    conn2 = kbc.connect(db_path=kb.board_dir(slug) / "kanban.db")
+    try:
+        return kb.create_task(conn2, title=title, assignee="other")
+    finally:
+        conn2.close()
+
+
+def test_prose_ref_on_another_board_is_not_a_phantom(kanban_home):
+    """An id that exists on another board is REAL, not a hallucination:
+    completion must emit no suspected_hallucinated_references flag for it.
+    (Over-flagging trains reviewers to ignore the check.)"""
+    off = _seed_other_board_task("beta", "off-board-card")
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="worker", assignee="w")
+        kb.claim_task(conn, tid)
+        kb.complete_task(conn, tid, summary=f"cross-checked {off} on beta")
+        assert _phantom_events(conn, tid) == []
+    finally:
+        conn.close()
+
+
+def test_mixed_refs_flag_only_the_true_phantom(kanban_home):
+    """A nowhere id keeps flagging; the off-board id moves to
+    off_board_refs context instead of phantom_refs."""
+    off = _seed_other_board_task("beta", "off-board-card")
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="worker", assignee="w")
+        kb.claim_task(conn, tid)
+        kb.complete_task(conn, tid, summary=f"see {off} and t_aaaaaaaa")
+        events = _phantom_events(conn, tid)
+        assert len(events) == 1, events
+        assert events[0]["phantom_refs"] == ["t_aaaaaaaa"], events[0]
+        assert events[0].get("off_board_refs", {}).get(off) == "beta", events[0]
+    finally:
+        conn.close()
+
+
+def test_cross_board_scan_never_creates_or_writes_board_dbs(kanban_home):
+    """The all-boards probe is read-only: a board dir holding metadata but
+    no DB is skipped, never initialized, and the true phantom still flags."""
+    from hermes_cli import kanban_db_boards as kbb
+    kb.board_dir("gamma").mkdir(parents=True, exist_ok=True)
+    kbb.write_board_metadata("gamma")
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="worker", assignee="w")
+        kb.claim_task(conn, tid)
+        kb.complete_task(conn, tid, summary="see t_bbbbbbbb")
+        assert not (kb.board_dir("gamma") / "kanban.db").exists()
+        events = _phantom_events(conn, tid)
+        assert events and events[0]["phantom_refs"] == ["t_bbbbbbbb"], events
+    finally:
+        conn.close()

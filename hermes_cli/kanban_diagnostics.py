@@ -350,9 +350,12 @@ def _rule_prose_phantom_refs(task, events, runs, now, cfg) -> list[Diagnostic]:
     return [Diagnostic(
         kind="prose_phantom_refs", severity="warning",
         title="Completion summary references unknown task ids",
-        detail="The completion summary mentions task ids that don't resolve in this board's database. "
-               "The completion itself succeeded, but downstream consumers parsing the summary may be "
-               "pointed at cards that never existed.",
+        detail="The completion summary mentions task ids that don't resolve on "
+               "any board of this Hermes home (the completion-time scan checks "
+               "every board before flagging, so an id living on another board is "
+               "not a phantom). The completion itself succeeded, but downstream "
+               "consumers parsing the summary may be pointed at cards that never "
+               "existed.",
         actions=_generic_recovery_actions(task, running=_is_running(task)),
         first_seen_at=_event_ts(hits[0]), last_seen_at=_event_ts(hits[-1]), count=len(hits),
         data={"phantom_refs": _unique_payload_ids(hits, "phantom_refs")},

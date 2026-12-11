@@ -348,6 +348,56 @@ def _existing_task(kb, conn, tid: str):
     return task
 
 
+def _show_miss(kb, conn, tid: str) -> str:
+    """``kanban_show`` not-found message.
+
+    Outside the worker board fence the plain miss stands (orchestrators and
+    humans resolve ``board=`` honestly, so "not found" means "not found").
+    Inside the fence the miss is SCOPED, not global absence: name the
+    session's pinned board and — when the id is real on another board — say
+    where it lives, so a fenced miss stops reading as a "phantom id" and
+    workers stop re-deriving the fence (t_04c33aa8). The fence itself stays
+    for reads too, deliberately: it is the documented "workers physically
+    cannot see other boards" isolation (5ec6baa), ``kanban_path_is_fenced``
+    confines read initialisation as well, and only the pinned board is what
+    the run's mutations can CAS against. The location hint only reports
+    existence/board membership — no other board's data crosses."""
+    plain = f"task {tid} not found"
+    try:
+        fenced = kb._explicit_board_intent_pinned()
+    except Exception:
+        logger.debug("board fence predicate failed", exc_info=True)
+        return plain
+    if not fenced:
+        return plain
+    db_path = kb._conn_db_path(conn)
+    pinned = (kb.board_slug_for_db_path(db_path) if db_path else None) \
+        or kb.get_current_board()
+    fenced_note = (
+        f"This session is pinned to board {pinned!r} (worker board fence); "
+        "an explicit board= argument cannot cross it, so kanban_show reads "
+        "only the pinned board."
+    )
+    try:
+        elsewhere = kb.find_task_on_other_boards(tid, exclude_db_path=db_path)
+    except Exception:
+        logger.debug("cross-board location hint failed", exc_info=True)
+        elsewhere = []
+    if elsewhere:
+        boards = ", ".join(repr(s) for s in elsewhere)
+        return (
+            f"task {tid} not found on board {pinned!r}, but it exists on "
+            f"board(s) {boards} — a real card on another board, not a "
+            f"phantom. {fenced_note} Read it from an orchestrator or human "
+            f"session (hermes kanban show {tid} --board {elsewhere[0]}), or "
+            "use kanban_comment to reach its own worker."
+        )
+    return (
+        f"task {tid} not found on board {pinned!r}, and no other board of "
+        f"this Hermes home holds it either. {fenced_note} Re-check the id."
+    )
+
+
 def _ok(**fields: Any) -> str:
     return json.dumps({"ok": True, **fields})
 
@@ -730,7 +780,11 @@ def _handle_show(args: dict, **kw) -> str:
                 "the board, then kanban_show(task_id=<id>) for full state."),
         })
     with _board(args.get("board")) as (kb, conn):
-        task = _existing_task(kb, conn, tid)
+        task = kb.get_task(conn, tid)
+        if task is None:
+            # Fenced workers get the scoped miss (see _show_miss); everyone
+            # else keeps the identical plain message.
+            raise _Reject(_show_miss(kb, conn, tid))
         return json.dumps({
             "task": _fields(task, _TASK_FIELDS),
             "parents": kb.parent_ids(conn, tid),
