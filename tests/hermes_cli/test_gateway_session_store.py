@@ -737,9 +737,10 @@ def test_run_budget_on_resume_names_the_supported_recovery(store):
     """t_f151e609: the run budget is frozen when the session is created (no live edit exists, and the
     resume refresh never re-reads it), so a differing ``--run-budget`` refuses the resume with the
     recovery that actually works — omit the flag, or budget the session at creation. Repeating the
-    session's own budget stays accepted, and a session created without a budget refuses any value."""
+    session's own budget stays accepted, a session created without a budget refuses any value (the
+    card's evidence-2 shape), and a second classic flag keeps its own hint beside the budget clause."""
     db, client = store
-    _frozen_launch(client, {"model": "m-frozen", "run_budget": 60.0})
+    _frozen_launch(client, {"model": "m-frozen", "model_requested": "m-alias", "run_budget": 60.0})
     with pytest.raises(GatewayClientError, match="--run-budget is frozen") as refused:
         GatewaySessionStore(db.connection).open_session(cli("local-old", resumed=True), {"run_budget": 30})
     text = str(refused.value)
@@ -747,13 +748,14 @@ def test_run_budget_on_resume_names_the_supported_recovery(store):
     assert "agent.run_budget_seconds" in text
     assert GatewaySessionStore(db.connection).open_session(cli("local-old", resumed=True),
                                                             {"run_budget": 60}) == "local-old"
-    # A route override keeps the shared refusal text, and the budget clause rides along beside it.
-    with pytest.raises(GatewayClientError, match="-m/--model differs .* use /model after resuming") as refused:
+    # Two classic flags differ together: each keeps its own clause in the single refusal.
+    with pytest.raises(GatewayClientError, match="--run-budget is frozen") as refused:
         GatewaySessionStore(db.connection).open_session(cli("local-old", resumed=True),
-                                                         {"model": "m-other", "run_budget": 30})
-    assert "--run-budget is frozen" in str(refused.value)
+                                                         {"run_budget": 30, "verbose": True})
+    text = str(refused.value)
+    assert "--run-budget is frozen" in text and "-v/--verbose differs" in text
     # A session created without any budget refuses one on resume too (the same `differs` rule).
-    _frozen_launch(client, {"model": "m-frozen"})
+    _frozen_launch(client, {"model": "m-frozen", "model_requested": "m-alias"})
     with pytest.raises(GatewayClientError, match="--run-budget is frozen"):
         GatewaySessionStore(db.connection).open_session(cli("local-old", resumed=True), {"run_budget": 1})
 
