@@ -733,6 +733,41 @@ def test_explicit_flags_on_resume_are_checked_against_the_frozen_route(store):
         assert GatewaySessionStore(db.connection).open_session(cli("local-old", resumed=True), launch) == "local-old"
 
 
+def test_run_budget_on_resume_names_the_supported_recovery(store):
+    """t_f151e609: the run budget is frozen when the session is created (no live edit exists, and the
+    resume refresh never re-reads it), so a differing ``--run-budget`` refuses the resume with the
+    recovery that actually works — omit the flag, or budget the session at creation. Repeating the
+    session's own budget stays accepted, and a session created without a budget refuses any value."""
+    db, client = store
+    _frozen_launch(client, {"model": "m-frozen", "run_budget": 60.0})
+    with pytest.raises(GatewayClientError, match="--run-budget is frozen") as refused:
+        GatewaySessionStore(db.connection).open_session(cli("local-old", resumed=True), {"run_budget": 30})
+    text = str(refused.value)
+    assert "resume without it to keep this session" in text
+    assert "agent.run_budget_seconds" in text
+    assert GatewaySessionStore(db.connection).open_session(cli("local-old", resumed=True),
+                                                            {"run_budget": 60}) == "local-old"
+    # A route override keeps the shared refusal text, and the budget clause rides along beside it.
+    with pytest.raises(GatewayClientError, match="-m/--model differs .* use /model after resuming") as refused:
+        GatewaySessionStore(db.connection).open_session(cli("local-old", resumed=True),
+                                                         {"model": "m-other", "run_budget": 30})
+    assert "--run-budget is frozen" in str(refused.value)
+    # A session created without any budget refuses one on resume too (the same `differs` rule).
+    _frozen_launch(client, {"model": "m-frozen"})
+    with pytest.raises(GatewayClientError, match="--run-budget is frozen"):
+        GatewaySessionStore(db.connection).open_session(cli("local-old", resumed=True), {"run_budget": 1})
+
+
+def test_run_budget_help_documents_the_resume_contract():
+    """t_f151e609: `hermes chat --help` lists `--resume` and `--run-budget` in one usage line, so
+    `--run-budget` itself must state the interaction: the budget is frozen at creation."""
+    import argparse
+    from hermes_cli._parser import _build_chat_parser
+    help_text = " ".join(_build_chat_parser(argparse.ArgumentParser("hermes").add_subparsers())
+                         .format_help().split())
+    assert "--run-budget" in help_text and "frozen when the session is created" in help_text
+
+
 def test_explicit_toolsets_on_resume_are_checked_against_the_frozen_route(store):
     """CLI-2 `-t`: only an explicit `-t` (``cli._typed_toolsets``) is checked on resume; the CLI's
     resolved default selection in ``launch`` never refuses one."""
@@ -890,8 +925,10 @@ def test_resume_refusal_names_the_clashing_flag_and_the_way_forward(store):
     with pytest.raises(GatewayClientError, match="--max-turns differs") as refused:
         GatewaySessionStore(db.connection).open_session(host, {"max_turns": 1})
     assert "start a new session" in str(refused.value)
-    with pytest.raises(GatewayClientError, match="--run-budget differs"):
+    with pytest.raises(GatewayClientError, match="--run-budget is frozen") as refused:
         GatewaySessionStore(db.connection).open_session(host, {"run_budget": 30})
+    assert "resume without it to keep this session" in str(refused.value)
+    assert "agent.run_budget_seconds" in str(refused.value)
     # The thin client raises the same text.
     with pytest.raises(GatewayClientError, match="--provider differs .* use /model after resuming"):
         check_resume_policy(argparse.Namespace(provider="anthropic"),

@@ -278,18 +278,31 @@ _RESUME_FLAG_HINTS = {"model": ("-m/--model", "/model"), "provider": ("--provide
                       "base_url": ("--base-url", "/model"), "reasoning": ("--reasoning", "/reasoning"),
                       "yolo": ("--yolo", "/yolo"), "toolsets": ("-t/--toolsets", None),
                       "skills": ("-s/--skills", None), "verbose": ("-v/--verbose", None), "cwd": ("--in", None)}
+# The run budget is not a route a slash command switches: the session keeps the budget it was created
+# with and no resume edit exists, so the refusal names the two spells that actually work (t_f151e609).
+_RESUME_BUDGET_CLAUSE = ("--run-budget is frozen when the session is created: resume without it to keep this "
+                         "session's launch budget, or set the budget when creating a session (`--run-budget` at "
+                         "creation, or `agent.run_budget_seconds` in config.yaml as the profile default)")
 
 
 def resume_policy_error(keys):
-    """The resume refusal naming each flag that differs from the session's frozen launch, and the way forward."""
-    hints = [_RESUME_FLAG_HINTS.get(key, ("--" + key.replace("_", "-"), None)) for key in keys]
-    flags = ", ".join(dict.fromkeys(flag for flag, _ in hints))
-    switch = " or ".join(dict.fromkeys(command for _, command in hints if command))
-    one = len(hints) == 1
-    them = "it" if one else "them"
-    after = f" and use {switch} after resuming to switch" if switch else f", or start a new session to use {them}"
-    return GatewayClientError(f"{_RESUME_POLICY_MISMATCH} {flags} {'differs' if one else 'differ'} from this "
-                              f"session's launch: resume without {them}{after}.")
+    """The resume refusal naming each flag that differs from the session's frozen launch, and the way
+    forward. ``run_budget`` gets its own recovery clause (no live edit exists); route flags keep the
+    shared text (resume without them, then the slash command that switches them)."""
+    hints = [_RESUME_FLAG_HINTS.get(key, ("--" + key.replace("_", "-"), None))
+             for key in keys if key != "run_budget"]
+    parts = []
+    if hints:
+        flags = ", ".join(dict.fromkeys(flag for flag, _ in hints))
+        switch = " or ".join(dict.fromkeys(command for _, command in hints if command))
+        one = len(hints) == 1
+        them = "it" if one else "them"
+        after = f" and use {switch} after resuming to switch" if switch else f", or start a new session to use {them}"
+        parts.append(f"{flags} {'differs' if one else 'differ'} from this session's launch: "
+                     f"resume without {them}{after}")
+    if "run_budget" in set(keys):
+        parts.append(_RESUME_BUDGET_CLAUSE)
+    return GatewayClientError(f"{_RESUME_POLICY_MISMATCH} {' '.join(parts)}.")
 
 
 def exit_on_resume_refusal(exc):
