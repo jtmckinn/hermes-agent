@@ -36,6 +36,10 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
 _GC_INTERVAL_SECONDS = 3600.0
 _HEALTH_WINDOW = 6
+# Calm "at capacity" line: same 5-minute rhythm as the stuck warning, so a board
+# saturated for hours prints one measured line per window instead of one per
+# tick (t_568f2370). The warning itself keeps its own 300 s throttle.
+_CAPACITY_LOG_INTERVAL = 300
 
 
 class GatewayKanbanWatchersMixin:
@@ -279,6 +283,7 @@ class GatewayKanbanWatchersMixin:
         # broken PATH, missing venv, or credential loss.
         bad_ticks = 0
         last_warn_at = 0
+        last_capacity_logged = 0
         results: Optional[list] = None
         hold_logged: Optional[str] = None
         dispatcher = _KanbanDispatcher(_kb, settings)
@@ -296,6 +301,11 @@ class GatewayKanbanWatchersMixin:
                 logger.exception("kanban dispatcher: zombie reaper failed")
 
             try:
+                now = int(time.time())
+                # Per-round: a hold round or a spawning round must never inherit
+                # the previous round's capacity verdict (it would silently mute
+                # the profile-health advice on an unrelated later warning).
+                capacity_line = ""
                 # Emergency stop (`hermes pause`) and any drain of THIS gateway: no
                 # auto-decompose or dispatch while new admissions cannot succeed;
                 # running workers finish naturally (INC-ONEUP-UPDATE-PAUSED-20261202:
@@ -343,16 +353,42 @@ class GatewayKanbanWatchersMixin:
                     results = await _to_thread_process_service(dispatcher.tick_once)
                     any_spawned = _log_spawn_results(results)
                     ready_pending = await _to_thread_process_service(dispatcher.ready_nonempty)
-                    bad_ticks = bad_ticks + 1 if ready_pending and not any_spawned else 0
-                now = int(time.time())
+                    if ready_pending and not any_spawned:
+                        benign, capacity_line = _kbd.capacity_verdict(
+                            res for _slug, res in (results or []))
+                        if benign:
+                            # Every slot is held by a worker we MEASURED alive:
+                            # the queue is waiting on capacity, not on a broken
+                            # venv. This tick is not evidence of a stuck
+                            # dispatcher, so it does not feed the stuck window —
+                            # and the page stays useful because a holder that
+                            # dies (or a cap we cannot read) still counts.
+                            # Throttled like the warning: saturation for hours
+                            # is one calm line per window, not one per tick.
+                            bad_ticks = 0
+                            if now - last_capacity_logged >= _CAPACITY_LOG_INTERVAL:
+                                logger.info(
+                                    "kanban dispatcher at capacity: %s — ready work is queued "
+                                    "for a free slot; every holder measured alive.", capacity_line)
+                                last_capacity_logged = now
+                        else:
+                            bad_ticks = bad_ticks + 1
+                    else:
+                        bad_ticks = 0
                 if bad_ticks >= _HEALTH_WINDOW and now - last_warn_at >= 300:
                     held = _kbd.describe_suppression(res for _slug, res in (results or []))
+                    # A capacity hold names its own cause and its holders, so the
+                    # profile-health hunt is dead advice there — it is the wording
+                    # that sent two bots off to inspect profile health over two
+                    # live workers (t_568f2370). A dead holder still lands here,
+                    # named as DEAD in the same line.
+                    advice = ("" if capacity_line
+                              else "Check profile health (venv, PATH, credentials) and ")
                     logger.warning(
                         "kanban dispatcher stuck: ready queue non-empty for "
-                        "%d consecutive ticks but 0 workers spawned.%s Check "
-                        "profile health (venv, PATH, credentials) and "
+                        "%d consecutive ticks but 0 workers spawned.%s %s"
                         "`hermes kanban list --status ready`.",
-                        bad_ticks, f" Last tick held back: {held}." if held else "",
+                        bad_ticks, f" Last tick held back: {held}." if held else "", advice,
                     )
                     last_warn_at = now
             except asyncio.CancelledError:

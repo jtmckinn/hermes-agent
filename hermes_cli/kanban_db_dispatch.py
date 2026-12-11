@@ -55,6 +55,84 @@ TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 
 
+# Measured liveness of a task row that currently occupies a concurrency slot.
+# ``UNCHECKED`` means the probe could not run; it is NEVER folded into "alive",
+# because a capacity page that guesses healthy is the blind spot this
+# diagnostic exists to close (t_568f2370, @pve's measured-cause rule).
+LIVENESS_ALIVE = "alive"
+LIVENESS_DEAD = "DEAD"
+LIVENESS_UNCHECKED = "UNCHECKED"
+LIVENESS_NO_PID = "no-pid"
+LIVENESS_FOREIGN = "FOREIGN-HOST"
+
+# Slot holders named in one diagnostic line. Caps are small by nature; the
+# bound only exists so a pathological board cannot mint a kilobyte-per-tick log.
+_MAX_CAPACITY_HOLDER_ROWS = 16
+
+
+@dataclass
+class SlotHolder:
+    """One task row occupying a concurrency slot, with its MEASURED liveness.
+
+    ``liveness`` is measured here, at the emitting tick, never inferred from
+    silence: ``heartbeat_age_s`` is the row's own silence in seconds and rides
+    beside the pid answer so a live-but-wedged worker reads as one number
+    instead of an adjective.
+    """
+
+    task_id: str
+    board: str
+    pid: Optional[int]
+    liveness: str
+    heartbeat_age_s: Optional[int] = None
+    assignee: Optional[str] = None
+
+    def render(self) -> str:
+        pid = f" pid {self.pid}" if self.pid else " no-pid"
+        hb = "" if self.heartbeat_age_s is None else f" hb {self.heartbeat_age_s}s"
+        who = f" ({self.assignee})" if self.assignee else ""
+        # Say what a non-local answer MEANS: a reader must not have to know
+        # that the pid belongs to another host to read the line correctly.
+        note = " (pid unreadable from this host)" if self.liveness == LIVENESS_FOREIGN else ""
+        return f"{self.task_id}@{self.board}{who}{pid} {self.liveness}{hb}{note}"
+
+
+@dataclass
+class CapacityHold:
+    """This tick claimed nothing because the slot budget was already full.
+
+    ``scope`` names which cap bound the tick — ``host`` (``kanban.max_in_progress``
+    across every board), ``board`` (the board's ``max_spawn``) or ``lane``
+    (``kanban.max_in_progress_per_profile`` on every spawnable card's assignee) —
+    the same three-way predicate ``scripts/kanban-dispatcher-liveness.sh`` calls
+    ``DISPATCH_LIVENESS_BUSY_HOST``. ``holders`` carries each slot's measured
+    liveness, which is what turns a dead-claim wedge from an investigation into
+    one line naming the dead pid (t_568f2370).
+    """
+
+    scope: str
+    running: int
+    cap: int
+    holders: list[SlotHolder] = field(default_factory=list)
+
+    @property
+    def holders_all_alive(self) -> bool:
+        """True only when holders were enumerated AND each one measured alive.
+
+        Empty is False on purpose: a cap we reached whose holders we could not
+        enumerate is not a proven-benign tick, and this stays alert-biased.
+        """
+        return bool(self.holders) and all(h.liveness == LIVENESS_ALIVE for h in self.holders)
+
+    def render(self) -> str:
+        named = ", ".join(h.render() for h in self.holders[:_MAX_CAPACITY_HOLDER_ROWS])
+        extra = len(self.holders) - _MAX_CAPACITY_HOLDER_ROWS
+        if extra > 0:
+            named += f" (+{extra} more)"
+        return (f"{self.scope} cap reached ({self.running}/{self.cap}) holders: "
+                f"{named or 'none enumerable'}")
+
+
 @dataclass
 class DispatchResult:
     """Outcome of a single ``dispatch`` pass.
@@ -127,6 +205,13 @@ class DispatchResult:
     pre-payload crash on an admission the owner already refuses, and a live claim keeps
     the zero-worker census above zero, starving a checked restart
     (INC-ONEUP-UPDATE-PAUSED-20261202)."""
+    capacity_hold: Optional[CapacityHold] = None
+    """The tick was bounded by a concurrency cap that was already full. ``None``
+    when no cap bound it, which is the alert-biased default: an unreadable cap
+    must keep the stuck warning rather than be read as "at capacity, all well".
+    Carries the running/cap numbers and every slot holder with its measured
+    liveness, so ``describe_suppression`` can name the cause instead of
+    advising a profile-health hunt over live workers (t_568f2370)."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -138,10 +223,17 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     CLI daemon and the embedded gateway dispatcher, which otherwise report a
     bare zero-spawn count while ``hermes kanban tail`` is the only place the
     guard reason is written (#111910).
+
+    A full slot set is a reason too, and the commonest one: ``at_capacity=host
+    cap reached (8/8) holders: t_x pid 123 alive hb 12s, t_y pid 456 DEAD`` and
+    ``per_profile_capped=alice@4`` say which bound held the tick and who is
+    standing in it, measured rather than inferred (t_568f2370).
     """
     counts: dict[str, int] = {}
     pressure: Optional[str] = None
     hold: Optional[str] = None
+    capacity: Optional[CapacityHold] = None
+    lanes: dict[str, int] = {}
     for res in results:
         if res is None:
             continue
@@ -151,16 +243,49 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
         if res.skipped_locked:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
+        for _task_id, lane_name, current in res.skipped_per_profile_capped:
+            lanes[lane_name or "?"] = max(lanes.get(lane_name or "?", 0), int(current))
         if res.memory_pressure:
             pressure = res.memory_pressure
         if res.admission_hold:
             hold = res.admission_hold
+        if res.capacity_hold is not None:
+            capacity = res.capacity_hold
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     if pressure:
         parts.append(f"memory_pressure={pressure}")
     if hold:
         parts.append(f"admission_hold={hold}")
+    if capacity is not None:
+        parts.append(f"at_capacity={capacity.render()}")
+    if lanes:
+        parts.append("per_profile_capped=" + ",".join(
+            f"{name}@{running}" for name, running in sorted(lanes.items())))
     return ", ".join(parts)
+
+
+def capacity_verdict(results: Iterable[Optional[DispatchResult]]) -> tuple[bool, str]:
+    """``(benign, line)`` for a tick that claimed nothing: was it full slots?
+
+    ``line`` is the rendered capacity hold (``""`` when no cap bounded the tick),
+    and ``benign`` says every named holder MEASURED alive with nothing else
+    holding the tick back. Alert-biased by construction: no capacity hold, no
+    enumerable holders, an UNCHECKED probe, or memory pressure in play all keep
+    the caller on the stuck-warning path. Dead holders still page — and the
+    ``line`` names them, which is the whole point (t_568f2370).
+    """
+    capacity: Optional[CapacityHold] = None
+    pressured = False
+    for res in results:
+        if res is None:
+            continue
+        if res.capacity_hold is not None:
+            capacity = res.capacity_hold
+        if res.memory_pressure:
+            pressured = True
+    if capacity is None:
+        return (False, "")
+    return (capacity.holders_all_alive and not pressured, capacity.render())
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -1867,6 +1992,130 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
     return total
 
 
+def _slot_liveness(
+    pid: Optional[int],
+    worker_started_at: Any = None,
+    claim_lock: Optional[str] = None,
+) -> str:
+    """Measured liveness of one slot holder — never an inference, and never a
+    local answer about a remote process.
+
+    ``no-pid`` is its own answer (a claim row with no worker is a different
+    fault from a dead one). A claim issued by ANOTHER HOST is ``FOREIGN-HOST``:
+    its pid means nothing here, and reading it with a local probe would call a
+    stranger's recycled number "alive" and mute the warning this line exists to
+    keep — the same host predicate ``_reclaim_dead_workers`` uses, so the page
+    also says which reclaim leg cannot free the slot. A probe that could not
+    run is ``UNCHECKED``: silence proves QUIET, not GONE, and a capacity line
+    that guessed healthy would recreate the exact blind spot it replaced
+    (t_568f2370).
+
+    Liveness asks :func:`_worker_alive`, not bare pid existence: after a reboot
+    or any PID recycle an unrelated process owns the number, and a holder whose
+    pid got recycled is precisely the wedge that must still page.
+    """
+    if not pid:
+        return LIVENESS_NO_PID
+    if claim_lock:
+        try:
+            if not str(claim_lock).startswith(_kb._host_prefix()):
+                return LIVENESS_FOREIGN
+        except Exception:
+            return LIVENESS_UNCHECKED
+    try:
+        return LIVENESS_ALIVE if _worker_alive(int(pid), worker_started_at) else LIVENESS_DEAD
+    except Exception:
+        return LIVENESS_UNCHECKED
+
+
+def _holder_age_s(last_heartbeat_at: Any) -> Optional[int]:
+    """Seconds since the row's own heartbeat, or ``None`` when it never had one."""
+    if isinstance(last_heartbeat_at, (int, float)):
+        return max(0, int(time.time() - last_heartbeat_at))
+    return None
+
+
+def _board_holder_rows(
+    conn: sqlite3.Connection,
+    board_label: str,
+    limit: int,
+) -> list[SlotHolder]:
+    """``SlotHolder`` rows for ``running`` tasks in one board DB, liveness measured.
+
+    The heartbeat column is optional on purpose: a board whose schema predates
+    it (or a partial migration) must still yield its holders rather than an
+    empty list, which would silently read as "cap full, holders unknown".
+    """
+    if limit <= 0:
+        return []
+    rows: list[SlotHolder] = []
+    sql = ("SELECT id, assignee, worker_pid, last_heartbeat_at, worker_started_at, claim_lock "
+           "FROM tasks WHERE status = 'running' ORDER BY priority DESC, started_at ASC")
+    try:
+        fetched = list(conn.execute(sql))
+    except Exception:
+        try:
+            fetched = [(r[0], r[1], r[2], None, None, None) for r in conn.execute(
+                "SELECT id, assignee, worker_pid FROM tasks WHERE status = 'running'")]
+        except Exception:
+            return rows
+    for row in fetched[:limit]:
+        rows.append(SlotHolder(
+            task_id=str(row[0]), board=board_label, assignee=row[1],
+            pid=int(row[2]) if row[2] else None,
+            liveness=_slot_liveness(row[2], row[4], row[5]),
+            heartbeat_age_s=_holder_age_s(row[3]),
+        ))
+    return rows
+
+
+def running_slot_holders(
+    conn: sqlite3.Connection,
+    board: Optional[str] = None,
+    *,
+    limit: int = _MAX_CAPACITY_HOLDER_ROWS,
+) -> list[SlotHolder]:
+    """Every task row holding a slot against this tick's budget, with liveness.
+
+    Same cross-board walk as :func:`count_running_tasks_other_boards` (boards
+    matched by resolved DB path, fails open per board), because the host cap is
+    a HOST number: naming only this board's rows would hide the holder that is
+    actually standing in the slot. Ordered with any non-alive holder first so
+    truncation can never drop the actionable row.
+    """
+    holders = _board_holder_rows(conn, str(board or _kb.DEFAULT_BOARD), limit)
+    if len(holders) >= limit:
+        return holders
+    try:
+        current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
+    except Exception:
+        current_path = None
+    try:
+        boards = _kb.list_boards(include_archived=False)
+    except Exception:
+        boards = []
+    for meta in boards:
+        slug = meta.get("slug") or _kb.DEFAULT_BOARD
+        try:
+            path = _kb.kanban_db_path(board=slug).expanduser()
+            if current_path is not None and str(path.resolve()) == current_path:
+                continue
+            if not path.exists():
+                continue
+            other = _kbc.connect(board=slug)
+            try:
+                holders.extend(_board_holder_rows(other, slug, limit - len(holders)))
+            finally:
+                with contextlib.suppress(Exception):
+                    other.close()
+        except Exception:
+            continue
+        if len(holders) >= limit:
+            break
+    holders.sort(key=lambda h: (h.liveness == LIVENESS_ALIVE, h.task_id))
+    return holders
+
+
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
     """Classify system memory pressure: ok/elevated/critical/unknown.
 
@@ -2180,12 +2429,20 @@ def _tick_spawn_budget(
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
         if running_count >= max_spawn:
+            result.capacity_hold = CapacityHold(
+                scope="board", running=running_count, cap=int(max_spawn),
+                holders=running_slot_holders(conn, board),
+            )
             return False, None
         spawn_budget = max_spawn - running_count
 
     if max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
+            result.capacity_hold = CapacityHold(
+                scope="host", running=total_running, cap=int(max_in_progress),
+                holders=running_slot_holders(conn, board),
+            )
             return False, None
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:
@@ -2375,6 +2632,19 @@ def _dispatch_once_locked(
             continue
         if _dispatch_lane_task(conn, row, row["assignee"], result, lane="review", **lane_kwargs):
             spawned += 1
+    if not spawned and per_profile_cap is not None and result.skipped_per_profile_capped:
+        # Every spawnable card was deferred by the per-profile lane cap: the same
+        # BUSY_HOST shape as a full host cap, reached through the LANE predicate
+        # of ``scripts/kanban-dispatcher-liveness.sh`` instead of the host
+        # counter. Name those lanes' own holders, so "at capacity" stays a
+        # measurement here too and a dead lane holder is still visible.
+        capped_lanes = {lane for (_tid, lane, _n) in result.skipped_per_profile_capped}
+        result.capacity_hold = CapacityHold(
+            scope="lane",
+            running=max(int(n) for (_tid, _lane, n) in result.skipped_per_profile_capped),
+            cap=int(per_profile_cap),
+            holders=[h for h in running_slot_holders(conn, board) if h.assignee in capped_lanes],
+        )
     return result
 
 
