@@ -106,6 +106,48 @@ def test_final_refusal_stays_an_explicit_failure(home, monkeypatch):
     assert _pending(home) == []
 
 
+def test_a_refusal_crossing_the_rpc_boundary_still_parks(home, monkeypatch):
+    """The LIVE surface: a cron producer is a CLIENT, so it sees ``GatewayRPCError``, not the
+    authority's in-process ``AuthorityRefusal``. ``str(exc)`` is the bounded code and there is no
+    ``.reason`` attribute — measured against a real Bot Chat pinned at 32/32 on 2026-12-11, where a
+    park keyed on ``.reason`` alone still booked ``delivery_failed`` with nothing parked.
+    """
+    from hermes_cli.gateway_client import GatewayRPCError
+
+    def boom(home_, owner, message, *, delivery_id, notification_category="result"):
+        raise GatewayRPCError("queue_full", code=-32000)
+
+    monkeypatch.setattr(mailbox, "deliver_to_live_owner", boom)
+    job = _job()
+    assert delivery._deliver_result(job, "Playwright Facebook auth RECOVERED") is None
+    records = _pending(home)
+    assert len(records) == 1
+    assert "Playwright Facebook auth RECOVERED" in json.loads(records[0].read_text())["content"]
+
+
+def test_a_final_refusal_from_the_client_side_stays_terminal(home, monkeypatch):
+    from hermes_cli.gateway_client import GatewayRPCError
+
+    monkeypatch.setattr(mailbox, "deliver_to_live_owner",
+                        lambda *a, **k: (_ for _ in ()).throw(GatewayRPCError("permission_denied")))
+    outcome = delivery._deliver_result(_job(), "payload")
+    assert outcome and "unverified" in outcome
+    assert _pending(home) == []
+
+
+def test_wire_reason_code_reads_the_closed_vocabulary_only():
+    """Whichever side the refusal came from, only a known code may turn a send into a park."""
+    from hermes_cli.gateway_client import GatewayRPCError
+    from persistence.core.errors import AuthorityRefusal
+
+    assert delivery._wire_reason_code(AuthorityRefusal("runtime_draining")) == "runtime_draining"
+    assert delivery._wire_reason_code(GatewayRPCError("queue_full")) == "queue_full"
+    assert delivery._wire_reason_code(
+        GatewayRPCError("server error", data={"reason": "session_busy"})) == "session_busy"
+    assert delivery._wire_reason_code(ValueError("Bot Chat delivery exploded")) == ""
+    assert delivery._wire_reason_code(ValueError("queue_full")) == "queue_full"
+
+
 def test_refusal_marked_not_admitted_is_not_parked(home, monkeypatch):
     """``admitted=False`` means the outcome is UNKNOWN (another writer holds the chat).
 

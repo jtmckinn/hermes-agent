@@ -812,6 +812,30 @@ _OWNER_STATE_REFUSALS_FALLBACK = frozenset({
 })
 
 
+def _wire_reason_code(exc: BaseException) -> str:
+    """The bounded wire code of an owner refusal, from whichever side of the boundary it arrived.
+
+    Inside the gateway process the authority refuses with ``AuthorityRefusal`` and carries the code
+    on ``.reason``. A cron producer is a CLIENT: the refusal crosses the RPC boundary as
+    ``GatewayRPCError``, whose documented contract is that ``str(exc)`` IS the bounded reason code
+    (``.code`` is the JSON-RPC number, ``.data`` the scalar extras). Reading only ``.reason`` was the
+    follow-up defect found by the first live saturation proof (2026-12-11, 32/32 pinned Bot Chat):
+    the caller saw ``GatewayRPCError('queue_full')`` with no such attribute, took the terminal
+    fallthrough, and the alert was still booked ``delivery_failed`` with nothing parked.
+
+    Only a code in the authority's own closed vocabulary is ever returned, so arbitrary exception
+    text can never turn a real rejection into a park.
+    """
+    data = getattr(exc, "data", None)
+    for value in (getattr(exc, "reason", None),
+                  data.get("reason") if isinstance(data, dict) else None,
+                  str(exc)):
+        text = str(value or "").strip()
+        if text and text in _owner_state_refusals():
+            return text
+    return ""
+
+
 def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                          for_failure: bool = False) -> Optional[str]:
     """Admit job output to the target profile's authority as a real inbound Bot Chat turn.
@@ -903,9 +927,8 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         # it under the same id like the not-running case and let a later tick hand it off. A refusal
         # marked ``admitted=False`` keeps its explicit unverified string: its outcome is unknown, so
         # parking it could double-send, and only ``settle`` can tell a no-send from an admission.
-        reason = str(getattr(exc, "reason", "") or "")
-        if (reason and reason in _owner_state_refusals()
-                and getattr(exc, "admitted", True) is not False and key and home and target):
+        reason = _wire_reason_code(exc)
+        if (reason and getattr(exc, "admitted", True) is not False and key and home and target):
             from cron.bot_chat_legacy import defer
             defer(key, job, content, home, for_failure=for_failure)
             job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
