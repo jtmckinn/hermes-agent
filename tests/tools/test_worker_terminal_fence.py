@@ -891,3 +891,26 @@ def test_handoff_checkpoint_commits_before_survivor_mark(
     finally:
         monkeypatch.undo()
         registry.kill_all(source="process.kill")
+
+
+def test_absent_pid_without_scope_fences_not_survives():
+    """Regression (t_31001273, 2026-12-13): a foreground entry with no
+    systemd_unit whose exact PID is absent (recycled or reaped) MUST fence.
+    The old code returned 'survivor' for the no-unit dead-PID case, so reclaim
+    deferred forever (~1577 events) and the card stayed 'running' though every
+    PID of its run was gone on an unchanged boot. This proves death by absence:
+    a recycled PID reads alive and falls through to the identity check instead."""
+    entry = {"pid": 4_000_000_000, "pgid": 4_000_000_000, "kind": "foreground",
+             "systemd_unit": "", "scope_owned": False, "start_ticks": None}
+    assert not wtf._pid_alive(entry["pid"])
+    assert wtf._terminate_entry(entry) == "fenced"
+
+
+def test_absent_pid_recycled_identity_still_gated():
+    """A dead PID that has been recycled reads alive, so it must NOT take the
+    absence branch: with mismatched identity and no unit it stays a survivor
+    (we never signal a PID we cannot identify). Guards the fix from over-reaching."""
+    entry = {"pid": os.getpid(), "pgid": os.getpid(), "kind": "foreground",
+             "systemd_unit": "", "scope_owned": False, "start_ticks": "999999999"}
+    assert wtf._pid_alive(entry["pid"])
+    assert wtf._terminate_entry(entry) == "survivor"

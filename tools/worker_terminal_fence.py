@@ -637,7 +637,14 @@ def _terminate_entry(entry: dict[str, Any]) -> str:
         return "survivor"
     unit = str(entry.get("systemd_unit") or "")
     if not _pid_alive(pid):
-        return "fenced" if unit and _stop_owned_scope(entry) else "survivor"
+        # Absence of the exact PID proves death: a recycled PID would read
+        # alive and fall through to the identity check below, so this branch
+        # can only mean "no process holds this PID". A uniquely-owned scope is
+        # additionally stopped by name; with no scope there is nothing left to
+        # signal and the entry must fence, or reclaim defers forever.
+        if not unit:
+            return "fenced"
+        return "fenced" if _stop_owned_scope(entry) else "survivor"
     if not _identity_matches(entry):
         # Recycled or unreadable identity: zero signals. A uniquely-owned scope
         # may still be stopped because its name, not the PID, is the authority.
