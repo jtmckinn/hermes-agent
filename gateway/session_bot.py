@@ -97,8 +97,13 @@ def _scan_records(root, pins=None):
         try:
             record = _read(path)
             problem = None if record is None else _record_shape_error(path, record)
-            if problem is not None and pins is not None and _is_pre_admission_pin(path, record):
-                pins.append((path, record, path.stat().st_mtime))
+            if problem is not None and _is_pre_admission_pin(path, record):
+                # A valid in-flight pin is not malformed: an owner scan collects it for the grace
+                # window, every other scan skips it SILENTLY. It has no ``admission_id`` because it
+                # was written before the admission — the designed shape. Warning per scan over it
+                # was noise while the pin aged (pve, 2026-12-13: 5 warnings before the withdrawal).
+                if pins is not None:
+                    pins.append((path, record, path.stat().st_mtime))
                 continue
         except (OSError, ValueError) as exc:
             record, problem = None, str(exc)
@@ -835,6 +840,35 @@ def _refused_answer(record):
                                    'message', 'reply', 'error', 'reason')}
 
 
+async def _recent_identical_admission(authority, actor, home, root, identity):
+    """The answer for a body this mailbox has already admitted, or None.
+
+    A delivery id is the sender's idempotency key, but a producer that re-pins under a FRESH id
+    after a pre-admission withdrawal steps around that key: one 4526-char body was admitted three
+    times as byte-identical messages in the same second (state.db ids 159811/159822/159831), and
+    one wake-worthy alert woke its profile three times (pve, 2026-12-13). Inside the pin-grace
+    window an already-admitted record with the same message, author, category and writer IS the
+    delivery this request asks for: it answers with that receipt and nothing is admitted twice.
+    Outside the window identical text is a new delivery, and so is another writer's."""
+    from gateway.owner_identity import same_owner
+    message, author, category = identity
+    cutoff = time.time() - _PIN_GRACE_SECONDS
+    for path, record in _scan_records(root):
+        if not record.get('admission_id') or record['message'] != message:
+            continue
+        if (record.get('author') != author
+                or record.get('notification_category', 'result') != category
+                or not same_owner(record['principal_id'], actor.subject)):
+            continue
+        try:
+            admitted_at = path.stat().st_mtime
+        except OSError:
+            continue
+        if admitted_at >= cutoff:
+            return await _receipt_answer(authority, actor, home, record, identity)
+    return None
+
+
 async def _receipt_answer(authority, actor, home, record, identity, retry_path=None):
     """The answer an id's existing receipt gives, or None when it has none yet: an admitted id's
     published result (after its one retry when ``retry_path`` is given), or a terminal refusal
@@ -869,6 +903,9 @@ async def _deliver(connection, params):
                 return answer
             if record is not None:
                 raise AuthorityRefusal('unknown_execution')
+            replay = await _recent_identical_admission(authority, actor, home, root, identity)
+            if replay is not None:
+                return replay
             holder = authority_persistence(authority).sessions.get_by_title('Bot Chat')
             ref, live, entry = await _target(authority, actor)
             pinned = params.get('session_id', entry.session_id)
@@ -992,6 +1029,21 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
             # Refused for good with nothing committed: a terminal receipt, not an unknown pin.
             logging.getLogger(__name__).info('Bot Chat delivery %s refused (%s)', key, exc.reason)
             await refuse_pin(home, key)
+        raise
+    except Exception as exc:
+        # The admission call finished and nothing committed (a dial that died mid-request, a
+        # timeout, an internal fault): this pin can never land, so settle it now instead of letting
+        # it age. Left in place it cost the same-id resend the whole ``_PIN_GRACE_SECONDS`` window
+        # plus a malformed-receipt warning per scan (pve, 2026-12-13: warnings x5, withdrawn at age
+        # 350s, ~6 min of latency before the resend could admit). If a row IS visible the INSERT may
+        # still land after us: keep the explicit unknown record for the owner scan, as above.
+        try:
+            committed = _admission_at(authority, ref.session_id, 'bot:' + key) is not None
+        except Exception:
+            committed = True  # absence unprovable: keep the pin, the grace window decides
+        if not committed:
+            logging.getLogger(__name__).info('Bot Chat delivery %s was not admitted (%s)', key, type(exc).__name__)
+            await withdraw_pin(home, key)
         raise
     record.update(status='canonical', admission_id=receipt.admission_id)
     record.update(_result(authority, record))

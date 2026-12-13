@@ -480,13 +480,28 @@ def _wait_live_dm(home: str, delivery_id: str, *, dm_file: str | os.PathLike | N
     status = record["status"] if record else "ambiguous"
     payload = {key: record[key] for key in ("reply", "error", "reason") if record and record.get(key)}
     payload.update(status=status, delivery_id=delivery_id)
+    if status == "ambiguous":
+        # ``ambiguous`` only proves the polls could not read a terminal answer — a dial that died
+        # says nothing about the delivery itself. Re-read the owner's durable receipt for a bounded
+        # grace: when it shows the message settled, the wait reports that, with the last poll's
+        # error text still in the payload (pve, 2026-12-13: a parked transfer that printed a 13 KB
+        # GatewayRPCError and exited 1 for a record that transferred fine, and the wrapper's
+        # failure-noise artifact for a delivery that had landed).
+        settled = _confirm_settled_receipt(home, delivery_id)
+        if settled is not None:
+            status = "settled"
+            payload["status"] = "settled"
+            if settled.get("admission_id"):
+                payload["admission_id"] = settled["admission_id"]
+            if settled.get("reply") and not payload.get("reply"):
+                payload["reply"] = settled["reply"]
     if status in ("queued", "claimed", "ambiguous"):
         payload["detail"] = "Delivery remains pending or its outcome is unknown. Do not resend; receipt is retained."
         state = _live_target_state(dm_file) or ("unreachable" if unreachable else None)
         if state:
             # A bound that lapses on a teammate parked on its own user is that, never a silent timeout.
             payload["target_state"] = state
-    elif status == "settled" and dm_file is not None:
+    if status == "settled" and dm_file is not None:
         # The intent carries the message plaintext so a retry can replay the SAME delivery id;
         # once the owner settled it nothing retries, so it goes along with the dm file (same
         # plaintext) — the live branch returns before _run_delivery's own unlink.
@@ -497,6 +512,33 @@ def _wait_live_dm(home: str, delivery_id: str, *, dm_file: str | os.PathLike | N
     who = f"@{Path(home).name}" if Path(home).parent.name == "profiles" else "Your teammate"
     print(json.dumps({"outcome": outcome_line(who, payload), **payload}))
     return 0 if status in ("settled", "queued", "claimed") else 1
+
+
+_LIVE_SETTLE_CONFIRM_SECONDS = 30.0
+_LIVE_SETTLE_CONFIRM_INTERVAL = 0.5
+
+
+def _confirm_settled_receipt(home: str, delivery_id: str,
+                             deadline_seconds: Optional[float] = None) -> Optional[dict]:
+    """The owner's mailbox receipt when it shows this delivery settled, re-read for a bounded
+    grace; None otherwise. A wait that ends ``ambiguous`` only proves the polls could not read the
+    record — the transfer may still have landed. Bounded, and it never invents a result: without a
+    settled receipt inside the grace the unresolved status stands unchanged.
+    """
+    from bots.live_delivery import _poll_receipt
+
+    if deadline_seconds is None:
+        deadline_seconds = _LIVE_SETTLE_CONFIRM_SECONDS
+    until = time.monotonic() + deadline_seconds
+    while True:
+        receipt = _poll_receipt(Path(home), delivery_id)
+        if (isinstance(receipt, dict) and receipt.get("admission_id")
+                and receipt.get("status") == "settled"):
+            return receipt
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(_LIVE_SETTLE_CONFIRM_INTERVAL, remaining))
 
 
 def _live_target_state(dm_file: str | os.PathLike | None) -> Optional[str]:
