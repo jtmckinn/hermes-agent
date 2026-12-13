@@ -1236,6 +1236,18 @@ function Stage-Repository {
             if ($LASTEXITCODE) { Fail "cannot count commits before reset" git_reset_failed }
             [long]$dropped = 0
             if (-not [long]::TryParse("$droppedText".Trim(), [ref]$dropped)) { Fail "cannot count commits before reset" git_reset_failed }
+            # Commits on the branch being updated exist nowhere else; silently
+            # resetting them is the loss `hermes update` now refuses, and the
+            # installer must not reintroduce it. Refuse with nothing moved.
+            # HERMES_UPDATE_ALLOW_LOCAL_AHEAD=1 accepts the rescue-parked reset
+            # explicitly — automation that means it (same token as the updater).
+            $allow = "$env:HERMES_UPDATE_ALLOW_LOCAL_AHEAD".Trim().ToLowerInvariant()
+            if ($dropped -gt 0 -and $allow -notin @('1','true','yes')) {
+                Write-Warn "branch '$Branch' carries $dropped local commit(s) origin/$Branch does not contain — refusing to reset --hard and drop them; nothing was changed"
+                Invoke-Native { git -C $InstallDir log --format='    %h %s' -10 "origin/$Branch..HEAD" 2>$null }
+                Log "Full list: git -C `"$InstallDir`" log origin/$Branch..HEAD"
+                Fail "local commits would be lost by the reset; push them first, or accept losing them to the rescue-parked reset with HERMES_UPDATE_ALLOW_LOCAL_AHEAD=1" local_ahead_refused
+            }
             if ($dropped -gt 0) {
                 Invoke-Native { git -C $InstallDir merge-base HEAD "origin/$Branch" 2>$null } | Out-Null
                 $rescueKind = if ($LASTEXITCODE -eq 0) { 'diverged' } else { 'orphan' }

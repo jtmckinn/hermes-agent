@@ -541,6 +541,7 @@ UPDATE_STOP_CLASSES = frozenset({
     "git_index_locked",       # git refused: another git process's .git/index.lock exists
     "git_timeout",            # a network git call hit the updater's time limit
     "head_moved",             # a ref moved during the update; HEAD is not the selected commit
+    "local_ahead_refused",    # the branch itself carries local commits; reset refused, nothing moved
     "local_changes_blocked",  # local changes git could not stash, or a dirty tree the ZIP will not overwrite
     "lock_held",              # (see above)
     "managed_install",        # (see above): HERMES_MANAGED installs refuse before any receipt
@@ -575,7 +576,7 @@ INSTALL_RUN_FAILURE_CLASSES = frozenset({
     "commit_not_on_branch", "curl_missing", "deps_install_failed", "dir_not_checkout", "download_digest_mismatch",
     "download_failed", "filesystem_error", "gateway_failed", "git_checkout_failed", "git_clone_failed",
     "git_extract_failed", "git_fetch_failed", "git_missing", "git_reset_failed", "interrupted",
-    "libstdcxx_missing", "local_changes_blocked", "none", "other", "products_build_failed",
+    "libstdcxx_missing", "local_ahead_refused", "local_changes_blocked", "none", "other", "products_build_failed",
     "python_install_failed", "setup_failed", "unsupported_platform", "uv_unusable",
 })
 # ---- end iuf c2 ----

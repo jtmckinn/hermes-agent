@@ -843,10 +843,30 @@ def _reconcile_diverged_checkout(git_cmd, branch: str, pre_pull_sha, *, target_r
             _record_stop("merge_conflict")
             sys.exit(1)
         return
+    # A local-ahead target branch is shape-identical to an upstream force-push, but its
+    # commits exist nowhere else: the safe default is to stop and name them, never to
+    # reset and mention the rescue ref in the noise. HERMES_UPDATE_ALLOW_LOCAL_AHEAD=1
+    # accepts the rescue-parked reset explicitly (automation that means it).
+    _ahead = (_git_run(git_cmd, ["rev-list", "--count", f"{merge_ref}..HEAD"]).stdout or "").strip()
+    if _ahead.isdigit() and int(_ahead) > 0 and \
+            os.environ.get("HERMES_UPDATE_ALLOW_LOCAL_AHEAD", "").strip().lower() not in {"1", "true", "yes"}:
+        print(f"✗ Branch '{branch}' carries {_ahead} local commit(s) the update target does not "
+              f"contain — refusing to reset --hard and drop them. Nothing was changed:")
+        _log = _git_run(git_cmd, ["log", "--format=    %h %s", "-10", f"{merge_ref}..HEAD"])
+        for _line in (_log.stdout or "").splitlines():
+            print(_line)
+        if int(_ahead) > 10:
+            print(f"    ... and {int(_ahead) - 10} more")
+        print(f"  Full list: git -C {_m().PROJECT_ROOT} log {merge_ref}..HEAD")
+        print("  Push them first, or accept the reset (the commits stay rescue-parked under "
+              "refs/hermes-update-backups/) with HERMES_UPDATE_ALLOW_LOCAL_AHEAD=1.")
+        _record_stop("local_ahead_refused")
+        sys.exit(1)
     # Same branch and proven non-ancestor: an upstream force-push/rebase may lose nothing,
     # while local commits on this branch lose everything. The reflog is only an expiring
     # recovery path, so park pre_pull_sha behind a rescue ref for BOTH, orphan divergence
-    # (no common ancestor: corrupted HEAD, re-init) included.
+    # (no common ancestor: corrupted HEAD, re-init) included. HERMES_UPDATE_ALLOW_LOCAL_AHEAD=1
+    # reaches this path on a local-ahead checkout.
     merge_base_result = _git_run(git_cmd, ["merge-base", "HEAD", merge_ref])
     has_common_ancestor = bool(
         merge_base_result.returncode == 0 and merge_base_result.stdout.strip())

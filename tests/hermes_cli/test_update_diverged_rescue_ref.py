@@ -73,6 +73,9 @@ def test_hermes_update_keeps_local_commit_behind_a_rescue_ref(
     """The real apply path: ff-only fails, the reconcile resets, the local commit stays reachable."""
     checkout, local_sha = diverged_checkout
     monkeypatch.setattr(update_cmd._m(), "PROJECT_ROOT", checkout)
+    # The local-ahead default is now to refuse (test_update_local_ahead_guard.py);
+    # this test owns the accepted-reset path, which still rescue-parks the dropped HEAD.
+    monkeypatch.setenv("HERMES_UPDATE_ALLOW_LOCAL_AHEAD", "1")
 
     update_cmd._pull_updates(
         GIT, "main", None, prompt_for_restore=False, gw_input_fn=None,

@@ -77,6 +77,9 @@ def test_install_sh_repository_stage_parks_local_commits_before_reset(tmp_path: 
     env = os.environ | {
         "HERMES_HOME": str(tmp_path / "hermes-home"),
         "HERMES_INSTALL_DIR": str(managed),
+        # This test owns the accepted-reset path; the default is now to refuse
+        # (see test_install_sh_repository_stage_refuses_local_ahead_without_override).
+        "HERMES_UPDATE_ALLOW_LOCAL_AHEAD": "1",
     }
 
     result = subprocess.run(
@@ -97,6 +100,9 @@ def test_install_sh_repository_stage_parks_local_commits_before_reset(tmp_path: 
 def test_install_ps1_repository_stage_parks_local_commits_before_reset(tmp_path: Path) -> None:
     managed, local_sha = _diverged_managed_checkout(tmp_path)
     env = os.environ.copy()
+    # This test owns the accepted-reset path; the default is now to refuse
+    # (see test_install_ps1_repository_stage_refuses_local_ahead_without_override).
+    env["HERMES_UPDATE_ALLOW_LOCAL_AHEAD"] = "1"
     if os.name != "nt":
         # pwsh on POSIX cannot execute the Windows-only pinned Git archive.
         # Seed its exact PM store slot with the real host Git, then invoke the
@@ -126,3 +132,77 @@ def test_install_ps1_repository_stage_parks_local_commits_before_reset(tmp_path:
 
     assert result.returncode == 0, result.stdout + result.stderr
     _assert_local_commit_parked(managed, local_sha, result.stdout + result.stderr)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.skipif(
+    shutil.which("git") is None or shutil.which("bash") is None,
+    reason="needs git and bash",
+)
+def test_install_sh_repository_stage_refuses_local_ahead_without_override(tmp_path: Path) -> None:
+    """Without HERMES_UPDATE_ALLOW_LOCAL_AHEAD the reset is refused: the branch's
+    own commits exist nowhere else, so the rerun must stop, not park-and-proceed."""
+    managed, local_sha = _diverged_managed_checkout(tmp_path)
+    head_before = _git(managed, "rev-parse", "HEAD")
+    env = os.environ | {
+        "HERMES_HOME": str(tmp_path / "hermes-home"),
+        "HERMES_INSTALL_DIR": str(managed),
+    }
+    env.pop("HERMES_UPDATE_ALLOW_LOCAL_AHEAD", None)
+
+    result = subprocess.run(
+        ["bash", str(INSTALL_SH), "--stage", "repository", "--non-interactive"],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+        check=False,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode != 0, out
+    assert "refusing to reset" in out, out
+    assert local_sha[:7] in out, out  # names the commit the reset would have dropped
+    assert _git(managed, "rev-parse", "HEAD") == head_before, "refusal must move nothing"
+    assert not _git(managed, "for-each-ref", "refs/hermes-update-backups/").strip(), \
+        "refusal must not write a rescue ref"
+
+
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.skipif(
+    shutil.which("git") is None or POWERSHELL is None,
+    reason="needs git and PowerShell",
+)
+def test_install_ps1_repository_stage_refuses_local_ahead_without_override(tmp_path: Path) -> None:
+    managed, local_sha = _diverged_managed_checkout(tmp_path)
+    head_before = _git(managed, "rev-parse", "HEAD")
+    env = os.environ.copy()
+    env.pop("HERMES_UPDATE_ALLOW_LOCAL_AHEAD", None)
+    if os.name != "nt":
+        lock = json.loads((REPO_ROOT / "pm" / "lock.json").read_text(encoding="utf-8"))
+        version = lock["packages"]["git"]["version"]
+        store = tmp_path / "tools"
+        cmd = store / f"git-{version}-win32-x64" / "cmd"
+        cmd.mkdir(parents=True)
+        git = shutil.which("git")
+        assert git is not None
+        (cmd / "git.exe").symlink_to(git)
+        (cmd / "git").symlink_to(git)
+        env["HERMES_RUNTIME_DIR"] = str(store)
+        env["PATH"] = str(cmd) + os.pathsep + env["PATH"]
+
+    result = subprocess.run(
+        [
+            POWERSHELL, "-NoProfile", "-File", str(INSTALL_PS1),
+            "-Stage", "repository", "-NonInteractive",
+            "-InstallDir", str(managed),
+            "-HermesHome", str(tmp_path / "hermes-home"),
+        ],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+        check=False,
+    )
+
+    out = result.stdout + result.stderr
+    assert result.returncode != 0, out
+    assert "refusing to reset" in out, out
+    assert local_sha[:7] in out, out
+    assert _git(managed, "rev-parse", "HEAD") == head_before, "refusal must move nothing"
+    assert not _git(managed, "for-each-ref", "refs/hermes-update-backups/").strip()

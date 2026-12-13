@@ -901,9 +901,22 @@ stage_repository() {
             # does, after parking the old tip.
             # Only commits absent from origin need a rescue ref. Keep the same
             # namespace as `hermes update` so its pruning and recovery work.
-            local dropped rescue_kind rescue_ref prior
+            local dropped rescue_kind rescue_ref prior _allow
             dropped="$(git -C "$INSTALL_DIR" rev-list --count "origin/$BRANCH..HEAD")" \
                 || fail "cannot count commits before reset" git_reset_failed
+            # Commits on the branch being updated exist nowhere else; silently
+            # resetting them is the loss `hermes update` now refuses, and the
+            # installer must not reintroduce it. Refuse with nothing moved.
+            # HERMES_UPDATE_ALLOW_LOCAL_AHEAD=1 accepts the rescue-parked reset
+            # explicitly — automation that means it (same token as the updater).
+            _allow="$(printf '%s' "${HERMES_UPDATE_ALLOW_LOCAL_AHEAD:-}" | tr '[:upper:]' '[:lower:]')"
+            case "$_allow" in 1|true|yes) _allow=1 ;; *) _allow="" ;; esac
+            if [ "$dropped" -gt 0 ] && [ -z "$_allow" ]; then
+                log_warn "branch '$BRANCH' carries $dropped local commit(s) origin/$BRANCH does not contain — refusing to reset --hard and drop them; nothing was changed"
+                git -C "$INSTALL_DIR" log --format='    %h %s' -10 "origin/$BRANCH..HEAD" 2>/dev/null
+                log "Full list: git -C \"$INSTALL_DIR\" log origin/$BRANCH..HEAD"
+                fail "local commits would be lost by the reset; push them first, or accept losing them to the rescue-parked reset with HERMES_UPDATE_ALLOW_LOCAL_AHEAD=1" local_ahead_refused
+            fi
             if [ "$dropped" -gt 0 ]; then
                 rescue_kind="diverged"
                 git -C "$INSTALL_DIR" merge-base HEAD "origin/$BRANCH" >/dev/null 2>&1 \
