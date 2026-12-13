@@ -367,6 +367,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             workspace_kind=ws_kind, workspace_path=ws_path, branch_name=branch_name,
             project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
             parents=tuple(args.parent or ()), triage=bool(getattr(args, "triage", False)),
+            urgent=bool(getattr(args, "urgent", False)),
             idempotency_key=getattr(args, "idempotency_key", None),
             max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
             max_retries=max_retries, model_override=getattr(args, "model_override", None),
@@ -953,10 +954,17 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
     priority = getattr(args, "priority", None)
+    urgent_mark = getattr(args, "urgent", False)
+    urgent_unmark = getattr(args, "not_urgent", False)
+    if urgent_mark and urgent_unmark:
+        return _err("kanban edit: --urgent and --not-urgent are mutually exclusive", 2)
     if result is None and (summary is not None or raw_metadata is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
-    if all(value is None for value in (title, body, priority, result)):
-        return _err("kanban edit: provide --title, --body, --priority, or --result", 2)
+    if all(value is None for value in (title, body, priority, result)) and not (
+            urgent_mark or urgent_unmark):
+        return _err(
+            "kanban edit: provide --title, --body, --priority, --urgent/--not-urgent, "
+            "or --result", 2)
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
@@ -965,6 +973,11 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             conn, args.task_id, title=title, body=body, priority=priority,
             result=result, summary=summary, metadata=metadata,
         )
+        if ok and (urgent_mark or urgent_unmark):
+            # The urgent mark has its own accessor because it is the bounded
+            # urgent admission lane's gate and must be event-recorded, not just
+            # written as an anonymous column update (t_4600783e).
+            ok = kb.set_task_urgent(conn, args.task_id, urgent=bool(urgent_mark))
     return _ok_or_err(
         ok,
         f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)",

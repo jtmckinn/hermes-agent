@@ -170,6 +170,20 @@ recycled PID gets killed on reclaim.
   `kanban_path_is_fenced(path)` denies mutations only on the dispatcher-pinned `HERMES_KANBAN_DB`
   or under that root, so a child working against a scratch `HERMES_HOME` keeps a writable board.
 
+- **Urgent admission lane is mark-gated and burst-bounded** (`kanban.urgent_burst` default 1,
+  `kanban.urgent_priority` default 0 = off). When the host cap is full, one tick may admit at most
+  `urgent_burst` extra tasks, and only cards carrying the explicit `urgent` mark (CLI `--urgent`,
+  `kanban_create(urgent=true)`, `edit --urgent`) — a high `priority` number alone never bursts unless
+  `urgent_priority` names that value. The decision is
+  `hermes_cli/kanban_db_dispatch_admission.py::evaluate_urgent_admission` (pure: config, live count,
+  queue, threshold) plus the head-first walk in `dispatch_tick_locked`; the slot goes to the head of
+  the ordinary queue before any out-of-order urgent card, so FIFO survives the exception. Admission is
+  re-evaluated against the LIVE running count at claim time (a card marked at `priority: 99` waits
+  for the tick after the slot-taker, never bursts alongside it), the lane NEVER preempts a running
+  worker, and every admission writes an `urgent_burst_admitted` event carrying the resolved threshold,
+  the burst config and the live count so the exception is auditable. `urgent_burst: 0` must behave
+  byte-for-byte like the pre-lane dispatcher (strict wall, no boot line, no event).
+
 ## Tests
 
 `tests/cron/`, `tests/hermes_cli/test_kanban*.py`, `tests/tools/test_kanban*.py`. Schedule parsing
