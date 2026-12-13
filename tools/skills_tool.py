@@ -800,7 +800,7 @@ SKILLS_LIST_SCHEMA = {
 
 SKILL_VIEW_SCHEMA = {
     "name": "skill_view",
-    "description": "Load a skill's SKILL.md, or one of its linked references, templates or scripts. The first call returns SKILL.md plus a 'linked_files' dict; call again with file_path to read one.",
+    "description": "Load a skill's SKILL.md, or one of its linked references, templates or scripts. The first call returns SKILL.md (large bodies are head-truncated with a content_note) plus a 'linked_files' dict; call again with file_path to read one, or file_path='SKILL.md' for the complete main body.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -823,10 +823,66 @@ registry.register(
     check_fn=check_skills_requirements, emoji="📚")
 
 
+# Default cap on the SKILL.md body a no-file_path ``skill_view`` returns. Full-body main views are
+# the fleet's largest tool-result producer (measured 78.9M chars/12h, mean 25K, p90 73K chars), and
+# tool results dominate resident context. A plain view therefore returns a head plus the
+# linked_files index, and the result itself names the re-call that fetches the whole body
+# (``file_path='SKILL.md'``, which stays whole, as do all linked files and every direct caller —
+# slash commands, cron prompt injection, preload). Undo: ``skills.view_head_chars: 0`` disables.
+_SKILL_VIEW_HEAD_CHARS_DEFAULT = 8000
+
+
+def _skill_view_head_cap() -> int:
+    """Resolved ``skills.view_head_chars`` (<=0 disables the bound); never raises."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = load_config_readonly().get("skills", {}).get("view_head_chars", _SKILL_VIEW_HEAD_CHARS_DEFAULT)
+        return int(raw)
+    except Exception:  # health: allow BLE001 -- fail-open to the default cap
+        return _SKILL_VIEW_HEAD_CHARS_DEFAULT
+
+
+def _bound_skill_view_result(result: str) -> str:
+    """Bound the SKILL.md body of a successful no-file_path ``skill_view`` result to
+    ``skills.view_head_chars`` characters (cut at a line boundary), keeping linked_files intact and
+    adding content_truncated/content_chars_shown/content_chars_total/content_note so the model can
+    fetch the rest. Anything unparseable, failed, short, or already whole passes through untouched."""
+    cap = _skill_view_head_cap()
+    if cap <= 0:
+        return result
+    try:
+        parsed = json.loads(result)
+    except Exception:  # health: allow BLE001 -- unparseable result passes through unbounded
+        return result
+    if not isinstance(parsed, dict) or not parsed.get("success"):
+        return result
+    content = parsed.get("content")
+    if not isinstance(content, str) or len(content) <= cap:
+        return result
+    head = content[:cap]
+    cut = head.rfind("\n")
+    if cut > cap // 2:
+        head = head[:cut]
+    total = len(content)
+    parsed["content"] = head
+    parsed["content_truncated"] = True
+    parsed["content_chars_shown"] = len(head)
+    parsed["content_chars_total"] = total
+    parsed["content_note"] = (
+        f"SKILL.md body bounded to the first {len(head)} of {total} characters "
+        "(skills.view_head_chars) to keep context lean; linked_files lists supporting files. "
+        "Call skill_view(name='" + str(parsed.get("name", "")) + "', file_path='SKILL.md') "
+        "for the complete body."
+    )
+    return _json(parsed)
+
+
 def _skill_view_with_bump(args, **kw):
     """Invoke skill_view, then bump view_count/use on success (best-effort). Repeat-view dedup
     mirrors read_file's unchanged-stub: a result byte-identical to one already served for the
-    same skill file in this session returns a short stub (cache cleared on context compression)."""
+    same skill file in this session returns a short stub (cache cleared on context compression).
+    The tool surface bounds the no-file_path body (see _SKILL_VIEW_HEAD_CHARS_DEFAULT); dedup
+    stores the bounded bytes so repeat views stub exactly as before."""
     name = args.get("name", "")
     task_id = kw.get("task_id")
     # The background-review fork shares the parent's task_id (prefix-cache parity). A stub there
@@ -834,7 +890,10 @@ def _skill_view_with_bump(args, **kw):
     # possibly-pruned transcript copy (#95976). No dedup in the fork; None also keeps its views
     # out of the parent's bucket.
     dedup_task_id = None if is_background_review() else task_id
-    result = skill_view(name, file_path=args.get("file_path"), task_id=task_id)
+    file_path_arg = args.get("file_path")
+    result = skill_view(name, file_path=file_path_arg, task_id=task_id)
+    if not (isinstance(file_path_arg, str) and file_path_arg.strip()):
+        result = _bound_skill_view_result(result)
     with suppress(Exception):
         parsed = json.loads(result)
         if isinstance(parsed, dict) and parsed.get("success"):
