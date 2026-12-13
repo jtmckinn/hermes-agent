@@ -15,6 +15,15 @@ import subprocess
 import pytest
 
 from hermes_cli import update_cmd
+# Import main at collection time, not lazily inside a fixture: hermes_cli.main
+# runs hermes_bootstrap.activate_dependencies on import, which reads the
+# payload manifest for the checkout root. The rest of tests/hermes_cli imports
+# main at module level, so that read lands during collection — before the
+# home-I/O guard activates at the test phase. A lazy import (``_m()``) defers
+# it into the guarded phase, which on a host whose checkout lives inside the
+# real hermes home (the fleet main host) is real-home I/O: exactly what this
+# file's guard refuses.
+from hermes_cli import main  # noqa: F401  (warm bootstrap/manifest caches at collection)
 
 GIT = ["git"]
 ENV = "HERMES_UPDATE_ALLOW_LOCAL_AHEAD"
@@ -41,6 +50,44 @@ def _pull():
     update_cmd._pull_updates(
         GIT, "main", None, prompt_for_restore=False, gw_input_fn=None,
         discard_local_changes=False, keep_stash=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_home_io(monkeypatch, tmp_path):
+    """Keep every resolution these tests can take off the operator's home.
+
+    Monkeypatching ``update_cmd.PROJECT_ROOT`` alone is not hermetic on hosts
+    whose checkout lives inside the real hermes home (the fleet main host):
+
+    * the live-system guard's gateway-spawn matcher calls
+      ``pm.environments.cli_launcher_names()``, whose first call per pytest
+      process (cold ``functools.cache`` — any single-file run) reads
+      ``<checkout-parent>/manifest.json``, i.e. the REAL home. A copy-lane
+      parent directory had always masked this;
+    * anything in the update path resolving the Hermes home from
+      ``HERMES_HOME``/``HOME``.
+
+    Serve the stable launcher names without disk I/O (the same shim
+    ``tests/gateway/test_status_store_launcher.py`` uses) and point the home
+    env vars at the per-test tmp dir. The whole point of this file's guard is
+    that the update path never touches the operator's home — so no skips and
+    no allow-lists: the real-home I/O simply does not happen.
+    """
+    from gateway import status as gateway_status
+
+    monkeypatch.setattr(
+        gateway_status,
+        "cli_launcher_names",
+        lambda: frozenset({"hermes", "hermes.exe"}),
+    )
+    gateway_status._gateway_command_subcommand.cache_clear()
+    home = tmp_path / "fake-home"
+    hermes_home = home / ".hermes"
+    hermes_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    yield
+    gateway_status._gateway_command_subcommand.cache_clear()
 
 
 @pytest.fixture()

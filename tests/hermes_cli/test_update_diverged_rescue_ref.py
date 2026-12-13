@@ -16,6 +16,10 @@ import subprocess
 import pytest
 
 from hermes_cli import update_cmd
+# Import main at collection time so hermes_bootstrap.activate_dependencies'
+# manifest read happens during collection, before the home-I/O guard activates
+# at the test phase (same reason as in test_update_local_ahead_guard.py).
+from hermes_cli import main  # noqa: F401  (warm bootstrap/manifest caches at collection)
 
 
 GIT = ["git"]
@@ -32,6 +36,33 @@ def _commit(repo, name, text):
     _git(repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
          "commit", "-q", "-m", f"add {name}")
     return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_home_io(monkeypatch, tmp_path):
+    """Same isolation as ``test_update_local_ahead_guard.py``: on a host whose
+    checkout lives inside the real hermes home, the live-system guard's
+    gateway-spawn matcher reads ``<checkout-parent>/manifest.json`` on its
+    first per-process call (cold cache — any single-file run), and the update
+    path may resolve the home from ``HERMES_HOME``/``HOME``. Serve the stable
+    launcher names without disk I/O and point the home env vars at the
+    per-test tmp dir; no skips, no allow-lists.
+    """
+    from gateway import status as gateway_status
+
+    monkeypatch.setattr(
+        gateway_status,
+        "cli_launcher_names",
+        lambda: frozenset({"hermes", "hermes.exe"}),
+    )
+    gateway_status._gateway_command_subcommand.cache_clear()
+    home = tmp_path / "fake-home"
+    hermes_home = home / ".hermes"
+    hermes_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    yield
+    gateway_status._gateway_command_subcommand.cache_clear()
 
 
 @pytest.fixture()
