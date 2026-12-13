@@ -1922,17 +1922,20 @@ Separate from `auxiliary.vision` (which picks the describer model): when the *ma
 
 ### Limiting auxiliary concurrency
 
-`max_concurrency` caps in-flight LLM calls for auxiliary tasks such as `compression` and `title_generation` across the whole process. `auxiliary.vision.max_concurrency` is excluded: it already controls only vision's CPU-bound image encode/resize workers, not LLM requests. This is most useful when:
+`auxiliary.max_concurrency` is the shared ceiling on in-flight LLM calls across **all** auxiliary tasks together — compression, session_search, memory provider, title_generation, web extraction, summarization, and vision's LLM request — enforced through both the sync and async entry points and every event loop in the process. It defaults to `1`, so auxiliary work is serialized by default and cannot stack concurrent calls on the route that serves them. Set it to `0` to disable the shared ceiling. The ceiling is enforced per process: a multiplexed gateway enforces one ceiling across all profiles it hosts, while separate CLI sessions and workers each enforce their own. Foreground chat calls are not auxiliary calls and are never queued behind auxiliary traffic.
+
+A `max_concurrency` set inside a task section caps that one task's in-flight LLM calls, independent of the other tasks; the effective limit for a task is min(per-task limit, shared ceiling). `auxiliary.vision.max_concurrency` is excluded from this accounting: it already controls only vision's CPU-bound image encode/resize workers, not LLM requests. Per-task caps are most useful when:
 
 - Many sessions can spawn background work simultaneously (Discord/Telegram channels, multiple terminals)
 - Your provider is rate-limited or going through an incident and retries would amplify the burst
 
-The default is unlimited. A typical safety cap is `2`:
+Leave a per-task limit unset (or set it to `0`) for no per-task cap. To let auxiliary tasks overlap again, raise or disable the shared ceiling:
 
 ```yaml
 auxiliary:
+  max_concurrency: 1        # shared ceiling across all auxiliary tasks (default)
   title_generation:
-    max_concurrency: 2
+    max_concurrency: 2      # per-task cap; effective limit = min(this, shared)
   compression:
     max_concurrency: 2
 ```

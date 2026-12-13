@@ -6009,7 +6009,7 @@ _COMPRESSION_TIMEOUT_FLOOR_SECONDS = 300.0
 
 # Read-time resolution of auxiliary.<task> (plugin defaults, inherit_from) lives in its own module;
 # re-exported here because callers and tests reach it as agent.auxiliary_client._get_auxiliary_task_config.
-from agent.auxiliary_task_config import _get_auxiliary_task_config
+from agent.auxiliary_task_config import _get_auxiliary_section, _get_auxiliary_task_config
 
 
 class CompressionFastLane(NamedTuple):
@@ -6204,11 +6204,120 @@ def _acquire_async_aux_semaphore(task: Optional[str]):
     return _cached_semaphore(tables, (hermes_home_key(), task), limit, asyncio.Semaphore)
 
 
+# Shared global auxiliary ceiling: one process-wide cap that spans every task and every event
+# loop, so one auxiliary call runs at a time for the whole process regardless of which task or
+# loop issues it (auxiliary.max_concurrency, default 1; 0/negative disables). The per-task
+# pools above stay as inner caps; this is the single outer ceiling, so the effective limit is
+# min(per-task, shared). A per-task pool larger than the global limit is not wasted: the
+# global still admits only ``auxiliary.max_concurrency`` calls at once, and the global can be
+# lowered below a task pool without touching that task's own key. Vision LLM calls are exempt
+# from the per-task pools only; they queue behind this ceiling like every other task (vision
+# encode/resize CPU concurrency stays on its own per-task key).
+_AUXILIARY_GLOBAL_DEFAULT_MAX_CONCURRENCY = 1
+_aux_global_semaphore: Optional[tuple[int, "_AuxGlobalPermit"]] = None
+
+
+class _AuxGlobalPermit:
+    """Handle on the shared ceiling semaphore for one auxiliary call.
+
+    The underlying ``threading.BoundedSemaphore`` is process-wide, so it bounds across
+    threads AND across every event loop. Sync waiters block on it directly. Async
+    waiters must NOT block a thread on it (that pins a worker-pool thread for the
+    whole queue wait and can stall interpreter shutdown) and must not use an
+    ``asyncio.Semaphore`` (bound to one loop), so ``acquire_async`` polls the same
+    semaphore from the loop. The handle tracks whether it holds a token: releasing a
+    never-acquired or already-released handle is a no-op, never an over-release that
+    would raise on the bounded semaphore or hand out a phantom extra slot.
+    """
+
+    __slots__ = ("_acquired", "_sem")
+
+    def __init__(self, sem: threading.BoundedSemaphore) -> None:
+        self._sem = sem
+        self._acquired = False
+
+    def acquire(self) -> None:
+        self._sem.acquire()
+        self._acquired = True
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        self._acquired = False
+        self._sem.release()
+
+    async def acquire_async(self) -> None:
+        """Acquire the loop-agnostic permit without blocking a thread or the loop.
+
+        Polls the shared ``threading.BoundedSemaphore`` at a 2 ms cadence. FIFO is
+        not guaranteed; auxiliary traffic is low-depth background work, so a short
+        handoff latency is acceptable. Cancellation-safe: the acquire and the token
+        bookkeeping share no await point, and a cancelled waiter that never took a
+        token releases nothing — the ceiling can neither leak nor oversell.
+        """
+        import asyncio
+        while True:
+            try:
+                if self._sem.acquire(blocking=False):
+                    self._acquired = True
+                    return
+                await asyncio.sleep(0.002)
+            except asyncio.CancelledError:
+                if self._acquired:  # token landed between acquire and cancellation
+                    self._acquired = False
+                    self._sem.release()
+                raise
+
+
+def _get_auxiliary_global_max_concurrency() -> Optional[int]:
+    """``auxiliary.max_concurrency`` as a positive int, or None when explicitly disabled.
+
+    The ceiling defaults to 1 (one auxiliary call in flight per process) when the key is
+    absent or malformed; an explicit 0 or negative disables it. Numeric strings are
+    accepted (``hermes config set`` stores them). Reads ``auxiliary`` directly (never
+    the per-task resolver, which forwards unknown task names to the vision CPU pool).
+    """
+    section = _get_auxiliary_section()
+    raw = section.get("max_concurrency") if isinstance(section, dict) else None
+    if raw is None:
+        return _AUXILIARY_GLOBAL_DEFAULT_MAX_CONCURRENCY
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):  # malformed → serialized default
+        return _AUXILIARY_GLOBAL_DEFAULT_MAX_CONCURRENCY
+    return value if value > 0 else None
+
+
+def _acquire_aux_global_permit() -> Optional[Any]:
+    """Get the shared global permit handle, or None when the ceiling is off.
+
+    The returned handle (or a bare ``threading.BoundedSemaphore`` patching tests) exposes
+    ``acquire()``/``release()``; the async entry point uses its ``acquire_async()``.
+    """
+    limit = _get_auxiliary_global_max_concurrency()
+    if limit is None:
+        return None
+    global _aux_global_semaphore
+    with _aux_sem_lock:
+        entry = _aux_global_semaphore
+        if entry is None or entry[0] != limit:
+            _aux_global_semaphore = entry = (limit, _AuxGlobalPermit(threading.BoundedSemaphore(limit)))
+            logger.info(
+                "auxiliary.global_ceiling: shared cross-task limit created "
+                "(limit=%d, applies to every auxiliary task in this process; "
+                "set auxiliary.max_concurrency=0 to disable)",
+                limit,
+            )
+    return entry[1]
+
+
 def _reset_aux_semaphores() -> None:
     """Drop cached semaphores (test helper)."""
+    global _aux_global_semaphore
     with _aux_sem_lock:
         _aux_sync_semaphores.clear()
         _aux_async_semaphores.clear()
+        _aux_global_semaphore = None
 
 
 # Anthropic-compatible endpoints reached via the OpenAI SDK wrapper; their image content blocks
@@ -7764,7 +7873,11 @@ def call_llm(
 ) -> Any:
     """Run an auxiliary LLM request, applying the configured task limit."""
     queue_started_at = time.monotonic()
+    # Acquire the global ceiling first (outermost), then the per-task pool (inner).
+    global_permit = _acquire_aux_global_permit()
     semaphore = _acquire_sync_aux_semaphore(task)
+    if global_permit is not None:
+        global_permit.acquire()
     if semaphore is not None:
         semaphore.acquire()
     request_started_at = time.monotonic()
@@ -7791,20 +7904,40 @@ def call_llm(
                 reasoning_config=reasoning_config, extra_headers=extra_headers, api_mode=api_mode,
                 stream=stream, stream_options=stream_options, route_info=route_info,
             )
-        if stream and semaphore is not None:
-            stream_semaphore = semaphore
-            semaphore = None
-            return _release_sync_semaphore_after_stream(response, stream_semaphore)
+        if stream:
+            # A completed (non-iterable) response can come back even when streaming was
+            # requested — the codex Responses shim consumes its stream internally (#74903).
+            # It passes through as-is and releases now: a non-iterator never drives the
+            # release-until-consumed generator, so holding permits for it would strand
+            # them (and starve the single global token) until the wrapper was GC'd.
+            try:
+                stream_iter = iter(response)
+            except TypeError:
+                stream_iter = None
+            if stream_iter is not None:
+                held_permits = []
+                if semaphore is not None:
+                    held_permits.append(semaphore)
+                    semaphore = None
+                if global_permit is not None:
+                    held_permits.append(global_permit)
+                    global_permit = None
+                if held_permits:
+                    return _release_sync_semaphore_after_stream(stream_iter, held_permits)
         return response
     finally:
         if latency_info is not None:
             latency_info["summary_generation_ms"] = _elapsed_ms(request_started_at)
         if semaphore is not None:
             semaphore.release()
+        if global_permit is not None:
+            global_permit.release()
 
 
-def _release_sync_semaphore_after_stream(stream: Any, semaphore: threading.BoundedSemaphore):
-    """Release a permit only after a streaming response is consumed or closed."""
+def _release_sync_semaphore_after_stream(stream: Any, permits: list):
+    """Release held permits (per-task pool and/or the global ceiling) only after a streaming
+    response is consumed or closed. A partially consumed stream is closed by this generator's
+    finalization instead of being left to GC, so the provider connection does not leak."""
     try:
         yield from stream
     finally:
@@ -7813,7 +7946,8 @@ def _release_sync_semaphore_after_stream(stream: Any, semaphore: threading.Bound
             if callable(close):
                 close()
         finally:
-            semaphore.release()
+            for permit in reversed(permits):
+                permit.release()
 
 
 def _plan_aux_call(
@@ -8056,7 +8190,11 @@ async def async_call_llm(
     route_info: Optional[dict[str, str]] = None,
 ) -> Any:
     """Run an asynchronous auxiliary LLM request under the configured limit."""
+    # Acquire the global ceiling first (outermost), then the per-task pool (inner).
+    global_permit = _acquire_aux_global_permit()
     semaphore = _acquire_async_aux_semaphore(task)
+    if global_permit is not None:
+        await global_permit.acquire_async()
     if semaphore is not None:
         await semaphore.acquire()
     try:
@@ -8070,6 +8208,8 @@ async def async_call_llm(
     finally:
         if semaphore is not None:
             semaphore.release()
+        if global_permit is not None:
+            global_permit.release()
 
 
 async def _async_call_llm_impl(

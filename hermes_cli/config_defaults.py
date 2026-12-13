@@ -723,6 +723,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Each task is independent — main-agent provider_routing and openrouter.min_coding_score
     # do NOT propagate to aux calls by design.
     "auxiliary": {
+        # One process-wide ceiling on concurrent auxiliary LLM calls, shared across ALL tasks,
+        # both sync and async entry points, and every event loop (default 1 = one aux call in
+        # flight for the whole process; 0 or negative disables the shared ceiling). Per-task
+        # auxiliary.<task>.max_concurrency keys stay as inner caps; the effective limit is
+        # min(per-task, shared).
+        "max_concurrency": 1,
         # Same-provider retries for a transient blip (reset/timeout/5xx/408) on ANY aux call before
         # falling back; clamped [0,6]. Matters for pinned calls (MoA advisors) where provider
         # fallback is not meaningful recovery.
