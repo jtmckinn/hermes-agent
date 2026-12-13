@@ -46,6 +46,13 @@ class _DispatcherSettings:
     reconcile_orphans: bool
     default_assignee: Optional[str]
     max_in_progress_per_profile: Optional[int]
+    # Urgent admission lane (t_4600783e). ``urgent_burst`` is the extra slots
+    # above ``max_in_progress`` a lane-eligible card may occupy; 0 (the default)
+    # closes the lane and leaves the host cap exactly as strict as before.
+    # Re-read every tick like the other caps, so opening or narrowing the lane
+    # needs no restart.
+    urgent_burst: int = 0
+    urgent_priority: int = 0
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
@@ -106,6 +113,30 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         logger.info("kanban dispatcher: default_assignee=%r (unassigned ready tasks "
                     "will route to this profile)", default_assignee)
 
+    # Urgent admission lane. Resolved by the shared pure resolvers so the boot
+    # snapshot and the per-tick re-read cannot disagree about what a bad value
+    # means (see hermes_cli.kanban_db_dispatch for the policy text).
+    urgent_priority = _kbd().urgent_priority_threshold(kanban_cfg)
+    urgent_burst = _kbd().urgent_burst_slots(kanban_cfg, "ok")
+    if urgent_burst:
+        _eligibility = (
+            f"cards marked urgent or at priority >= {urgent_priority}"
+            if urgent_priority > 0
+            else "cards marked urgent only (priority fallback off)"
+        )
+        # Wording is load-bearing: this boot line must NOT contain the literal
+        # "max_in_progress". tests/gateway/test_kanban_dispatcher_live_caps.py
+        # asserts the exact set of cap-related boot lines by filtering on that
+        # substring, and an urgent-lane line caught by that filter reads as a
+        # cap-change log that never happened. It names its own knob instead.
+        logger.info(
+            "kanban dispatcher: urgent admission lane OPEN — up to %d extra "
+            "slot(s) above the host cap for %s (kanban.urgent_burst=%d; never "
+            "more than one admission per tick, never while memory pressure is "
+            "critical, and a running worker is never preempted)",
+            urgent_burst, _eligibility, urgent_burst,
+        )
+
     return _DispatcherSettings(
         interval=interval,
         max_spawn=max_spawn,
@@ -119,6 +150,8 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
         max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        urgent_burst=urgent_burst,
+        urgent_priority=urgent_priority,
     )
 
 
@@ -144,6 +177,13 @@ _LIVE_CAP_PARSERS = {
     "max_spawn": _spawn_cap,
     "max_in_progress": lambda raw: _kbd().resolve_max_in_progress(_positive_cap("max_in_progress", raw)),
     "max_in_progress_per_profile": lambda raw: _positive_cap("max_in_progress_per_profile", raw),
+    # The urgent lane travels with the caps for the same reason: a bad value must
+    # keep the last good lane rather than silently closing (or widening) it, and a
+    # mid-save truncation of these keys is the same race the caps guard against.
+    # Memory pressure is NOT applied here — the tick applies it itself, so a
+    # critical-pressure tick closes the lane without a config write.
+    "urgent_burst": lambda raw: _kbd().urgent_burst_slots({"urgent_burst": raw}, "ok"),
+    "urgent_priority": lambda raw: _kbd().urgent_priority_threshold({"urgent_priority": raw}),
 }
 
 

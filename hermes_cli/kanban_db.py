@@ -644,6 +644,8 @@ class Task:
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
+    # Explicit urgent mark for the bounded urgent admission lane (SCHEMA_SQL).
+    urgent: bool = False
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Task:
@@ -662,6 +664,7 @@ class Task:
             skills=skills_value,
             goal_mode=bool(g("goal_mode")),
             block_recurrences=int(g("block_recurrences") or 0),
+            urgent=bool(g("urgent")),
         )
 
 
@@ -880,7 +883,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Explicit per-card urgent mark for the bounded urgent admission lane.
+    -- The dispatcher may let urgent work exceed kanban.max_in_progress by
+    -- kanban.urgent_burst slots (never kanban.max_spawn, never a profile cap,
+    -- never by preempting a running worker). Deliberately SEPARATE from
+    -- ``priority``: priority orders the ready queue and is set casually by
+    -- orchestrators and by the dispatcher itself (retry bumps), while ``urgent``
+    -- is an explicit "this one must start now" claim made by the creator.
+    urgent               INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -1289,6 +1300,7 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    urgent: bool = False,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1388,8 +1400,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract,
+                        urgent
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1399,6 +1412,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
+                        1 if urgent else 0,
                     ),
                 )
                 for pid in parents:
@@ -3434,6 +3448,31 @@ def _unique_attachment_path(directory: Path, filename: str, used: set[Path]) -> 
         candidate = directory / f"{stem}_{idx}{suffix}"
         idx += 1
     return candidate
+
+
+def set_task_urgent(
+    conn: sqlite3.Connection, task_id: str, *, urgent: bool = True,
+    reason: Optional[str] = None,
+) -> bool:
+    """Mark/unmark a card for the bounded urgent admission lane (t_4600783e).
+
+    This is the lane's abuse-resistant gate: with ``kanban.urgent_priority``
+    left at its shipped 0, an explicit mark is the ONLY way a card reaches a
+    slot above ``kanban.max_in_progress``, so it is deliberate, per-card, and
+    recorded on the task's event history for later census. Returns False for an
+    unknown id (the mark never silently creates a phantom).
+    """
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET urgent = ? WHERE id = ?",
+            (1 if urgent else 0, str(task_id)),
+        )
+        if cur.rowcount == 0:
+            return False
+        _append_event(conn, str(task_id), "urgent_marked", {
+            "urgent": bool(urgent), "reason": reason,
+        })
+    return True
 
 
 def edit_task(

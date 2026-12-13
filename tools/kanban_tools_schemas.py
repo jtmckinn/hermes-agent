@@ -431,6 +431,17 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Dispatcher tiebreaker. Higher = picked sooner "
                 "when multiple ready tasks share an assignee."
         )),
+        "urgent": _prop("boolean", (
+                "Admit this card through the bounded urgent lane "
+                "(kanban.urgent_burst, default 1 slot) when the host "
+                "cap kanban.max_in_progress is already full. Reserve "
+                "it for a minutes-scale deadline (an employee-facing "
+                "post that must be deleted, a page) — priority alone "
+                "only orders the ready queue. Marked cards are the "
+                "default trigger: kanban.urgent_priority defaults to "
+                "0, so unmarked cards never burst. Never preempts a "
+                "running worker."
+        )),
         "workspace_kind": {
             "type": "string",
             "enum": ["scratch", "dir", "worktree"],

@@ -1872,6 +1872,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
         # pool while leaving other profiles idle. See #21582.
         "max_in_progress_per_profile": None,
+        # Bounded urgent admission lane (t_4600783e): when the host cap above is
+        # full, cards explicitly marked urgent may start up to this many slots
+        # OVER kanban.max_in_progress. 0 = lane closed; ceiling 4 (clamped, never
+        # raised). One admission per tick, closed for the tick at critical memory
+        # pressure, per-profile cap / max_spawn / board caps / respawn guards all
+        # still enforced, and a running worker is never preempted. Visible as a
+        # distinct `urgent_burst_admitted` task event, a burst_used line in the
+        # capacity-held suppression summary, and the "urgent admission lane OPEN"
+        # line at dispatcher start. Default 1.
+        "urgent_burst": 1,
+        # Optional widening of the lane: also treat UNMARKED cards at or above
+        # this priority as urgent. Shipped default 0 = fallback OFF, explicit
+        # --urgent / kanban_create(urgent=true) only — because live priority values
+        # run 0-100 and 100 is routinely used for ordinary high-priority fan-out
+        # (fleet census 2026-12-10: 353 non-archived cards, 22 at exactly 100, none
+        # above), so a priority-only trigger would leave the lane permanently open.
+        "urgent_priority": 0,
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing
         # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a

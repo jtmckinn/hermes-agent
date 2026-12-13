@@ -484,7 +484,7 @@ def _opt_int(value: Any, default: Optional[int] = None) -> Optional[int]:
 
 
 _TASK_FIELDS = tuple(
-    "id title body assignee status tenant priority workspace_kind workspace_path created_by "
+    "id title body assignee status tenant priority urgent workspace_kind workspace_path created_by "
     "created_at started_at completed_at result current_run_id model_override "
     "provider_override completion_contract last_failure_error".split())
 _TASK_SUMMARY_FIELDS = tuple(
@@ -1247,6 +1247,11 @@ def _handle_create(args: dict, **kw) -> str:
             assignee=str(assignee),
             parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
             priority=_opt_int(args.get("priority"), 0),
+            # Bounded urgent admission lane gate (t_4600783e). Deliberately not
+            # part of _normalized_create_kwargs: an idempotent retry of a
+            # deferred root card must not silently gain a burst slot it did not
+            # have when the card was first created.
+            urgent=bool(args.get("urgent") or False),
             workspace_kind=workspace_kind, workspace_path=workspace_path, project_id=project_id,
             # Board-project inheritance must read the board this call opened, not the
             # session's current board.
