@@ -7,6 +7,12 @@ of checking out a full ``git worktree`` and re-running both linters on the base 
 On a cache miss, ``diff`` checks out the base commit in a temporary worktree and runs
 ``ruff`` + ``ty`` over only the PR-touched Python files on both sides, so base files still
 resolve imports and configs from the base tree.
+
+Two knobs control that miss on slow or network-backed scratch space:
+``HERMES_LINT_BASELINE_DIR`` names the parent directory for the base tree (a root whose filesystem
+is local is chosen over a network-mounted ``TMPDIR``, which costs 70x on the checkout), and
+``HERMES_LINT_BASELINE_GIT_TIMEOUT`` overrides the git subprocess budget in seconds (120 s local,
+300 s network-backed by default). A timed-out checkout is discarded, not left behind locked.
 """
 
 from __future__ import annotations
@@ -50,9 +56,92 @@ _TY_ENV_STRIP = frozenset({"VIRTUAL_ENV", "PYTHONPATH", "CONDA_PREFIX", "PYTHONH
 _SAFE_VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9A-Za-z_-]+)*$")
 _SAFE_OUTPUT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
+# --- base-worktree placement + git subprocess budget ------------------------------------------------
+# Measured on VM108 (repo at 29,597 tracked files, full base checkout = 357 MB):
+#   `git worktree add --detach <local ext4> <sha>`  -> 1.76 s
+#   `git worktree add --detach <NFS TMPDIR> <sha>`  -> ~124 s (pve-storage:/mnt/pve-scratch, nfs4)
+# With the old fixed 120 s budget applied to whatever TMPDIR happened to be, the ty gate aborted on
+# that host on every attempt, and because the TemporaryDirectory was still deleted around the killed
+# git, the registration stayed behind `locked initializing` (which `git worktree prune` skips).
+# So: place the base tree on a local-disk root when TMPDIR is a network mount, size the checkout
+# budget to the filesystem actually in play, and discard the registration if a checkout does time
+# out. Both are overridable for hosts with unusual layouts.
+_GIT_TIMEOUT_ENV = "HERMES_LINT_BASELINE_GIT_TIMEOUT"
+_BASELINE_DIR_ENV = "HERMES_LINT_BASELINE_DIR"
+_GIT_TIMEOUT_DEFAULT = 120.0
+# ~2.4x the measured worst case above; still inside the 900 s `scripts/check` budget for the gate.
+_GIT_TIMEOUT_NETWORK_DEFAULT = 300.0
+_BASELINE_DIR_PREFIX = "hermes-lint-base-"
+# A base checkout is a few hundred MB; refuse a root that cannot hold one comfortably.
+_BASELINE_MIN_FREE_BYTES = 2 * 1024**3
+_MOUNTINFO = Path("/proc/self/mountinfo")
+_GIT_TIMEOUT_WARNED = False
+# Pseudo filesystems that never hold the files themselves: an indirect automount trigger row shares
+# its mount point with the export that gets automounted under it (VM108's NFS scratch export).
+_PSEUDO_FSTYPES = frozenset({"autofs"})
+# Filesystems whose I/O crosses a network. Anything unlisted (and any host without a readable mount
+# table) is treated as local, i.e. the pre-existing behaviour, so a probe failure can never make the
+# gate stricter than it used to be.
+_NETWORK_FSTYPES = frozenset(
+    {
+        "nfs",
+        "nfs4",
+        "cifs",
+        "smb3",
+        "smb",
+        "sshfs",
+        "fuse.sshfs",
+        "sftpfs",
+        "fuse.sftpfs",
+        "glusterfs",
+        "ceph",
+        "cephfs",
+        "fuse.cephfs",
+        "rclone",
+        "fuse.rclone",
+        "juicefs",
+        "fuse.juicefs",
+        "lustre",
+        "9p",
+        "davfs",
+        "webdav",
+        "ocfs2",
+        "gfs2",
+    }
+)
+
+
+def _git_timeout(override: float | None = None) -> float:
+    """Git subprocess budget in seconds: ``override`` (filesystem-aware) else the env knob else 120 s.
+
+    ``HERMES_LINT_BASELINE_GIT_TIMEOUT`` is the escape hatch for a host whose git operations are
+    legitimately slower than the measured defaults; an unparsable or non-positive value is reported
+    once and ignored rather than killing the gate.
+    """
+    global _GIT_TIMEOUT_WARNED
+    raw = os.environ.get(_GIT_TIMEOUT_ENV, "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = -1.0
+        if value > 0:
+            return value
+        if not _GIT_TIMEOUT_WARNED:
+            _GIT_TIMEOUT_WARNED = True
+            print(
+                f"lint_baseline: ignoring {_GIT_TIMEOUT_ENV}={raw!r}; expected positive seconds",
+                file=sys.stderr,
+            )
+    return _GIT_TIMEOUT_DEFAULT if override is None else override
+
 
 def _git(
-    repo: Path, *args: str, check: bool = True, env: dict[str, str] | None = None
+    repo: Path,
+    *args: str,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         ["git", *args],
@@ -63,7 +152,7 @@ def _git(
         encoding="utf-8",
         errors="replace",
         stdin=subprocess.DEVNULL,
-        timeout=120,
+        timeout=_git_timeout(timeout),
         check=False,
     )
     if check and proc.returncode != 0:
@@ -101,7 +190,7 @@ def _git_bytes(repo: Path, *args: str) -> bytes:
         cwd=repo,
         capture_output=True,
         stdin=subprocess.DEVNULL,
-        timeout=120,
+        timeout=_git_timeout(),
         check=True,
     ).stdout
 
@@ -113,14 +202,20 @@ def _config_paths(listing: bytes) -> list[str]:
 
 def _config_hash(repo: Path) -> str:
     """Hash every lint config in the working tree (tracked or untracked, not ignored)."""
-    rels = _config_paths(_git_bytes(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard"))
-    return _hash_configs([(rel, (repo / rel).read_bytes()) for rel in rels if (repo / rel).is_file()])
+    rels = _config_paths(
+        _git_bytes(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+    )
+    return _hash_configs(
+        [(rel, (repo / rel).read_bytes()) for rel in rels if (repo / rel).is_file()]
+    )
 
 
 def _config_hash_at(repo: Path, rev: str) -> str:
     """Hash every lint config committed at ``rev``; equals ``_config_hash`` of a clean checkout."""
     rels = _config_paths(_git_bytes(repo, "ls-tree", "-r", "-z", "--name-only", rev))
-    return _hash_configs([(rel, _git_bytes(repo, "cat-file", "blob", f"{rev}:{rel}")) for rel in rels])
+    return _hash_configs(
+        [(rel, _git_bytes(repo, "cat-file", "blob", f"{rev}:{rel}")) for rel in rels]
+    )
 
 
 def _validate_version(tool: str, version: str) -> str:
@@ -134,7 +229,9 @@ def pinned_ty_version(repo: Path) -> str:
     for spec in data.get("dependency-groups", {}).get("dev", []):
         if isinstance(spec, str) and spec.startswith("ty=="):
             return _validate_version("ty", spec.split("==", 1)[1].strip())
-    raise RuntimeError("pyproject.toml [dependency-groups].dev has no ty==<version> pin")
+    raise RuntimeError(
+        "pyproject.toml [dependency-groups].dev has no ty==<version> pin"
+    )
 
 
 def _ty_version_of(cmd: list[str]) -> str | None:
@@ -156,7 +253,10 @@ def _ty_version_of(cmd: list[str]) -> str | None:
 def resolve_ty(repo: Path) -> list[str]:
     """Command prefix for the pinned ty: a matching install, else ``uvx ty@<pin>``."""
     pin = pinned_ty_version(repo)
-    candidates = [Path(sys.prefix) / "bin" / "ty", Path(sys.prefix) / "Scripts" / "ty.exe"]
+    candidates = [
+        Path(sys.prefix) / "bin" / "ty",
+        Path(sys.prefix) / "Scripts" / "ty.exe",
+    ]
     on_path = shutil.which("ty")
     if on_path:
         candidates.insert(0, Path(on_path))
@@ -173,12 +273,18 @@ def resolve_ty(repo: Path) -> list[str]:
     )
 
 
-def compute_key(repo: Path, base_sha: str, ty_version: str | None = None) -> dict[str, str]:
+def compute_key(
+    repo: Path, base_sha: str, ty_version: str | None = None
+) -> dict[str, str]:
     sha = _resolve_sha(repo, base_sha)
     ruff_ver = _validate_version("ruff", pinned_version(repo))
-    ty_ver = _validate_version("ty", ty_version) if ty_version else pinned_ty_version(repo)
+    ty_ver = (
+        _validate_version("ty", ty_version) if ty_version else pinned_ty_version(repo)
+    )
     cfg_hash = _config_hash(repo)
-    key = f"lint-baseline-{KEY_SCHEMA_VERSION}-ruff{ruff_ver}-ty{ty_ver}-{cfg_hash}-{sha}"
+    key = (
+        f"lint-baseline-{KEY_SCHEMA_VERSION}-ruff{ruff_ver}-ty{ty_ver}-{cfg_hash}-{sha}"
+    )
     return {
         "sha": sha,
         "ruff_version": ruff_ver,
@@ -236,7 +342,9 @@ def _run_ruff(cwd: Path, files: list[str] | None, ruff_bin: str) -> str:
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"ruff failed (exit {proc.returncode}): {proc.stderr.strip()[:400]}")
+        raise RuntimeError(
+            f"ruff failed (exit {proc.returncode}): {proc.stderr.strip()[:400]}"
+        )
     if not proc.stdout.strip():
         raise RuntimeError(f"ruff emitted empty stdout: {proc.stderr.strip()[:400]}")
     return _normalize_ruff_json(proc.stdout, cwd)
@@ -258,7 +366,11 @@ def _ty_analysis_python(ty_python: Path | None) -> Generator[Path]:
         return
     with tempfile.TemporaryDirectory(prefix="hermes-ty-env-") as tmp:
         env_dir = Path(tmp) / "empty-venv"
-        for sp in ("lib/python3.13/site-packages", "lib/python3.14/site-packages", "Lib/site-packages"):
+        for sp in (
+            "lib/python3.13/site-packages",
+            "lib/python3.14/site-packages",
+            "Lib/site-packages",
+        ):
             (env_dir / sp).mkdir(parents=True, exist_ok=True)
         (env_dir / "pyvenv.cfg").write_text(
             f"home = {Path(sys.executable).parent}\ninclude-system-site-packages = false\n",
@@ -297,7 +409,9 @@ def _run_ty(
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"ty failed (exit {proc.returncode}): {proc.stderr.strip()[:400]}")
+        raise RuntimeError(
+            f"ty failed (exit {proc.returncode}): {proc.stderr.strip()[:400]}"
+        )
     raw = proc.stdout.strip()
     if not raw:
         raise RuntimeError(f"ty emitted empty stdout: {proc.stderr.strip()[:400]}")
@@ -338,7 +452,12 @@ def _diff_python_changes(
                 base_py.add(c.old)
             if c.new and c.new.endswith(".py"):
                 head_py.add(c.new)
-            if c.old and c.new and c.old.endswith((".py", ".pyi")) and c.new.endswith((".py", ".pyi")):
+            if (
+                c.old
+                and c.new
+                and c.old.endswith((".py", ".pyi"))
+                and c.new.endswith((".py", ".pyi"))
+            ):
                 renames[c.old] = c.new
         elif c.status == "D":
             if c.old and c.old.endswith(".py"):
@@ -353,6 +472,153 @@ def _diff_python_changes(
     return sorted(base_py), existing_head, renames, changes
 
 
+def _mount_field(raw: str) -> str:
+    """Decode one mountinfo path field (spaces and friends arrive as octal escapes)."""
+    return re.sub(r"\\[0-7]{3}", lambda match: chr(int(match.group()[1:], 8)), raw)
+
+
+def _mount_points() -> list[tuple[str, str]]:
+    """``(mount point, filesystem type)`` for every current mount.
+
+    Empty when the mount table cannot be read (non-Linux, restricted container): every caller then
+    treats the filesystem as local, which is exactly how this module behaved before the mount was
+    ever consulted.
+    """
+    try:
+        lines = _MOUNTINFO.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    rows: list[tuple[str, str]] = []
+    for line in lines:
+        fields = line.split()
+        try:
+            separator = fields.index("-")
+        except ValueError:
+            continue
+        if separator + 1 >= len(fields):
+            continue
+        rows.append((_mount_field(fields[4]), fields[separator + 1]))
+    return rows
+
+
+def _fs_type(path: Path) -> str | None:
+    """Filesystem type backing ``path`` (or its nearest existing ancestor); None when unknown."""
+    target = path
+    while not target.exists():
+        parent = target.parent
+        if parent == target:
+            return None
+        target = parent
+    try:
+        dev = os.stat(target).st_dev
+    except OSError:
+        return None
+    text = str(target)
+
+    def rank(point: str, fstype: str) -> tuple[int, int]:
+        """More specific mount point wins; at equal specificity a trigger row loses to its backing fs.
+
+        ``stat`` of an automount point follows into whatever was automounted there, so the trigger
+        row and the real backing row report the same device and the device filter above cannot tell
+        them apart. Letting the trigger row win made VM108's NFS TMPDIR read as ``autofs`` — i.e.
+        local — and hand the checkout the local budget again.
+        """
+        return (len(point), 0 if fstype in _PSEUDO_FSTYPES else 1)
+
+    def longest(require_same_device: bool) -> tuple[str, str] | None:
+        found: tuple[str, str] | None = None
+        for point, fstype in _mount_points():
+            if point != "/" and not (text == point or text.startswith(point + "/")):
+                continue
+            if require_same_device:
+                try:
+                    if os.stat(point).st_dev != dev:
+                        continue
+                except OSError:
+                    continue
+            if found is None or rank(point, fstype) > rank(*found):
+                found = (point, fstype)
+        return found
+
+    # Device match first, so a bind mount over a network path is not mistaken for the filesystem
+    # underneath it; plain prefix matching is the fallback when st_dev cannot be read.
+    hit = longest(True) or longest(False)
+    return hit[1] if hit else None
+
+
+def _is_network_mount(path: Path) -> bool:
+    """True when ``path`` demonstrably sits on a network filesystem; unknown counts as local."""
+    fstype = _fs_type(path)
+    return fstype is not None and fstype in _NETWORK_FSTYPES
+
+
+def _baseline_candidates() -> list[Path]:
+    """Roots worth materializing the base tree in, best first, deduplicated."""
+    try:
+        home_cache = str(Path.home() / ".cache")
+    except RuntimeError:  # no resolvable home (odd service account)
+        home_cache = ""
+    out: list[Path] = []
+    for raw in (
+        os.environ.get("TMPDIR", ""),
+        os.environ.get("XDG_CACHE_HOME", ""),
+        home_cache,
+        "/var/tmp",
+        "/tmp",
+    ):
+        if not raw.strip():
+            continue
+        candidate = Path(raw).expanduser()
+        if candidate not in out:
+            out.append(candidate)
+    return out
+
+
+def _usable_baseline_root(path: Path) -> bool:
+    """A root we may build a few-hundred-MB checkout in: exists, writable, local, and has room."""
+    if not path.is_dir() or not os.access(path, os.W_OK | os.X_OK):
+        return False
+    if _is_network_mount(path):
+        return False
+    try:
+        usage = os.statvfs(path)
+    except OSError:
+        return False
+    return usage.f_bavail * usage.f_frsize >= _BASELINE_MIN_FREE_BYTES
+
+
+def _baseline_root() -> Path | None:
+    """Parent directory for the temporary base worktree, or ``None`` to follow tempfile (TMPDIR).
+
+    Materializing the base tree is pure local-disk work: measured 1.76 s on ext4 against ~124 s on
+    the NFS export VM108 publishes as TMPDIR. So when TMPDIR is a network mount, look for a
+    local-disk root with room for the checkout, and only fall back to the network path (with its
+    larger budget) when no usable local root exists at all.
+    """
+    override = os.environ.get(_BASELINE_DIR_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    for candidate in _baseline_candidates():
+        if _usable_baseline_root(candidate):
+            return candidate
+    return None
+
+
+def _discard_worktree(
+    repo: Path, worktree: Path, *, env: dict[str, str] | None = None
+) -> None:
+    """Best-effort removal of a half-created worktree registration.
+
+    A killed ``git worktree add`` leaves its admin entry ``locked initializing``, and prune skips
+    locked entries — so the path has to be unlocked first. By the time the gate notices the timeout
+    the temporary directory is already gone, which is why ``worktree remove`` on its own clears
+    nothing either.
+    """
+    _git(repo, "worktree", "unlock", str(worktree), check=False, env=env)
+    _git(repo, "worktree", "remove", "--force", str(worktree), check=False, env=env)
+    _git(repo, "worktree", "prune", check=False, env=env)
+
+
 @contextmanager
 def _base_worktree(repo: Path, base_sha: str) -> Generator[Path]:
     """Check out ``base_sha`` in a detached temporary worktree, removed on exit.
@@ -363,17 +629,53 @@ def _base_worktree(repo: Path, base_sha: str) -> Generator[Path]:
     """
     # Strip snapshot GIT_WORK_TREE/GIT_INDEX_FILE (set by scripts/check --staged/--commit) so
     # `git worktree add` operates on the temporary worktree instead of refusing GIT_WORK_TREE.
-    wt_env = {k: v for k, v in os.environ.items() if k not in ("GIT_WORK_TREE", "GIT_INDEX_FILE")}
-    with tempfile.TemporaryDirectory(prefix="hermes-lint-base-") as tmp:
+    wt_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("GIT_WORK_TREE", "GIT_INDEX_FILE")
+    }
+    root = _baseline_root()
+    with tempfile.TemporaryDirectory(prefix=_BASELINE_DIR_PREFIX, dir=root) as tmp:
         wt = Path(tmp) / "base"
-        _git(repo, "worktree", "add", "--detach", str(wt), base_sha, env=wt_env)
+        network = _is_network_mount(wt.parent)
+        budget = _git_timeout(
+            _GIT_TIMEOUT_NETWORK_DEFAULT if network else _GIT_TIMEOUT_DEFAULT
+        )
+        try:
+            _git(
+                repo,
+                "worktree",
+                "add",
+                "--detach",
+                str(wt),
+                base_sha,
+                env=wt_env,
+                timeout=budget,
+            )
+        except subprocess.TimeoutExpired as exc:
+            _discard_worktree(repo, wt, env=wt_env)
+            where = (
+                f"local-disk root {root}"
+                if root is not None
+                else f"TMPDIR fallback {tmp}"
+            )
+            raise RuntimeError(
+                f"git worktree add of base {base_sha[:12]} timed out after {budget:.0f}s on a "
+                f"{'network-mounted' if network else 'local'} filesystem ({where}). Point "
+                f"{_BASELINE_DIR_ENV} at a local-disk directory, or raise {_GIT_TIMEOUT_ENV} "
+                f"above {budget:.0f}."
+            ) from exc
         try:
             yield wt
         finally:
-            _git(repo, "worktree", "remove", "--force", str(wt), check=False, env=wt_env)
+            _git(
+                repo, "worktree", "remove", "--force", str(wt), check=False, env=wt_env
+            )
 
 
-def _baseline_matches(baseline_dir: Path | None, expected_sha: str, expected_cfg_hash: str) -> bool:
+def _baseline_matches(
+    baseline_dir: Path | None, expected_sha: str, expected_cfg_hash: str
+) -> bool:
     if baseline_dir is None:
         return False
     meta_path = baseline_dir / "meta.json"
@@ -422,7 +724,9 @@ def cmd_generate(args: argparse.Namespace) -> int:
     sha = _resolve_sha(repo, "HEAD")
     info = compute_key(repo, sha, args.ty_version or None)
     with _ty_analysis_python(args.ty_python) as ty_python:
-        ruff_json, ty_json = _run_pair_parallel(repo, None, args.ruff_bin, args.ty_bin, ty_python=ty_python)
+        ruff_json, ty_json = _run_pair_parallel(
+            repo, None, args.ruff_bin, args.ty_bin, ty_python=ty_python
+        )
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(out_dir / "ruff.json", ruff_json)
@@ -459,13 +763,27 @@ def _collect_diff_reports(
 ]:
     """Return ``(head_ruff, head_ty, base_ruff, base_ty, renames, line_map, base_sigs, head_sigs, note)``."""
     if base_sha == head_sha:
-        return "[]", "[]", "[]", "[]", {}, {}, {}, {}, f"Base SHA equals HEAD ({head_sha[:12]}); skipped scan."
+        return (
+            "[]",
+            "[]",
+            "[]",
+            "[]",
+            {},
+            {},
+            {},
+            {},
+            f"Base SHA equals HEAD ({head_sha[:12]}); skipped scan.",
+        )
     base_py, head_py, renames, changes = _diff_python_changes(repo, base_sha, "HEAD")
-    line_map, base_sigs, head_sigs = _build_diff_context(repo, base_sha, "HEAD", changes, renames)
+    line_map, base_sigs, head_sigs = _build_diff_context(
+        repo, base_sha, "HEAD", changes, renames
+    )
     cfg_hash = _config_hash(repo)
     if allow_cache and _baseline_matches(baseline_dir, base_sha, cfg_hash):
         assert baseline_dir is not None
-        head_ruff, head_ty = _run_pair_parallel(repo, None, ruff_bin, ty_bin, ty_python=ty_python)
+        head_ruff, head_ty = _run_pair_parallel(
+            repo, None, ruff_bin, ty_bin, ty_python=ty_python
+        )
         base_ruff = (baseline_dir / "ruff.json").read_text(encoding="utf-8-sig")
         base_ty = (baseline_dir / "ty.json").read_text(encoding="utf-8-sig")
         return (
@@ -482,8 +800,12 @@ def _collect_diff_reports(
     # Config changes affect untouched files too, so fall back to a full comparison.
     if _config_hash_at(repo, base_sha) != cfg_hash:
         with _base_worktree(repo, base_sha) as wt:
-            head_ruff, head_ty = _run_pair_parallel(repo, None, ruff_bin, ty_bin, ty_python=ty_python)
-            base_ruff, base_ty = _run_pair_parallel(wt, None, ruff_bin, ty_bin, ty_python=ty_python)
+            head_ruff, head_ty = _run_pair_parallel(
+                repo, None, ruff_bin, ty_bin, ty_python=ty_python
+            )
+            base_ruff, base_ty = _run_pair_parallel(
+                wt, None, ruff_bin, ty_bin, ty_python=ty_python
+            )
         return (
             head_ruff,
             head_ty,
@@ -510,14 +832,22 @@ def _collect_diff_reports(
             f"Comparison mode: sparse fallback (0 Python files changed vs {base_sha[:12]}).",
         )
     ty_head_files = None if full_ty_on_miss else head_py
-    with _base_worktree(repo, base_sha) as wt, ThreadPoolExecutor(max_workers=4) as pool:
+    with (
+        _base_worktree(repo, base_sha) as wt,
+        ThreadPoolExecutor(max_workers=4) as pool,
+    ):
         present_base = [rel for rel in base_py if (wt / rel).is_file()]
         ty_base_files = None if full_ty_on_miss else present_base
         f_hr = pool.submit(_run_ruff, repo, head_py, ruff_bin)
         f_ht = pool.submit(_run_ty, repo, ty_head_files, ty_bin, ty_python=ty_python)
         f_br = pool.submit(_run_ruff, wt, present_base, ruff_bin)
         f_bt = pool.submit(_run_ty, wt, ty_base_files, ty_bin, ty_python=ty_python)
-        head_ruff, head_ty, base_ruff, base_ty = f_hr.result(), f_ht.result(), f_br.result(), f_bt.result()
+        head_ruff, head_ty, base_ruff, base_ty = (
+            f_hr.result(),
+            f_ht.result(),
+            f_br.result(),
+            f_bt.result(),
+        )
     if full_ty_on_miss:
         note = (
             f"Comparison mode: full ty diff + sparse ruff fallback "
@@ -529,16 +859,34 @@ def _collect_diff_reports(
             f"(baseline cache miss for {base_sha[:12]}; scoped to {len(head_py)} head / {len(base_py)} base "
             f"changed Python files — totals are not repository-wide and cross-file diagnostics in untouched files are omitted)."
         )
-    return head_ruff, head_ty, base_ruff, base_ty, renames, line_map, base_sigs, head_sigs, note
+    return (
+        head_ruff,
+        head_ty,
+        base_ruff,
+        base_ty,
+        renames,
+        line_map,
+        base_sigs,
+        head_sigs,
+        note,
+    )
 
 
 def _lint_diff_script(repo: Path) -> Path:
     candidate = repo / "scripts" / "lint_diff.py"
-    return candidate if candidate.is_file() else Path(__file__).resolve().parents[1] / "lint_diff.py"
+    return (
+        candidate
+        if candidate.is_file()
+        else Path(__file__).resolve().parents[1] / "lint_diff.py"
+    )
 
 
 def _effective_gate_options(
-    *, ty_gate: bool, fail_on_new_ty: bool, ignore_rules: list[str], exclude_prefixes: list[str]
+    *,
+    ty_gate: bool,
+    fail_on_new_ty: bool,
+    ignore_rules: list[str],
+    exclude_prefixes: list[str],
 ) -> tuple[bool, list[str], list[str]]:
     if not ty_gate:
         return fail_on_new_ty, list(ignore_rules), list(exclude_prefixes)
@@ -582,8 +930,12 @@ def _write_and_run_diff(
     line_map_path = out_dir / "line_map.json"
     _atomic_write_text(line_map_path, json.dumps(line_map))
     line_tokens_payload = {
-        "base": _slice_line_tokens(base_sigs or {}, _referenced_lines(base_ruff, base_ty, renames)),
-        "head": _slice_line_tokens(head_sigs or {}, _referenced_lines(head_ruff, head_ty)),
+        "base": _slice_line_tokens(
+            base_sigs or {}, _referenced_lines(base_ruff, base_ty, renames)
+        ),
+        "head": _slice_line_tokens(
+            head_sigs or {}, _referenced_lines(head_ruff, head_ty)
+        ),
     }
     line_tokens_path = out_dir / "line_tokens.json"
     _atomic_write_text(line_tokens_path, json.dumps(line_tokens_payload))
@@ -591,16 +943,26 @@ def _write_and_run_diff(
     diff_cmd = [
         sys.executable,
         str(_lint_diff_script(repo)),
-        "--base-ruff", str(base_dir / "ruff.json"),
-        "--head-ruff", str(head_dir / "ruff.json"),
-        "--base-ty", str(base_dir / "ty.json"),
-        "--head-ty", str(head_dir / "ty.json"),
-        "--base-ref", base_ref,
-        "--head-ref", head_ref,
-        "--rename-map", str(renames_path),
-        "--line-map", str(line_map_path),
-        "--line-tokens", str(line_tokens_path),
-        "--output", str(summary_path),
+        "--base-ruff",
+        str(base_dir / "ruff.json"),
+        "--head-ruff",
+        str(head_dir / "ruff.json"),
+        "--base-ty",
+        str(base_dir / "ty.json"),
+        "--head-ty",
+        str(head_dir / "ty.json"),
+        "--base-ref",
+        base_ref,
+        "--head-ref",
+        head_ref,
+        "--rename-map",
+        str(renames_path),
+        "--line-map",
+        str(line_map_path),
+        "--line-tokens",
+        str(line_tokens_path),
+        "--output",
+        str(summary_path),
     ]
     if note:
         diff_cmd.extend(["--note", note])
@@ -631,7 +993,17 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
     try:
         with _ty_analysis_python(args.ty_python) as ty_python:
-            head_ruff, head_ty, base_ruff, base_ty, renames, line_map, base_sigs, head_sigs, note = _collect_diff_reports(
+            (
+                head_ruff,
+                head_ty,
+                base_ruff,
+                base_ty,
+                renames,
+                line_map,
+                base_sigs,
+                head_sigs,
+                note,
+            ) = _collect_diff_reports(
                 repo,
                 base_sha,
                 head_sha,
@@ -682,7 +1054,11 @@ def cmd_ty_gate(args: argparse.Namespace) -> int:
     repo = args.repo.resolve()
     head_commit = gitio.commit_or_none(repo, args.head) if args.head else None
     base_tip = head_commit or "HEAD"
-    base_sha = _resolve_sha(repo, args.base) if args.base else gitio.default_base(repo, base_tip)
+    base_sha = (
+        _resolve_sha(repo, args.base)
+        if args.base
+        else gitio.default_base(repo, base_tip)
+    )
     if head_commit is not None and head_commit == base_sha:
         print(f"ty gate: 0 changes vs {base_sha[:12]} (ok)")
         return 0
@@ -692,10 +1068,17 @@ def cmd_ty_gate(args: argparse.Namespace) -> int:
     if not changes:
         print(f"ty gate: 0 files changed vs {base_sha[:12]} (ok)")
         return 0
-    line_map, base_sigs, head_sigs = _build_diff_context(repo, base_sha, args.head, changes, renames)
+    line_map, base_sigs, head_sigs = _build_diff_context(
+        repo, base_sha, args.head, changes, renames
+    )
     try:
-        ty_cmd: str | list[str] = args.ty_bin if args.ty_bin != "ty" else resolve_ty(repo)
-        with _ty_analysis_python(args.ty_python) as ty_python, _base_worktree(repo, base_sha) as wt:
+        ty_cmd: str | list[str] = (
+            args.ty_bin if args.ty_bin != "ty" else resolve_ty(repo)
+        )
+        with (
+            _ty_analysis_python(args.ty_python) as ty_python,
+            _base_worktree(repo, base_sha) as wt,
+        ):
             with ThreadPoolExecutor(max_workers=2) as pool:
                 f_head = pool.submit(_run_ty, repo, None, ty_cmd, ty_python=ty_python)
                 f_base = pool.submit(_run_ty, wt, None, ty_cmd, ty_python=ty_python)
@@ -727,7 +1110,9 @@ def cmd_ty_gate(args: argparse.Namespace) -> int:
                 if args.ty_python
                 else "first-party/stdlib only; third-party SDK imports not typechecked"
             )
-            print(f"ty gate: 0 new blocking type errors vs {base_sha[:12]} ({scope}) (ok)")
+            print(
+                f"ty gate: 0 new blocking type errors vs {base_sha[:12]} ({scope}) (ok)"
+            )
         return rc
 
 
@@ -737,13 +1122,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ruff-bin", default="ruff")
     parser.add_argument("--ty-bin", default="ty")
     parser.add_argument(
-        "--ty-python", type=Path, default=None,
+        "--ty-python",
+        type=Path,
+        default=None,
         help="Explicit Python environment passed to ty --python for both base and head "
-             "(default: isolated empty stdlib+first-party environment)",
+        "(default: isolated empty stdlib+first-party environment)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_pin = sub.add_parser("ty-pin", help="print the pinned ty==<version> spec from pyproject.toml")
+    p_pin = sub.add_parser(
+        "ty-pin", help="print the pinned ty==<version> spec from pyproject.toml"
+    )
     p_pin.set_defaults(func=cmd_ty_pin)
 
     p_key = sub.add_parser("key", help="compute the cache key for a base commit")
@@ -751,24 +1140,35 @@ def main(argv: list[str] | None = None) -> int:
     p_key.add_argument("--ty-version", default="")
     p_key.set_defaults(func=cmd_key)
 
-    p_gen = sub.add_parser("generate", help="generate full-repo ruff + ty baseline JSON")
+    p_gen = sub.add_parser(
+        "generate", help="generate full-repo ruff + ty baseline JSON"
+    )
     p_gen.add_argument("--out-dir", type=Path, required=True)
     p_gen.add_argument("--ty-version", default="")
     p_gen.set_defaults(func=cmd_generate)
 
-    p_diff = sub.add_parser("diff", help="diff HEAD against cached baseline or base worktree")
+    p_diff = sub.add_parser(
+        "diff", help="diff HEAD against cached baseline or base worktree"
+    )
     p_diff.add_argument("--base-sha", required=True)
     p_diff.add_argument("--base-ref", default="HEAD^1")
     p_diff.add_argument("--head-ref", default="HEAD")
     p_diff.add_argument("--baseline-dir", type=Path, default=None)
     p_diff.add_argument("--out-dir", type=Path, required=True)
-    p_diff.add_argument("--ty-gate", action="store_true", help="enable blocking ty gate with shared repo defaults")
+    p_diff.add_argument(
+        "--ty-gate",
+        action="store_true",
+        help="enable blocking ty gate with shared repo defaults",
+    )
     p_diff.add_argument("--fail-on-new-ty", action="store_true")
     p_diff.add_argument("--ty-ignore-rule", action="append", default=[])
     p_diff.add_argument("--ty-exclude-prefix", action="append", default=[])
     p_diff.set_defaults(func=cmd_diff)
 
-    p_gate = sub.add_parser("ty-gate", help="run the blocking ty new-error gate locally (used by scripts/check)")
+    p_gate = sub.add_parser(
+        "ty-gate",
+        help="run the blocking ty new-error gate locally (used by scripts/check)",
+    )
     p_gate.add_argument("--base", default=None)
     p_gate.add_argument("--head", default=None)
     p_gate.set_defaults(func=cmd_ty_gate)
