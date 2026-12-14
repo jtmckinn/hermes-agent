@@ -2428,6 +2428,7 @@ class _FireAudit:
             "deliver_target": self.job.get("deliver"),
             "model": self.model or None,
             "duration_ms": int((time.monotonic() - self.t_start) * 1000),
+            "wall_fallback": result.get("wall_fallback"),
             "error": error})
 
 
@@ -2499,15 +2500,48 @@ def run_job(
                                       session_db=_session_db, persistence=_session_db)
         _audit = _FireAudit(job, job_id, model)
 
-        result = _run_agent_with_watchdog(
-            agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
-            worker_state=_worker_state)
-        final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
-        if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
+        wall_notice = None
+        try:
+            result = _run_agent_with_watchdog(
+                agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
+                worker_state=_worker_state)
+            final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        except Exception as run_exc:
+            # Standing local-lane continuation behind a provider usage wall (cron/wall_fallback,
+            # doctrine 2026-12-07): the pinned route got its full attempt above; a plan wall
+            # (429/weekly limit raised inside the turn — the 2026-12-10 077c1c5aed85 shape) must
+            # continue on the profile's local lane instead of failing the whole agent leg.
+            from cron.wall_fallback import wall_fallback_kwargs
+            fb = wall_fallback_kwargs(run_exc, job=job, cfg=_cfg, runtime=setup.runtime,
+                                      model=setup.model, cancel_event=cancel_event)
+            if fb is None:
+                raise
+            logger.warning("Job '%s': %s", job_id, fb["log_line"])
+            _teardown_cron_agent(agent, job_id)
+            setup_fb = _CronAgentSetup(model=fb["model"])
+            setup_fb.runtime = fb["runtime"]
+            setup_fb.max_iterations = setup.max_iterations
+            setup_fb.prefill_messages = setup.prefill_messages
+            setup_fb.reasoning_config = _resolve_job_reasoning_config(
+                job, _cfg if isinstance(_cfg, dict) else {}, str(fb["model"]))
+            setup_fb.credential_pool = _load_credential_pool(fb["runtime"], job_id)
+            agent = _construct_cron_agent(AIAgent, job, _cfg, setup_fb, workdir=scope.workdir,
+                                          session_id=f"{_cron_session_id}_wallfb",
+                                          session_db=_session_db, persistence=_session_db)
+            result = _run_agent_with_watchdog(
+                agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
+                worker_state=_worker_state)
+            result = dict(result, wall_fallback=fb["audit"])
+            final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+            wall_notice = fb["notice"]
+        if ((wall_notice or setup.fallback_notice) and final_response.strip()
+                and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
-            # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
-            # agent-declared failure marker keep their first-line/whole-response contract.
-            final_response = f"{setup.fallback_notice}\n\n{final_response}"
+            # Pre-agent provider switch (#74349) and wall-fallback continuation ride with the
+            # delivered report; silence and the agent-declared failure marker keep their
+            # first-line/whole-response contract.
+            final_response = "\n\n".join(
+                n for n in (wall_notice, setup.fallback_notice) if n) + "\n\n" + final_response
         # Keep final_response clean for delivery logic (empty = no delivery).
         logged_response = final_response if final_response else "(No response generated)"
         # Text-file reads normalize newlines; count the same characters the
