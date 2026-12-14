@@ -559,10 +559,58 @@ class ResolvedReasoning(NamedTuple):
     config: Optional[dict]
 
 
-def _child_reasoning(parent_agent, delegation_cfg: dict, route_effort: Any) -> Any:
+class RouteLadderTarget(NamedTuple):
+    """The route a delegated child will hit, as far as it is known at spawn time — enough to ask
+    :func:`agent.reasoning_effort.delegation_target_efforts` which levels it actually accepts.
+    ``declared`` is the operator's ``reasoning_efforts`` on the route entry or the delegation block: the
+    only knowledge source for an endpoint that publishes none (the fleet's vLLM-backed QFN engine)."""
+
+    provider: Optional[str]
+    model: Optional[str]
+    api_mode: Optional[str]
+    base_url: Optional[str]
+    declared: Any = None
+
+
+def _fit_inherited_reasoning_to_target(child_reasoning: Any, target: Optional[RouteLadderTarget]) -> Any:
+    """Fit an INHERITED level to the ladder the delegation target accepts.
+
+    The child never chose this level — it came from the parent's live session, picked for the
+    parent's own route — and a level above the target's ceiling is not a graceful downgrade but a
+    400 on the child's first call (fleet 2026-12-09: a ``max`` parent against the QFN route, whose
+    template answers ``Unexpected reasoning effort max``). Only the inherited path is touched: an
+    explicit ``delegation.reasoning_effort`` or task-route key is the operator's own statement
+    about the child and is never second-guessed, and a profile route resolves its own level. When
+    Hermes cannot know the target's ladder the level is inherited unchanged — inventing one for a
+    route it cannot see would silently change cloud-to-cloud delegation.
+    """
+    if target is None or not isinstance(child_reasoning, dict):
+        return child_reasoning
+    effort = child_reasoning.get("effort")
+    if not isinstance(effort, str) or not effort.strip():
+        return child_reasoning
+    from agent.reasoning_effort import clamp_effort, delegation_target_efforts
+
+    ladder = delegation_target_efforts(
+        target.provider, target.model, target.api_mode, target.base_url, declared=target.declared,
+    )
+    if not ladder:
+        return child_reasoning
+    fitted = clamp_effort(effort, ladder)
+    if not fitted or fitted == effort:
+        return child_reasoning
+    logger.info(
+        "Delegated child reasoning %s -> %s: %s/%s accepts %s",
+        effort, fitted, target.provider or "custom", target.model or "?", ", ".join(ladder),
+    )
+    return {**child_reasoning, "effort": fitted}
+
+
+def _child_reasoning(parent_agent, delegation_cfg: dict, route_effort: Any, target: Optional[RouteLadderTarget] = None) -> Any:
     """Child reasoning config: a :class:`ResolvedReasoning` route value as-is, else the route's raw effort >
     ``delegation.reasoning_effort`` > the parent's level. Keep the raw value — a YAML ``false`` must disable
-    thinking, not coerce to "" and inherit."""
+    thinking, not coerce to "" and inherit. An inherited level is fitted to ``target``'s ladder first
+    (:func:`_fit_inherited_reasoning_to_target`); an explicit route/delegation key is returned as written."""
     if isinstance(route_effort, ResolvedReasoning):
         return route_effort.config
     child_reasoning = getattr(parent_agent, "reasoning_config", None)
@@ -575,8 +623,8 @@ def _child_reasoning(parent_agent, delegation_cfg: dict, route_effort: Any) -> A
         if parsed is None:
             logger.warning("Unknown delegation.reasoning_effort '%s', inheriting parent level", delegation_effort)
         else:
-            child_reasoning = parsed
-    return child_reasoning
+            return parsed
+    return _fit_inherited_reasoning_to_target(child_reasoning, target)
 
 
 def _resolve_child_runtime(
@@ -584,6 +632,7 @@ def _resolve_child_runtime(
     override_base_url: Optional[str], override_api_key: Optional[str], override_api_mode: Optional[str],
     override_acp_command: Optional[str], override_acp_args: Optional[list[str]],
     routing_cfg: Optional[dict[str, Any]] = None, override_reasoning_effort: Any = None,
+    override_reasoning_efforts: Any = None,
 ) -> dict[str, Any]:
     """Child credentials, transport and routing (config override > parent inherit) as ``AIAgent`` kwargs. Rules that
     are easy to break: api_mode is re-derived (not inherited) when the child's provider differs from the parent's
@@ -650,7 +699,16 @@ def _resolve_child_runtime(
         )
 
     # Reasoning: the task route's effort (delegation provider) > delegation.reasoning_effort > parent.
-    child_reasoning = _child_reasoning(parent_agent, delegation_cfg, override_reasoning_effort)
+    # The parent's level was chosen for the PARENT's route, so the inherited value is fitted to the
+    # ladder the resolved target accepts before the child sends it (see _child_reasoning).
+    child_reasoning = _child_reasoning(
+        parent_agent, delegation_cfg, override_reasoning_effort,
+        target=RouteLadderTarget(
+            effective_provider, effective_model, effective_api_mode, effective_base_url,
+            declared=override_reasoning_efforts
+            if override_reasoning_efforts is not None else delegation_cfg.get("reasoning_efforts"),
+        ),
+    )
 
     kwargs: dict[str, Any] = {
         "base_url": effective_base_url, "api_key": override_api_key or parent_api_key, "model": effective_model,

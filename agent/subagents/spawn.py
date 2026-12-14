@@ -231,6 +231,9 @@ def _build_child_agent(
     # Per-task route from the delegation provider (agent/subagents/routes.py): a reasoning
     # effort that beats delegation.reasoning_effort, and the profile home the child runs as.
     override_reasoning_effort: Any = None,
+    # The route entry's ``reasoning_efforts``: levels the target accepts, for a child that would otherwise
+    # inherit the parent's level (agent/subagents/config.py:_fit_inherited_reasoning_to_target).
+    override_reasoning_efforts: Any = None,
     profile_home: Optional[Path] = None,
     override_service_tier: Optional[str] = None,  # a route's checked speed tier (agent/subagents/tuning.py)
     # action='continue' rebuilds a finished child under its own id and session (agent/subagents/continuation.py).
@@ -285,6 +288,7 @@ def _build_child_agent(
             override_acp_command=override_acp_command,
             override_acp_args=override_acp_args,
             routing_cfg=routing_cfg, override_reasoning_effort=override_reasoning_effort,
+            override_reasoning_efforts=override_reasoning_efforts,
         )
         # An inherited route re-resolves from the parent, which may have switched provider since: its transcript
         # must not continue on another backend (or send another provider's key to its endpoint).
@@ -499,6 +503,7 @@ def _route_overrides(route: Any) -> dict[str, Any]:
     return {
         **_credential_overrides(route.creds, route.routing_cfg),
         "override_reasoning_effort": route.reasoning_effort, "profile_home": route.profile_home,
+        "override_reasoning_efforts": route.reasoning_efforts,
     }
 
 

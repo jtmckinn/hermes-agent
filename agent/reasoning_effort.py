@@ -13,7 +13,7 @@ rejects a level fix its declared set, never a predicate.
 from __future__ import annotations
 
 import re
-from typing import Optional, Sequence
+from typing import Any, Optional, Sequence
 
 #: Matches ``k3`` as a delimited token (``k3``, ``k3-256k``, ``kimi-k3-cot``), never K2-era names (``kimi-k2.6``).
 # From #76427 by @ruizanthony.
@@ -224,6 +224,52 @@ def chat_endpoint_efforts(model: Optional[str], base_url: Optional[str]) -> tupl
     decides, whatever provider name the route carries: the managed local server answers with the
     levels the model's chat template accepts, every other endpoint with the OpenAI-compatible set."""
     return route_supported_efforts("custom", model, None, base_url)
+
+
+def delegation_target_efforts(
+    provider: Optional[str], model: Optional[str], api_mode: Optional[str] = None,
+    base_url: Optional[str] = None, declared: Any = None,
+) -> Optional[tuple[str, ...]]:
+    """Levels a delegation TARGET accepts, or ``None`` when Hermes cannot know them.
+
+    A delegated child inherits the parent session's level, which the parent chose for a
+    different route, and nothing fitted it to the route the child is about to hit — a
+    ``max`` parent against a local engine whose chat template tops out at ``xhigh`` gets
+    HTTP 400 on the child's first call (fleet 2026-12-09, the QFN route). Sources, most
+    specific knowledge of that endpoint first:
+
+    1. ``declared`` — the operator's ``reasoning_efforts: [...]`` on the route. The only
+       source for an OpenAI-compat server that publishes nothing: the fleet QFN engine
+       (vLLM) answers ``reasoning_effort=max`` with HTTP 400 "Supported types are xhigh
+       (default), medium, and low" while exposing no capability endpoint at all.
+    2. The built-in per-provider/per-model table, plus the managed llama.cpp probe.
+    3. The catalog row for a model served on a local/LAN endpoint by someone else's server
+       (llmops' engine, a second llama-server) — no managed-runtime state to read, and the
+       row describes the box on the LAN. A remote route carrying a catalog model name can
+       serve anything, so it stays ``None``: callers must inherit rather than invent.
+    """
+    if isinstance(declared, (list, tuple, set, frozenset)):
+        named = {str(level).strip().lower() for level in declared if str(level).strip()}
+        ladder = tuple(level for level in EFFORT_LADDER if level in named)
+        if ladder:
+            return ladder
+    supported = route_supported_efforts(provider, model, api_mode, base_url)
+    if tuple(supported) != OPENAI_COMPAT_WIRE_EFFORTS:
+        return tuple(supported)
+    endpoint = (base_url or "").strip()
+    name = (model or "").strip()
+    if not endpoint or not name:
+        return None
+    try:
+        from agent.model_metadata import is_local_endpoint
+        from hermes_cli.local_runtime.catalog import entry_for_model
+
+        if not is_local_endpoint(endpoint):
+            return None
+        ladder = tuple(getattr(entry_for_model(name), "reasoning_efforts", ()) or ())
+    except Exception:
+        return None
+    return ladder or None
 
 
 def effort_display_label(

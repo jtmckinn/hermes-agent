@@ -43,6 +43,10 @@ class TaskRoute:
     # The task's provider-declared parameters this route came from (no secrets): what a continue after a restart
     # re-routes with. None for an internal caller's explicit route (``route_for_config``), which cannot be rebuilt.
     request: Optional[dict[str, Any]] = None
+    # ``reasoning_efforts`` on the route entry: the levels the TARGET endpoint accepts, declared by the operator.
+    # Only needed where the endpoint publishes nothing (the fleet QFN engine is vLLM: it 400s on ``max`` and
+    # exposes no capability probe), and only consulted when a child INHERITS a level (``reasoning_effort`` unset).
+    reasoning_efforts: Any = None
 
     def report(self) -> Optional[dict[str, Any]]:
         """The ``route`` a backend-routed task's result carries (None for the default backend's unlabelled route)."""
@@ -247,7 +251,8 @@ def _resolve_route(route: dict[str, Any], parent_agent: Any, backend: str) -> Ta
     if route.get("service_tier") not in (None, ""):
         from agent.subagents.tuning import task_service_tier
         creds = {**creds, **task_service_tier(str(route["service_tier"]), creds, parent_agent)}
-    return TaskRoute(creds, route, route.get("reasoning_effort"), None, None, backend)
+    return TaskRoute(creds, route, route.get("reasoning_effort"), None, None, backend,
+                     reasoning_efforts=route.get("reasoning_efforts"))
 
 
 def _route_to_task_route(route: dict[str, Any], parent_agent: Any, cache: dict[str, TaskRoute],
