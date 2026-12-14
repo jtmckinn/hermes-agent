@@ -99,6 +99,66 @@ class SlotHolder:
 
 
 @dataclass
+class UrgentBurst:
+    """State of the bounded urgent admission lane for one dispatcher tick.
+
+    ``burst`` is the configured ceiling of EXTRA slots above
+    ``kanban.max_in_progress`` that urgent work may occupy; ``used`` is how far
+    the live running count is already above that ceiling (derived from the
+    measured running count, never from a stored counter a crashed worker could
+    leak); ``free`` is what this tick may still spend. ``threshold`` is the
+    priority fallback that also makes a card urgent — the primary mark is the
+    explicit ``tasks.urgent`` column, because ``priority`` is a casual author
+    knob (``hermes kanban create/edit --priority`` and the dashboard are its only
+    writers, and the same value 100 carries a real escalation and routine review
+    work alike) and must not buy an above-cap slot (t_4600783e).
+    """
+
+    burst: int
+    used: int
+    free: int
+    threshold: int
+    # True when urgent work is actually waiting (ready/review, unclaimed). The
+    # lane is never reported as "exhausted" on a quiet board.
+    demand: bool = False
+    # Set only when a free burst slot was refused by a guard that outranks the
+    # lane (the board's own ``max_spawn``), so the summary can name it.
+    suppressed_by: Optional[str] = None
+    # Task ids admitted through the lane on this tick.
+    admitted: list[str] = field(default_factory=list)
+    # The board's own remaining max_spawn room when the lane was measured, if the
+    # board declares a cap. A guard that outranks the lane: the lane buys HOST
+    # room, not permission to break the board's declared concurrency contract.
+    board_budget: Optional[int] = None
+
+    def render(self) -> str:
+        """One line naming the lane state, for the suppression summary.
+
+        The point is to make a lane that is *free* visible in a line that would
+        otherwise read as "held": an operator (and the 15-minute watcher) must
+        be able to tell "urgent work would start now" from "urgent work is
+        stuck" without reading code. Every branch names the knob
+        (``kanban.urgent_burst``) so a log line is greppable to its config key.
+        """
+        knob = f"kanban.urgent_burst={self.burst}"
+        if self.suppressed_by:
+            return (f"urgent lane free but suppressed by {self.suppressed_by} — "
+                    f"urgent work waits ({knob}, "
+                    f"{self.used} above cap)")
+        if self.free > 0:
+            return (f"urgent lane: burst slot {min(self.used + 1, self.burst)} of "
+                    f"{self.burst} is free ({knob}) — an urgent card starts now "
+                    f"instead of waiting for a normal slot "
+                    f"({urgency_fallback_label(self.threshold)})")
+        if self.demand:
+            return (f"urgent lane exhausted: {self.used} of {self.burst} burst "
+                    f"slots are already above the cap ({knob}) — the next urgent "
+                    "card waits")
+        return (f"urgent lane: {self.used}/{self.burst} burst slots in use above "
+                f"the cap ({knob}); no urgent work waiting")
+
+
+@dataclass
 class CapacityHold:
     """This tick claimed nothing because the slot budget was already full.
 
@@ -115,6 +175,11 @@ class CapacityHold:
     running: int
     cap: int
     holders: list[SlotHolder] = field(default_factory=list)
+    # Set when the host cap is full but the bounded urgent lane was consulted
+    # (free, exhausted, or refused by a higher guard). ``capacity_hold`` is what
+    # stops the NORMAL lane, so the lane state rides along here to say plainly
+    # that urgent work is not stuck behind this hold.
+    urgent_lane: Optional[UrgentBurst] = None
 
     @property
     def holders_all_alive(self) -> bool:
@@ -130,8 +195,11 @@ class CapacityHold:
         extra = len(self.holders) - _MAX_CAPACITY_HOLDER_ROWS
         if extra > 0:
             named += f" (+{extra} more)"
-        return (f"{self.scope} cap reached ({self.running}/{self.cap}) holders: "
+        line = (f"{self.scope} cap reached ({self.running}/{self.cap}) holders: "
                 f"{named or 'none enumerable'}")
+        if self.urgent_lane is not None:
+            line = f"{line}; {self.urgent_lane.render()}"
+        return line
 
 
 @dataclass
@@ -159,6 +227,15 @@ class DispatchResult:
     :func:`reap_terminal_workers`."""
     spawned: list[tuple[str, str, str]] = field(default_factory=list)
     """``(task_id, assignee, workspace_path)`` triples."""
+    urgent_lane: Optional[UrgentBurst] = None
+    """State of the bounded urgent admission lane on this tick.
+
+    Set when the host cap bound the tick and the lane was consulted: the lane's
+    own ``render()`` says whether an urgent card could start now, is out of
+    burst, or was refused by a guard that outranks it. ``admitted`` names the
+    cards that actually entered through the lane. ``None`` whenever the cap was
+    not the binding constraint — no lane state to report.
+    """
     skipped_unassigned: list[str] = field(default_factory=list)
     """Ready task ids with no assignee at all — operator-actionable (usually a
     misfiled task waiting for routing)."""
@@ -651,6 +728,61 @@ def reap_terminal_workers(conn: sqlite3.Connection, *, signal_fn=None) -> list[s
     return reaped
 
 
+def _terminate_bound_worker_sessions(
+    conn, task_id: str, fences, *, run_id: Optional[int], reason: str,
+) -> list[dict[str, Any]]:
+    """Close the reclaimed-session window and name what was closed (t_96759dd4).
+
+    ``fence_lost_worker`` contains a run's owned terminals and closes its fence
+    but never signals the session process itself, so a reclaimed session could
+    keep thinking for minutes with no execution surface (terminal fence closed)
+    and no accepted board transition (run guard). Called only after the loss path
+    decided the run is finished; the module re-checks the durable fence receipt per
+    incarnation before signalling anything, so an unresolved fence is never
+    touched here. Returns the notable rows (a session that was still alive) and
+    appends one ``reclaimed_worker_session_terminated`` event naming
+    session id / run id / successor run id for each.
+    """
+    from tools.worker_terminal_fence import terminate_bound_worker_sessions
+
+    # The run id is already known from the event history that produced each
+    # identity, so carry it explicitly: a session that never wrote its fence
+    # receipt (crashed, or pre-registration) is still named by run instead of
+    # surfacing as an anonymous pid.
+    annotated: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for (rid, identity, fence) in fences:
+        if isinstance(identity, dict) and identity.get("run_id") is None and type(rid) is int:
+            identity = {**identity, "run_id": rid}
+        annotated.append((identity, fence))
+    rows = terminate_bound_worker_sessions(annotated, reason=reason)
+    notable = [row for row in rows if row.get("outcome") not in {"already_dead", "skipped"}]
+    if not notable:
+        return rows
+    # ``current_run_id`` at this instant IS the successor for a card a new run has
+    # already taken; for a card still held by the reclaimed run it names the run
+    # that continues to own it.
+    try:
+        successor = _kb._current_run_id(conn, task_id)
+    except Exception:  # health: allow BLE001 -- naming context must never change the termination outcome
+        successor = None
+    with _kb.write_txn(conn):
+        _kb._append_event(
+            conn, task_id, "reclaimed_worker_session_terminated",
+            {"reason": reason, "reclaimed_run_id": run_id, "successor_run_id": successor,
+             "sessions": notable},
+            run_id=run_id,
+        )
+    _kb._log.info(
+        "kanban dispatch: reclaimed worker sessions terminated on task %s: %s",
+        task_id, ", ".join(
+            f"pid={row.get('pid')} session={row.get('session_id') or 'unknown'} "
+            f"run={row.get('run_id') or run_id} outcome={row.get('outcome')}"
+            for row in notable
+        ),
+    )
+    return rows
+
+
 def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: list[str]) -> None:
     pid, fingerprint = int(row["worker_pid"]), row["worker_started_at"]
     if pid == os.getpid() or not str(row["claim_lock"] or "").startswith(host_prefix):
@@ -671,6 +803,12 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
             pid, row["claim_lock"], signal_fn=signal_fn, started_at=fingerprint)
         if not termination["terminated"]:
             return  # still alive: try again next tick
+    # The run is finished and its fence is durably closed: any still-live bound
+    # session of it is a zombie by construction (no terminal surface, no accepted
+    # board transition), so end it here instead of letting it degrade for minutes.
+    _terminate_bound_worker_sessions(
+        conn, row["task_id"], _fences, run_id=int(row["id"]), reason="terminal_worker_reap",
+    )
     with _kb.write_txn(conn):
         conn.execute(
             "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "
@@ -1459,6 +1597,16 @@ def _orphan_spawn_gate(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
         held = next((item for item in fences if item[2].get("survivors") or item[2].get("error")), None)
         pid = held[1].get("pid") if held else "unknown"
         return f"prior bound worker {pid} terminal fence unresolved; replacement spawn held"
+    # Admission is about to hand this card to a successor run. Any bound session of
+    # a superseded run whose fence just closed is the t_96759dd4 zombie: it has
+    # already lost its terminal surface and can no longer make an accepted board
+    # transition, so end it at the earliest safe instant rather than letting it
+    # outlive the successor.
+    _terminate_bound_worker_sessions(
+        conn, task_id, fences,
+        run_id=fences[-1][0] if fences else _kb._current_run_id(conn, task_id),
+        reason="kanban_respawn",
+    )
     return None
 
 
@@ -2280,6 +2428,435 @@ def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
         return "unknown"
 
 
+# ---------------------------------------------------------------------------
+# Bounded urgent admission lane (t_4600783e)
+#
+# Why a lane and not a bigger cap: raising kanban.max_in_progress to unblock one
+# urgent card removes the ceiling that protects the host, and it does it for
+# every card. The lane spends a *bounded* number of slots above the cap, only
+# for work an author explicitly marked urgent, and it never preempts or kills a
+# running worker — a long run keeps its slot and the urgent card starts beside
+# it. Observed cost of not having it (12-09): a pri-100 "delete the
+# employee-facing Slack post" card sat ready unclaimed for 24 minutes behind
+# runs 3-6 h long, and the deletion only landed because a cron messaged the
+# owner directly. The card is the mechanism that stops the dispatcher depending
+# on a creator who remembers that workaround.
+# ---------------------------------------------------------------------------
+
+#: Extra slots above ``kanban.max_in_progress`` urgent work may occupy.
+#: Deliberately small: the lane is for a card with a minutes-scale deadline,
+#: not a parallel pool. ``kanban.urgent_burst = 0`` disables the lane (the
+#: pre-lane behaviour, and the documented off switch).
+DEFAULT_URGENT_BURST = 1
+
+#: Hard ceiling on ``kanban.urgent_burst`` however it is configured, so a
+#: fat-fingered ``urgent_burst: 500`` cannot quietly mean "no cap at all".
+URGENT_BURST_MAX = 4
+
+#: Priority fallback for authors that cannot set the explicit mark. Shipped
+#: default ``0`` = fallback OFF, explicit mark only. Census that decided it
+#: (default board, read-only, 2026-12-13): 353 cards — 22 at exactly 100 (6 %),
+#: 9 above 100 (110…300); of the 31 at >=100, 28 were done and 0 were waiting.
+#: ``priority`` is a casual author knob (``hermes kanban create/edit --priority``
+#: and the dashboard's set-priority are the only writers; the dispatcher never
+#: rewrites it), and 100 is used for deliberate escalations *and* for routine
+#: review work, so any numeric threshold silently hands the above-cap lane to
+#: whatever an orchestrator happened to type weeks ago. An operator who wants a
+#: band admitted sets ``kanban.urgent_priority`` explicitly (e.g. 200).
+DEFAULT_URGENT_PRIORITY = 0
+
+
+def _kanban_section(cfg: Optional[Mapping[str, Any]] = None) -> dict:
+    """The ``kanban`` section from a full config, a section, or live config.
+
+    Accepts a whole config (``{"kanban": {...}}``), an already-extracted section,
+    or nothing — in which case live config is read read-only. Never raises: an
+    unreadable config must resolve to the documented defaults, not stop a tick.
+    """
+    if cfg is None:
+        try:
+            import hermes_cli.config as _cfgmod
+
+            cfg = _cfgmod.load_config_readonly() or {}
+        except Exception:
+            return {}
+    if isinstance(cfg, Mapping) and isinstance(cfg.get("kanban"), Mapping):
+        return dict(cfg["kanban"])
+    return dict(cfg) if isinstance(cfg, Mapping) else {}
+
+
+def _non_negative_int_knob(section: Mapping[str, Any], key: str) -> Optional[int]:
+    """A config knob as a non-negative int, or None when unset/not a number.
+
+    Negative clamps to 0 so an explicit "off" always wins; anything that is not a
+    number returns None so the caller falls back to the documented default
+    instead of inheriting a typo as a value.
+    """
+    raw = section.get(key)
+    if raw is None:
+        return None
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return None
+
+
+def configured_urgent_burst(cfg: Optional[Mapping[str, Any]] = None) -> Optional[int]:
+    """``kanban.urgent_burst`` as a non-negative int; None when unset or unusable."""
+    return _non_negative_int_knob(_kanban_section(cfg), "urgent_burst")
+
+
+def configured_urgent_priority(cfg: Optional[Mapping[str, Any]] = None) -> Optional[int]:
+    """``kanban.urgent_priority`` as a non-negative int; None when unusable.
+
+    ``0`` is a real value here, not "unset": it means the priority fallback is
+    off and only the explicit ``urgent`` mark buys a burst slot.
+    """
+    return _non_negative_int_knob(_kanban_section(cfg), "urgent_priority")
+
+
+def resolve_urgent_burst(cfg: Optional[Mapping[str, Any]] = None) -> int:
+    """Effective ``kanban.urgent_burst`` with the shipped default applied.
+
+    Default 1: nothing is flagged urgent and no priority band is set out of the
+    box, so the lane is dormant on upgrade and an existing board's behavior does
+    not change until someone opts in.
+    """
+    raw = configured_urgent_burst(cfg)
+    return DEFAULT_URGENT_BURST if raw is None else min(raw, URGENT_BURST_MAX)
+
+
+def resolve_urgent_priority(cfg: Optional[Mapping[str, Any]] = None) -> int:
+    """Effective ``kanban.urgent_priority`` with the shipped default applied.
+
+    ``0`` is the default and means the numeric fallback is off: only the explicit
+    ``urgent`` mark buys a burst slot. Set it above the ordinary band to opt in.
+    """
+    raw = configured_urgent_priority(cfg)
+    return DEFAULT_URGENT_PRIORITY if raw is None else raw
+
+
+def urgent_lane_available(cfg: Optional[dict], mem_level: str) -> bool:
+    """Fail-closed gate for the urgent lane (memory pressure first).
+
+    The memory guard outranks urgency by design: an urgent card is still a whole
+    worker process (RAM, a model route, maybe a browser), and spawning it into
+    an exhausted host would trade a minutes-scale delay for an OOM of the
+    workers already holding slots. Refusal matches the stock guard's own
+    threshold (``critical``), so the lane never blocks where normal spawning is
+    allowed and never spends into a state normal spawning refuses.
+    ``kanban.urgent_burst = 0`` is honoured ahead of everything else.
+    """
+    cfg = cfg or {}
+    burst = cfg.get("urgent_burst")
+    if burst is not None:
+        try:
+            if int(burst) <= 0:
+                return False
+        except (TypeError, ValueError):
+            return False  # unparseable knob = no lane, never an accident
+    if mem_level == "critical":
+        return False
+    return True
+
+
+def urgent_burst_slots(cfg: Optional[dict], mem_level: str) -> int:
+    """Resolved burst ceiling for this tick. ``0`` means the lane is closed."""
+    if not urgent_lane_available(cfg, mem_level):
+        return 0
+    return resolve_urgent_burst(cfg)
+
+
+def urgent_priority_threshold(cfg: Optional[dict]) -> int:
+    """Priority at or above which a card counts as urgent without the mark.
+
+    ``0`` (the default) turns the numeric fallback off — see
+    ``resolve_urgent_priority``.
+    """
+    return resolve_urgent_priority(cfg)
+
+
+def urgency_sql_predicate(threshold: int) -> str:
+    """SQL fragment selecting urgent work: the explicit mark OR the fallback.
+
+    Centralised because the burst enumeration, the lane-state demand probe and
+    the worker-context block must all agree on what "urgent" means — a
+    divergence would either spend burst slots on non-urgent work or hide the
+    lane from the operator.
+
+    Portable SQLite only: ``priority`` is an untyped/legacy column, so the
+    fallback requires ``priority GLOB '[0-9]*'`` (a value that actually renders
+    as a number) before ``CAST(priority AS INTEGER)``. SQLite has no
+    ``TRY_CAST`` — it is a *syntax* error there, and a syntax error inside this
+    fragment used to be swallowed by the callers' legacy-board handler, which
+    silently disabled the lane while reporting "no urgent work".
+
+    ``threshold <= 0`` turns the numeric fallback OFF (explicit mark only). That
+    is the shipped default: ``priority`` is a casual author knob and a live
+    threshold of 0 would make every ordinary card urgent, handing the above-cap
+    lane to whatever an orchestrator happened to type weeks ago.
+    """
+    if int(threshold) <= 0:
+        return "COALESCE(urgent, 0) = 1"
+    return (f"(COALESCE(urgent, 0) = 1 OR (priority IS NOT NULL AND "
+            f"priority GLOB '[0-9]*' AND CAST(priority AS INTEGER) >= {int(threshold)}))")
+
+
+def urgency_fallback_label(threshold: int) -> str:
+    """How the operator-facing lines describe what qualifies as urgent."""
+    if int(threshold) <= 0:
+        return "the explicit urgent mark only (kanban.urgent_priority fallback is off)"
+    return f"urgent mark, or priority >= {int(threshold)}"
+
+
+def _urgent_column_missing(exc: sqlite3.OperationalError) -> bool:
+    """True only for the one OperationalError allowed to close the lane.
+
+    A board written before the ``urgent`` column existed and never opened for
+    write has no such column; every other operational error (bad SQL, a locked
+    or corrupt store) must surface rather than be mistaken for "no urgent work",
+    because a swallowed error here reads as a healthy lane with no demand.
+    """
+    return "no such column" in str(exc).lower()
+
+
+def _has_urgent_demand(conn: sqlite3.Connection, threshold: int) -> bool:
+    """True when unclaimed urgent work is waiting in either lane.
+
+    Read-only, one row. A board that predates the ``urgent`` column and was
+    never opened for write has no such column: that is treated as "no urgent
+    work", failing closed to the pre-lane behaviour. Any other
+    ``sqlite3.OperationalError`` is raised — an admission decision must not be
+    built on a query that failed for a different reason.
+    """
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM tasks WHERE status IN ('ready', 'review') "
+            "AND claim_lock IS NULL AND "
+            + urgency_sql_predicate(threshold) + " LIMIT 1"
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if _urgent_column_missing(exc):
+            return False
+        raise
+    return row is not None
+
+
+def _urgent_row_ids(
+    conn: sqlite3.Connection, threshold: int, status: str,
+) -> list[str]:
+    """Ids in ``status`` that the lane may admit, in dispatch order."""
+    try:
+        rows = conn.execute(
+            "SELECT id FROM tasks WHERE status = ? AND claim_lock IS NULL AND "
+            + urgency_sql_predicate(threshold)
+            + " ORDER BY priority DESC, created_at ASC",
+            (status,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [row[0] for row in rows]
+
+
+def _urgency_evidence(conn: sqlite3.Connection, task_id: str, threshold: int) -> dict:
+    """Why this card counted as urgent, for the burst event payload.
+
+    ``via = "mark"`` means the author set the explicit ``urgent`` flag;
+    ``"priority"`` means it cleared the priority fallback. The distinction
+    matters when auditing abuse of the lane: a mark is a deliberate claim on
+    above-cap capacity, a priority match is an inherited one.
+    """
+    try:
+        row = conn.execute(
+            "SELECT priority, COALESCE(urgent, 0) AS urgent FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if row is None:
+        return {"urgent_via": "unknown", "priority": None, "urgent": None,
+                "urgent_threshold": int(threshold)}
+    raw_priority = row["priority"]
+    try:
+        priority: Optional[int] = int(raw_priority)
+    except (TypeError, ValueError):
+        priority = None
+    marked = bool(row["urgent"])
+    if marked:
+        via = "mark"
+    elif priority is not None and priority >= int(threshold):
+        via = "priority"
+    else:
+        via = "unknown"
+    return {"urgent_via": via, "priority": priority, "urgent": marked,
+            "urgent_threshold": int(threshold)}
+
+
+def _urgent_burst_state(
+    conn: sqlite3.Connection,
+    *,
+    running: int,
+    cap: int,
+    burst: int,
+    threshold: int,
+    board_budget: Optional[int] = None,
+) -> Optional[UrgentBurst]:
+    """Lane state at the moment the host cap bound the tick, or ``None``.
+
+    ``None`` when the lane is closed (``urgent_burst = 0``, memory pressure, or
+    a legacy board): then the host cap means exactly what it meant before this
+    lane existed, and the summary line stays as it was.
+
+    ``used`` is how far the *measured* running count already sits above the cap.
+    It is derived, not stored: a worker that dies without a terminal board call
+    stops being counted the moment it stops being running, so the burst can never
+    be leaked by a crash (the failure mode a stored burst counter would have).
+    ``board_budget`` is the board's own remaining ``max_spawn`` room — a guard
+    that outranks the lane, because that cap is the board's declared concurrency
+    contract and the lane buys host room, not permission to break it.
+    """
+    ceiling = int(burst) if burst and int(burst) > 0 else 0
+    if ceiling <= 0:
+        return None
+    used = max(0, int(running) - int(cap))
+    free = max(0, ceiling - used)
+    state = UrgentBurst(
+        burst=ceiling,
+        used=used,
+        free=free,
+        threshold=int(threshold),
+        demand=_has_urgent_demand(conn, int(threshold)) if free > 0 else False,
+        board_budget=None if board_budget is None else int(board_budget),
+    )
+    if free > 0 and board_budget is not None and board_budget <= 0:
+        state.free = 0
+        state.suppressed_by = "the board's own max_spawn cap"
+    return state
+
+
+def _urgent_lane_rows(
+    conn: sqlite3.Connection, threshold: int, status: str,
+) -> list[sqlite3.Row]:
+    """Unclaimed rows of one lane eligible for the burst, in dispatch order.
+
+    Same ordering as :func:`_lane_rows` (priority first, then oldest) so a burst
+    slot goes to the card the normal lane would have started first, and the same
+    guarded predicate as :func:`_has_urgent_demand` — one definition of "urgent"
+    for the queue, the lane state and the worker context.
+    """
+    try:
+        return conn.execute(
+            "SELECT id, assignee, priority, urgent FROM tasks "
+            "WHERE status = ? AND claim_lock IS NULL AND "
+            + urgency_sql_predicate(threshold) + " "
+            "ORDER BY priority DESC, created_at ASC",
+            (status,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def _per_profile_admission_state(
+    conn: sqlite3.Connection, max_in_progress_per_profile: Optional[int],
+) -> tuple[Optional[int], dict[str, int]]:
+    """``(per_profile_cap, running per assignee)`` for this tick.
+
+    Per-profile concurrency cap (#21582): when set, track how many workers each
+    assignee already has in flight and refuse to spawn when that would push the
+    assignee past the cap — otherwise fan-out workloads melt one profile's local
+    model / API quota / browser pool while other profiles sit idle. Shared by the
+    normal loop and the urgent burst lane so the cap cannot be enforced
+    differently on the two admission paths.
+    """
+    per_profile_cap = (
+        max_in_progress_per_profile
+        if isinstance(max_in_progress_per_profile, int) and max_in_progress_per_profile > 0
+        else None
+    )
+    per_profile_running: dict[str, int] = {}
+    if per_profile_cap is not None:
+        for prow in conn.execute(
+            "SELECT assignee, COUNT(*) AS n FROM tasks "
+            "WHERE status = 'running' AND assignee IS NOT NULL GROUP BY assignee"
+        ):
+            per_profile_running[prow["assignee"]] = int(prow["n"])
+    return per_profile_cap, per_profile_running
+
+
+def _urgent_burst_admissions(
+    conn: sqlite3.Connection,
+    result: DispatchResult,
+    lane: UrgentBurst,
+    *,
+    dry_run: bool,
+    ttl_seconds: Optional[int],
+    board: Optional[str],
+    failure_limit: int,
+    spawn_fn,
+    per_profile_cap: Optional[int],
+    per_profile_running: dict[str, int],
+    default_assignee: Optional[str],
+    max_in_progress: Optional[int],
+) -> int:
+    """Spend the lane's free burst slot(s); return how many cards started.
+
+    Reached only when :func:`_tick_spawn_budget` bound the tick on the HOST cap
+    with an open lane — the only state where room exists *above*
+    ``kanban.max_in_progress``. Every guard that holds the normal lane holds this
+    one too: control-plane assignees, the per-profile cap, the respawn guards,
+    terminal-retry backoff, and the board's own ``max_spawn`` (a guard that
+    outranks the lane is recorded on ``lane.suppressed_by`` so the summary names
+    the reason instead of leaving an unexplained empty slot). Running workers are
+    never touched: this admits, it does not preempt.
+    """
+    admitted = 0
+    board_room = lane.board_budget
+    lanes: list[tuple[str, list[sqlite3.Row]]] = [
+        ("ready", _urgent_lane_rows(conn, lane.threshold, "ready")),
+    ]
+    if review_dispatch_enabled():
+        lanes.append(("review", _urgent_lane_rows(conn, lane.threshold, "review")))
+    for status, rows in lanes:
+        if rows:
+            lane.demand = True
+        for row in rows:
+            if lane.free - admitted <= 0:
+                break
+            if board_room is not None and admitted >= board_room:
+                lane.suppressed_by = "the board's own max_spawn cap"
+                break
+            assignee = row["assignee"]
+            if not assignee:
+                if status != "ready":
+                    result.skipped_unassigned.append(row["id"])
+                    continue
+                assignee = _kbda.fill_default_assignee(
+                    conn, row["id"], default_assignee, result, dry_run=dry_run,
+                )
+                if not assignee:
+                    continue
+            if _dispatch_lane_task(
+                conn, row, assignee, result, lane=status,
+                dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
+                failure_limit=failure_limit, spawn_fn=spawn_fn,
+                per_profile_cap=per_profile_cap,
+                per_profile_running=per_profile_running,
+                urgent_lane={
+                    "priority": row["priority"],
+                    "urgent": bool(row["urgent"]),
+                    "max_in_progress": max_in_progress,
+                    "used": lane.used + admitted,
+                    "threshold": lane.threshold,
+                },
+            ):
+                admitted += 1
+                lane.admitted.append(row["id"])
+    if admitted:
+        lane.used += admitted
+        lane.free = max(0, lane.burst - lane.used)
+    return admitted
+
+
 def gateway_admission_hold() -> Optional[str]:
     """Why this tick must not claim or spawn, or ``None`` when admission is open.
 
@@ -2330,6 +2907,8 @@ def dispatch_once(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    urgent_burst: Optional[int] = None,
+    urgent_priority: Optional[int] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -2338,7 +2917,19 @@ def dispatch_once(
     frames. The loser returns an empty ``DispatchResult`` with
     ``skipped_locked=True`` and writes nothing; the lock is keyed on the
     resolved DB path so unrelated boards tick in parallel.
+
+    ``urgent_burst`` / ``urgent_priority`` are the bounded urgent lane knobs the
+    caller resolved from ``kanban.urgent_burst`` / ``kanban.urgent_priority``
+    (see :func:`urgent_burst_slots` and :func:`urgent_priority_threshold`).
+    ``None`` means the caller did not specify them, which resolves to the
+    documented defaults — and the default burst is ``0``, so the lane is
+    **opt-in**: an unconfigured dispatcher admits exactly what it always did and
+    a code merge alone changes no admission behaviour. ``kanban.urgent_burst: 1``
+    opens one slot above the cap; a caller wanting the stock single-cap
+    behaviour passes ``urgent_burst=0`` explicitly.
     """
+    urgent_cfg = {"urgent_burst": urgent_burst, "urgent_priority": urgent_priority}
+
     def _locked_tick() -> DispatchResult:
         return _dispatch_once_locked(
             conn,
@@ -2353,6 +2944,7 @@ def dispatch_once(
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
             reconcile_orphans=reconcile_orphans,
+            urgent_cfg=urgent_cfg,
         )
 
     try:
@@ -2426,10 +3018,17 @@ def _dispatch_lane_task(
     spawn_fn,
     per_profile_cap: Optional[int],
     per_profile_running: dict[str, int],
+    urgent_lane: Optional[dict] = None,
 ) -> bool:
     """Guard, claim, resolve the workspace and spawn one ready/review row.
     Returns True when a spawn slot was consumed (real or ``dry_run``); every
     skip is recorded on ``result``.
+
+    ``urgent_lane`` (t_4600783e) is set when this row is being admitted through
+    the bounded urgent lane — i.e. above ``kanban.max_in_progress``. It carries
+    the lane evidence recorded on the ``urgent_burst_admitted`` board event, so
+    a card's history shows *why* it started while the host cap was full instead
+    of leaving that to the dispatcher log.
     """
     task_id = row["id"]
     # Non-profile assignees (control-plane lanes that pull via ``claim_task``)
@@ -2530,6 +3129,16 @@ def _dispatch_lane_task(
         # spawn would let a task that keeps timing out loop forever. Cleared
         # only on successful completion (complete_task).
         result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
+        if urgent_lane and not dry_run:
+            # A distinct event kind, not a flag on ``dispatch_spawned``: an
+            # above-cap admission has to be attributable on the card itself
+            # (``hermes kanban show``) so "why did this start with the host
+            # full?" is answerable from board evidence, not just the log.
+            payload = dict(urgent_lane)
+            payload["assignee"] = claimed.assignee or ""
+            payload.update(_urgency_evidence(conn, claimed.id, int(payload.get("threshold") or 0)))
+            with _kb.write_txn(conn):
+                _kb._append_event(conn, claimed.id, "urgent_burst_admitted", payload)
         _count_spawn(claimed.assignee)
         return True
     except Exception as exc:
@@ -2582,6 +3191,7 @@ def _tick_spawn_budget(
     max_spawn: Optional[int],
     max_in_progress: Optional[int],
     board: Optional[str],
+    urgent_cfg: Optional[dict] = None,
 ) -> tuple[bool, Optional[int]]:
     """``(may_spawn, spawn_budget)`` for this tick; ``budget None`` = uncapped.
 
@@ -2590,6 +3200,13 @@ def _tick_spawn_budget(
     by N every tick. ``max_in_progress`` is a HOST-level cap: running workers on
     every other board count against the same budget, else N boards multiply the
     cap by N — exactly the fan-out the memory-derived default exists to prevent.
+
+    ``urgent_cfg`` is the ``{"urgent_burst", "urgent_priority"}`` knob pair for
+    the bounded urgent lane (resolved by the caller from
+    ``kanban.urgent_burst`` / ``kanban.urgent_priority``). It binds ONLY the
+    host-cap branch: the lane is by definition the headroom *above*
+    ``max_in_progress``, so a board cap or a memory-pressure stop holds normal
+    and urgent work alike and reports no lane state at all.
     """
     # Count already-running tasks so max_spawn enforces concurrency, not a
     # per-tick budget: "running" tasks stay running until the worker makes a terminal
@@ -2609,13 +3226,30 @@ def _tick_spawn_budget(
             return False, None
         spawn_budget = max_spawn - running_count
 
+    # Sampled once per tick: it gates the urgent lane below and the spawn
+    # budget further down, and the two verdicts must be the same verdict.
+    pressure = _memory_pressure_level()
+
     if max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
             result.capacity_hold = CapacityHold(
                 scope="host", running=total_running, cap=int(max_in_progress),
                 holders=running_slot_holders(conn, board),
+                urgent_lane=_urgent_burst_state(
+                    conn, running=total_running, cap=int(max_in_progress),
+                    burst=urgent_burst_slots(urgent_cfg or {}, pressure),
+                    threshold=urgent_priority_threshold(urgent_cfg or {}),
+                    board_budget=None if max_spawn is None
+                    else max(0, int(max_spawn) - running_count),
+                ),
             )
+            # The memory guard below is never reached from here, so carry the
+            # deferral reason onto the result: with the pool full AND the host
+            # critical, an operator must see that a freed slot would not spawn
+            # anything either.
+            if pressure == "critical":
+                result.memory_pressure = pressure
             return False, None
         remaining = max_in_progress - total_running
         if spawn_budget is None or spawn_budget > remaining:
@@ -2625,7 +3259,6 @@ def _tick_spawn_budget(
     # critical -> spawn nothing this tick; elevated -> at most one new worker.
     # Reclaim/promotion already ran, so bookkeeping stays live; deferred tasks
     # wait for a later tick. "unknown" imposes no restriction.
-    pressure = _memory_pressure_level()
     if pressure == "critical":
         result.memory_pressure = pressure
         _kb._log.warning(
@@ -2717,6 +3350,7 @@ def _dispatch_once_locked(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    urgent_cfg: Optional[dict] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
@@ -2737,8 +3371,35 @@ def _dispatch_once_locked(
         return result
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
+        urgent_cfg=urgent_cfg,
     )
     if not may_spawn:
+        # The tick is bound by a cap. Mirror the lane state onto the result, then
+        # give the urgent lane its one chance to be spent: it is the only path
+        # that admits ABOVE kanban.max_in_progress, and by construction it can
+        # only be reached when the host cap is what stopped the normal lane.
+        lane = result.capacity_hold.urgent_lane if result.capacity_hold is not None else None
+        result.urgent_lane = lane
+        if lane is not None and lane.free > 0:
+            per_profile_cap, per_profile_running = _per_profile_admission_state(
+                conn, max_in_progress_per_profile,
+            )
+            admitted = _urgent_burst_admissions(
+                conn, result, lane,
+                dry_run=dry_run, ttl_seconds=ttl_seconds, board=board,
+                failure_limit=failure_limit, spawn_fn=spawn_fn,
+                per_profile_cap=per_profile_cap,
+                per_profile_running=per_profile_running,
+                default_assignee=_resolve_default_assignee(default_assignee),
+                max_in_progress=max_in_progress,
+            )
+            if admitted:
+                # This tick DID spawn, so the host hold no longer describes what
+                # stopped the dispatcher — leaving it set would make a productive
+                # tick read as silent in describe_suppression() and to the stall
+                # detector. The lane record on result.urgent_lane is where the
+                # burst admission stays visible.
+                result.capacity_hold = None
         return result
 
     ready_rows = _lane_rows(conn, "ready")
@@ -2748,23 +3409,11 @@ def _dispatch_once_locked(
     # Per-profile cap. Deferred tasks go to skipped_per_profile_capped, not
     # skipped_unassigned — "busy, retry later" differs from "needs routing".
     # Resolved BEFORE the review reservation so the reservation can see which
-    # review rows the lane loop would refuse this tick.
-    per_profile_cap = max_in_progress_per_profile if (
-        # Per-profile concurrency cap (#21582): when set, track how many workers each assignee already has
-        # in flight, and refuse to spawn when this would push that assignee past the cap. Prevents fan-out
-        # workloads from melting a single profile's local model / API quota / browser pool while leaving
-        # other profiles idle.
-        isinstance(max_in_progress_per_profile, int)
-        and max_in_progress_per_profile > 0
-    ) else None
-    per_profile_running: dict[str, int] = {}
-    if per_profile_cap is not None:
-        for prow in conn.execute(
-            "SELECT assignee, COUNT(*) AS n FROM tasks "
-            "WHERE status = 'running' AND assignee IS NOT NULL "
-            "GROUP BY assignee"
-        ):
-            per_profile_running[prow["assignee"]] = int(prow["n"])
+    # review rows the lane loop would refuse this tick. Same helper the urgent
+    # lane uses, so the cap cannot be enforced differently on the two paths.
+    per_profile_cap, per_profile_running = _per_profile_admission_state(
+        conn, max_in_progress_per_profile,
+    )
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
     # backlog. When spawnable review work exists and there is any budget, hold

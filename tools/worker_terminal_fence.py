@@ -26,7 +26,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -784,6 +784,154 @@ def fence_abandoned_worker_fences(*, reason: str = "gateway_boot_recovery") -> l
             result["error"] = str(exc)
         results.append(result)
     return results
+
+
+def registration_rejection_message() -> str:
+    """Actionable refusal text for this process's own dead terminal fence.
+
+    A reclaimed run's session keeps its pinned ``HERMES_KANBAN_RUN_ID`` after the
+    dispatcher closed the fence and a successor took the card, so the bare
+    ``worker terminal fence registration rejected`` read as a broken tool and the
+    session silently degraded for minutes (t_96759dd4). The durable receipt for
+    this exact incarnation says who closed the fence and when, and the board row
+    says who owns the card now. The diagnosis is strictly best-effort: the refusal
+    itself must never depend on being able to explain it.
+    """
+    generic = "worker terminal fence registration rejected"
+    if _state is None:
+        return generic
+    details: list[str] = []
+    paths = _state_paths()
+    if paths is not None:
+        try:
+            receipt = _load_object(paths[1])
+            if receipt.get("status") in {"fenced", "clean_release"}:
+                closed_at = receipt.get("fenced_at")
+                if closed_at is not None:
+                    try:
+                        closed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(closed_at)))
+                    except (TypeError, ValueError):
+                        pass
+                details.append(
+                    f"fence closed by {receipt.get('reason') or 'dispatcher recovery'}"
+                    f" at {closed_at}"
+                )
+        except Exception:  # health: allow BLE001 -- refusal context is optional, never a gate on the refusal
+            pass
+    try:
+        # The session's own pinned identity is exactly what has gone stale, so it
+        # is read from this process's environment; the board row says who owns it
+        # now.
+        db_path = str(os.environ.get("HERMES_KANBAN_DB") or "")
+        task_id = str(os.environ.get("HERMES_KANBAN_TASK") or "")
+        run_id = str(os.environ.get("HERMES_KANBAN_RUN_ID") or "")
+        if task_id and run_id and db_path and os.path.isfile(db_path):
+            import sqlite3
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
+            try:
+                row = con.execute(
+                    "SELECT status, current_run_id, assignee FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+            finally:
+                con.close()
+            if row:
+                status, current_run, assignee = row
+                if str(current_run) != run_id:
+                    details.append(
+                        f"task {task_id} is {status} under run {current_run}"
+                        f"{f' ({assignee})' if assignee else ''}"
+                        f", while this session is stale run {run_id}"
+                    )
+                else:
+                    details.append(f"task {task_id} is {status} under run {current_run}")
+    except Exception:  # health: allow BLE001 -- refusal context is optional, never a gate on the refusal
+        pass
+    if not details:
+        return generic
+    return (
+        generic + " — " + "; ".join(details)
+        + ". This run is already closed: if you still hold the hand-off, use the kanban"
+        " tools; otherwise stop and let the successor run finish the card."
+    )
+
+
+def _terminate_session_identity(identity: dict[str, Any]) -> str:
+    """TERM then KILL one exact worker-session incarnation.
+
+    Signals the session PID alone, never its process group: the run's owned
+    terminals were already fenced and terminated by ``fence_lost_worker``, so
+    anything else still in the group is not fence-owned and must not be
+    collateral damage.
+    """
+    if not _exact_alive(identity):
+        return "already_dead"
+    if not _signal_exact(identity, signal.SIGTERM):
+        return "survivor"
+    deadline = time.monotonic() + _TERM_GRACE_SECONDS
+    while time.monotonic() < deadline and _exact_alive(identity):
+        time.sleep(0.1)
+    if not _exact_alive(identity):
+        return "killed"
+    if not _signal_exact(identity, signal.SIGKILL):
+        return "survivor"
+    deadline = time.monotonic() + _KILL_GRACE_SECONDS
+    while time.monotonic() < deadline and _exact_alive(identity):
+        time.sleep(0.1)
+    return "killed" if not _exact_alive(identity) else "survivor"
+
+
+def terminate_bound_worker_sessions(
+    fences: "Iterable[tuple[dict[str, Any], dict[str, Any]]]", *, reason: str = "",
+) -> list[dict[str, Any]]:
+    """Terminate reclaimed runs' surviving worker *sessions* (t_96759dd4).
+
+    ``fence_lost_worker`` contains a run's owned terminals and closes its fence
+    but deliberately never signals the session process itself, so a reclaimed
+    session could keep thinking for minutes with no execution surface and no
+    accepted board transition. Each item is ``(worker identity, fence result)``
+    from that call: a session is signalled only once that call returned a durable
+    terminal receipt for that exact incarnation, i.e. it provably cannot start new
+    fence-owned work. Never raises — every input yields exactly one named row.
+    """
+    rows: list[dict[str, Any]] = []
+    for identity, fence in fences:
+        if not isinstance(identity, dict):
+            continue
+        identity = dict(identity)
+        pid = identity.get("pid")
+        start_ticks = identity.get("start_ticks")
+        result = fence if isinstance(fence, dict) else {}
+        row: dict[str, Any] = {
+            "pid": pid,
+            "start_ticks": start_ticks,
+            "run_id": identity.get("run_id"),
+            "task_id": identity.get("task_id"),
+            "session_id": identity.get("session_id"),
+            "reason": reason,
+            "outcome": "skipped",
+        }
+        rows.append(row)
+        if (
+            type(pid) is not int
+            or type(start_ticks) is not int
+            or result.get("error")
+            or result.get("survivors")
+            or result.get("receipt") not in {"fenced", "clean_release"}
+        ):
+            row["outcome"] = "fence_not_closed"
+            continue
+        try:
+            receipt_path = _receipt_path(pid, start_ticks)
+            if receipt_path.exists():
+                receipt = _load_object(receipt_path)
+                for key in ("session_id", "task_id", "run_id", "profile", "board"):
+                    if receipt.get(key) is not None:
+                        row[key] = receipt.get(key)
+        except Exception:  # health: allow BLE001 -- naming context is optional; the kill decision already holds
+            pass
+        row["outcome"] = _terminate_session_identity(identity)
+    return rows
 
 
 def fence_lost_worker(

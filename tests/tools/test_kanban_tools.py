@@ -339,6 +339,53 @@ def test_unbound_worker_cannot_mutate_card(monkeypatch, worker_env):
         assert kb.get_task(conn, worker_env).status == "done"
 
 
+def test_stale_run_refusal_names_successor_and_ends_retrying(monkeypatch, worker_env):
+    """A reclaimed-but-alive session keeps its pinned ``HERMES_KANBAN_RUN_ID``, so once the
+    dispatcher closed run A and a successor claimed run B, EVERY terminal verb must still
+    refuse — but with a message that names both runs and says stop, not the generic
+    "unknown id or not in running/ready" text that sent the t_96759dd4 zombie hunting for a
+    broken tool for 20 minutes. The successor's own verb must still land untouched."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+
+    stale_run = kt._worker_run_id(worker_env)
+    assert stale_run is not None
+    with kbc.connect() as conn:
+        # Dispatcher reclaim under a live session, then a successor claims a new run.
+        assert kb.reclaim_task(conn, worker_env, reason="test: reclaimed while alive")
+        assert kb.claim_task(conn, worker_env) is not None
+        succ_run = kb._current_run_id(conn, worker_env)
+    assert succ_run is not None and succ_run != stale_run
+
+    for handler, args in (
+        (kt._handle_complete, {"summary": "zombie says done"}),
+        (kt._handle_block, {"reason": "zombie blocks"}),
+        (kt._handle_schedule, {"reason": "zombie parks"}),
+        (kt._handle_request_review, {"summary": "zombie hands off"}),
+        (kt._handle_request_changes, {"reason": "zombie requests changes"}),
+    ):
+        out = json.loads(handler(args))
+        err = out.get("error", "")
+        assert out.get("ok") is not True, f"{handler.__name__} accepted a stale run: {out}"
+        assert "stale run" in err, f"{handler.__name__} kept the generic text: {err}"
+        assert f"run {stale_run}" in err, f"{handler.__name__} hid the stale run: {err}"
+        assert f"run {succ_run}" in err, f"{handler.__name__} hid the successor: {err}"
+        assert "kanban_comment" in err, f"{handler.__name__} gave no surviving path: {err}"
+
+    # Five zombie attempts moved nothing: the card is still running under the successor.
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, worker_env)
+        assert task.status == "running" and task.current_run_id == succ_run
+
+    # The live successor is unharmed by the guard and can still close the card.
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(succ_run))
+    out = json.loads(kt._handle_complete({"summary": "successor done"}))
+    assert out.get("ok") is True, out
+    with kbc.connect() as conn:
+        assert kb.get_task(conn, worker_env).status == "done"
+
+
 def test_malformed_run_id_refused_but_nonlifecycle_allowed(monkeypatch, worker_env):
     """A malformed (non-integer) HERMES_KANBAN_RUN_ID is treated as unbound and
     refuses run-lifecycle mutations, while non-lifecycle tools (heartbeat /

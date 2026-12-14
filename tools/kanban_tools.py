@@ -125,6 +125,33 @@ def _check(cond: Any, message: str) -> None:
         raise _Reject(message)
 
 
+def _stale_run_note(kb: Any, conn: Any, tid: str) -> str:
+    """Name a reclaimed run when a worker's transition was refused by the run guard.
+
+    A reclaimed-but-alive session keeps its pinned ``HERMES_KANBAN_RUN_ID``, so every
+    terminal verb fails the run-ownership CAS. The generic "unknown id or not in
+    running/ready" text sends it hunting for a broken tool instead of telling it the
+    card moved on under a successor run (t_96759dd4). Returns "" when this worker's
+    run is still current — the guard then refused for some other reason.
+    """
+    try:
+        mine = _worker_run_id(tid)
+        task = kb.get_task(conn, tid)
+        if task is None or mine is None or task.current_run_id == mine:
+            return ""
+        return (
+            f" — stale run: this session is run {mine}, but {tid} is {task.status}"
+            + (f" under run {task.current_run_id}" if task.current_run_id is not None else "")
+            + (f" (assignee {task.assignee})" if task.assignee else "")
+            + ". The dispatcher already closed your run, so the run guard keeps refusing"
+              " every terminal verb here: do not retry them and do not read this as a"
+              " broken tool. If you still hold the real hand-off, record it with"
+              " kanban_comment; otherwise stop — the successor run owns the card now."
+        )
+    except Exception:  # health: allow BLE001 -- a diagnostic suffix must never mask the real refusal
+        return ""
+
+
 # Keys a handler reads that its LLM-facing schema deliberately does not declare:
 # ``session_id`` is provenance stamped by internal callers (31fe2290393), ``project_id``
 # the pre-``project`` alias still honoured by ``_handle_create`` (e7811345c17).
@@ -484,7 +511,7 @@ def _opt_int(value: Any, default: Optional[int] = None) -> Optional[int]:
 
 
 _TASK_FIELDS = tuple(
-    "id title body assignee status tenant priority workspace_kind workspace_path created_by "
+    "id title body assignee status tenant priority urgent workspace_kind workspace_path created_by "
     "created_at started_at completed_at result current_run_id model_override "
     "provider_override completion_contract last_failure_error".split())
 _TASK_SUMMARY_FIELDS = tuple(
@@ -903,8 +930,9 @@ def _handle_complete(args: dict, **kw) -> str:
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")
-            _check(False, (task.last_failure_error if task else None) or
-                   f"could not complete {tid} (unknown id, stale run, or already terminal)")
+            _check(False, ((task.last_failure_error if task else None) or
+                           f"could not complete {tid} (unknown id, stale run, or already terminal)")
+                   + _stale_run_note(kb, conn, tid))
         run = kb.latest_run(conn, tid)
         # Artifact staging is atomic with the completion write, so a worker that
         # read `kanban_attachments` before completing saw an empty list and has
@@ -943,7 +971,8 @@ def _handle_block(args: dict, **kw) -> str:
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
         ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
-        _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
+        _check(ok, f"could not block {tid} (unknown id or not in running/ready)"
+               + _stale_run_note(kb, conn, tid))
         landed_kind = kb.get_task(conn, tid).block_kind
         extra: dict = {"block_kind": landed_kind}
         if kind == "dependency" and landed_kind != kind:
@@ -974,7 +1003,8 @@ def _handle_schedule(args: dict, **kw) -> str:
                "blocker, or kanban_complete so the completion judge can evaluate it.")
         ok = kb.schedule_task(
             conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
-        _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
+        _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)"
+               + _stale_run_note(kb, conn, tid))
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
 
@@ -1019,7 +1049,8 @@ def _handle_request_review(args: dict, **kw) -> str:
                 f"kept. Fix the artifact path or storage error, then retry "
                 f"kanban_request_review with the same handoff.")
         _check(ok, f"could not request review for {tid}: "
-                   f"{fail_reason or 'unknown id or not in running/ready'}")
+                   f"{fail_reason or 'unknown id or not in running/ready'}"
+                   + _stale_run_note(kb, conn, tid))
         return _ok_landed(kb, conn, tid, "review")
 
 
@@ -1032,7 +1063,8 @@ def _handle_request_changes(args: dict, **kw) -> str:
     with _board(args.get("board")) as (kb, conn):
         ok, detail = kb.request_changes(
             conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
-        _check(ok, f"could not request changes for {tid}: {detail or 'invalid review state'}")
+        _check(ok, f"could not request changes for {tid}: "
+               f"{detail or 'invalid review state'}" + _stale_run_note(kb, conn, tid))
         return _ok_landed(kb, conn, tid, "ready", implementer=detail)
 
 
@@ -1247,6 +1279,11 @@ def _handle_create(args: dict, **kw) -> str:
             assignee=str(assignee),
             parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
             priority=_opt_int(args.get("priority"), 0),
+            # Bounded urgent admission lane gate (t_4600783e). Deliberately not
+            # part of _normalized_create_kwargs: an idempotent retry of a
+            # deferred root card must not silently gain a burst slot it did not
+            # have when the card was first created.
+            urgent=bool(args.get("urgent") or False),
             workspace_kind=workspace_kind, workspace_path=workspace_path, project_id=project_id,
             # Board-project inheritance must read the board this call opened, not the
             # session's current board.

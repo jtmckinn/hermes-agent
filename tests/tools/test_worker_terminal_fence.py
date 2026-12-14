@@ -20,6 +20,23 @@ import pytest
 
 from tools import worker_terminal_fence as wtf
 
+# Warm the payload-manifest lookup during collection (t_96759dd4 verification).
+# On a host whose checkout lives inside the real Hermes home — the fleet main host
+# (/home/justin/.hermes/hermes-agent) — the live-system guard's Popen wrapper calls
+# gateway.status.gateway_spawn_intent_subcommand → pm.environments.cli_launcher_names()
+# → _payload_manifest(), which reads <home>/manifest.json. Uncached, that read lands
+# inside the guarded phase and the home-I/O guard refuses it, so every test in this
+# file that spawns a subprocess fails standalone with "TEST BUG: file I/O against the
+# REAL hermes home"; a full-suite parent masks it because an earlier import warmed the
+# cache. Proven pre-existing (28 failed / 9 passed with this file at HEAD, standalone,
+# same command). Same cold-cache chain the update family was fixed for in 7d2dad4c96.
+try:
+    from pm.environments import cli_launcher_names as _warm_cli_launcher_names
+
+    _warm_cli_launcher_names()
+except Exception:  # pragma: no cover - warming is best-effort, never a test dependency
+    pass
+
 
 @pytest.fixture(autouse=True)
 def fence_home(tmp_path, monkeypatch):
@@ -466,6 +483,103 @@ def test_terminal_worker_reap_fences_orphan_before_clearing_evidence(conn, fence
         if _alive(orphan.pid):
             orphan.kill()
             orphan.wait()
+
+
+def _live_bound_session_with_fence(kbd, conn, task_id, fence_home, bound: subprocess.Popen):
+    """Model the t_96759dd4 shape: the submitter is gone, the bound SESSION lives.
+
+    The run row carries the dispatcher submitter pid; the ``worker_bound`` event
+    carries the run-scoped bound interpreter (the session process) whose fence is
+    the only thing containing its terminals.
+    """
+    from hermes_cli import kanban_db as kb
+    from gateway.status import get_process_start_time
+    submitter = subprocess.Popen(["sleep", "0.2"])
+    ticks = get_process_start_time(bound.pid)
+    assert ticks is not None
+    (fence_home / f"{bound.pid}-{int(ticks)}.json").write_text(json.dumps({
+        "version": 2, "state": "active", "worker_pid": bound.pid,
+        "worker_start_ticks": int(ticks), "boot_id": wtf._live_boot_id(),
+        "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"), "entries": {},
+    }))
+    kbd._set_worker_pid(conn, task_id, submitter.pid)
+    run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
+    kb._append_event(conn, task_id, "worker_bound", {
+        "pid": bound.pid, "fence_version": 2, "start_ticks": int(ticks),
+        "boot_id": wtf._live_boot_id(),
+        "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
+    }, run_id=run_id)
+    submitter.wait()
+    return int(run_id)
+
+
+def test_spawn_gate_terminates_live_bound_session_of_superseded_run(conn, fence_home):
+    """A superseded session whose fence just closed is ended, not left to degrade."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
+    host = kb._claimer_id().split(":", 1)[0]
+    tid = kb.create_task(conn, title="spawn-gate-zombie", assignee="w")
+    kb.claim_task(conn, tid, claimer=f"{host}:A")
+    bound = subprocess.Popen(["sleep", "30"])
+    try:
+        old_run = _live_bound_session_with_fence(kbd, conn, tid, fence_home, bound)
+        assert kbd._orphan_spawn_gate(conn, tid) is None
+        assert _wait_dead(bound.pid), "reclaimed session must not outlive the spawn gate"
+        bound.wait()
+        row = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? "
+            "AND kind='reclaimed_worker_session_terminated' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        assert row is not None
+        payload = json.loads(row["payload"])
+        assert payload["reason"] == "kanban_respawn"
+        assert [item["pid"] for item in payload["sessions"]] == [bound.pid]
+        assert payload["sessions"][0]["run_id"] == old_run
+    finally:
+        if _alive(bound.pid):
+            bound.kill()
+            bound.wait()
+
+
+def test_terminal_reap_terminates_live_bound_session_and_names_successor(conn, fence_home):
+    """The reap that closed the fence also ends the surviving session (t_96759dd4)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
+    host = kb._claimer_id().split(":", 1)[0]
+    tid = kb.create_task(conn, title="terminal-reap-zombie", assignee="w")
+    first = kb.claim_task(conn, tid, claimer=f"{host}:A")
+    assert first is not None
+    bound = subprocess.Popen(["sleep", "30"])
+    try:
+        old_run = _live_bound_session_with_fence(kbd, conn, tid, fence_home, bound)
+        kb._end_run(conn, tid, outcome="completed", status="done")
+        conn.execute(
+            "UPDATE task_runs SET ended_at=? WHERE id=?",
+            (int(time.time()) - kbd.TERMINAL_WORKER_REAP_GRACE_SECONDS - 1, old_run),
+        )
+        # A live successor has already taken the card (the incident ordering).
+        conn.execute("UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL WHERE id=?", (tid,))
+        second = kb.claim_task(conn, tid, claimer=f"{host}:B")
+        assert second is not None and second.current_run_id != old_run
+        kbd.reap_terminal_workers(conn)
+        assert _wait_dead(bound.pid), "reaped run must not leave a live zombie session"
+        bound.wait()
+        row = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? "
+            "AND kind='reclaimed_worker_session_terminated' ORDER BY id DESC LIMIT 1",
+            (tid,),
+        ).fetchone()
+        assert row is not None
+        payload = json.loads(row["payload"])
+        assert payload["reason"] == "terminal_worker_reap"
+        assert payload["reclaimed_run_id"] == old_run
+        assert payload["successor_run_id"] == second.current_run_id
+        assert payload["sessions"][0]["pid"] == bound.pid
+    finally:
+        if _alive(bound.pid):
+            bound.kill()
+            bound.wait()
 
 
 # ---------------------------------------------------------------------------
