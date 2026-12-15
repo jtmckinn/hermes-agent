@@ -812,7 +812,7 @@ _OWNER_STATE_REFUSALS_FALLBACK = frozenset({
 })
 
 
-def _wire_reason_code(exc: BaseException) -> str:
+def _wire_reason_code(exc: BaseException, vocabulary=None) -> str:
     """The bounded wire code of an owner refusal, from whichever side of the boundary it arrived.
 
     Inside the gateway process the authority refuses with ``AuthorityRefusal`` and carries the code
@@ -824,14 +824,17 @@ def _wire_reason_code(exc: BaseException) -> str:
     fallthrough, and the alert was still booked ``delivery_failed`` with nothing parked.
 
     Only a code in the authority's own closed vocabulary is ever returned, so arbitrary exception
-    text can never turn a real rejection into a park.
+    text can never turn a real rejection into a park. ``vocabulary`` widens that set (the quarantine
+    lane classifies ``admission_conflict`` / ``admission_started``, which the parking set omits by
+    design because the same id will NOT admit later).
     """
+    allowed = _owner_state_refusals() if vocabulary is None else frozenset(vocabulary)
     data = getattr(exc, "data", None)
     for value in (getattr(exc, "reason", None),
                   data.get("reason") if isinstance(data, dict) else None,
                   str(exc)):
         text = str(value or "").strip()
-        if text and text in _owner_state_refusals():
+        if text and text in allowed:
             return text
     return ""
 
@@ -878,7 +881,9 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         if not run_id:
             run_id = job.setdefault("_bot_chat_run_id", uuid.uuid4().hex)
         key = hashlib.sha256(json.dumps(
-            [str(source_home), job_id, str(run_id), str(home)],
+            [str(source_home), job_id, str(run_id), str(home),
+             "diagnostic" if for_failure else "result",
+             hashlib.sha256(message.encode("utf-8")).hexdigest()],
             ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8")).hexdigest()
         # Read BEFORE discovery: the previous owner may have exited after accepting.
@@ -907,7 +912,23 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                 **({"notification_category": "diagnostic"} if for_failure else {}))
         if (receipt["message"] != message
                 or receipt.get("notification_category", "result") != ("diagnostic" if for_failure else "result")):
-            raise ValueError("delivery id already belongs to a different payload")
+            # The id is already pinned to another payload. Before 2026-12-15 this raised, fell
+            # through to the terminal branch below, and the alert was booked ``delivery_failed``
+            # with nothing kept (measured: llmops ``bd0d8cdc4fc2``, the paiton-ghcr image-tag
+            # watch, died on exactly this string). The payload is now quarantined explicitly: a
+            # durable record, one fresh-id replay, and an unverified status that names the state.
+            from cron.bot_chat_legacy import quarantine
+            quarantined = quarantine(key, job, content, home, for_failure=for_failure,
+                                     reason="payload_conflict")
+            job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
+                "status": "quarantined", "delivery_id": key, "reason": "payload_conflict",
+                "replay": True}
+            logger.warning("Job '%s': Bot Chat %s delivery id %s belongs to a different payload — "
+                           "payload %s under the same id", job_id, profile_label, key,
+                           "quarantined for one replay" if quarantined else "already quarantined")
+            return (f"{target} quarantined (receipt {key}): delivery id already belongs to a "
+                    "different payload; the alert is held in cron/bot_chat_quarantine for one "
+                    "fresh-id replay")
         status = receipt["status"]
         receipts = job.setdefault("_bot_chat_delivery_receipts", {})
         receipts[target] = {"status": status, "delivery_id": key}
@@ -928,6 +949,34 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         # marked ``admitted=False`` keeps its explicit unverified string: its outcome is unknown, so
         # parking it could double-send, and only ``settle`` can tell a no-send from an admission.
         reason = _wire_reason_code(exc)
+        # A CONFLICT is not a busy target. ``admission_conflict`` / ``admission_started`` say this
+        # delivery id is spent or bound to another payload, so the parking lane's promise ("the
+        # same id admits later") cannot hold and re-offering it would spin forever. Book the payload
+        # into the quarantine lane: a durable explicit state, one fresh-id replay for the refusals
+        # that prove no wake exists, and never a second replay.
+        from cron.bot_chat_legacy import (
+            QUARANTINE_REFUSALS, QUARANTINE_REPLAY_REFUSALS,
+            quarantine as quarantine_payload)
+        conflict = _wire_reason_code(exc, QUARANTINE_REFUSALS)
+        if conflict and key and home and target:
+            unconfirmed = getattr(exc, "admitted", True) is False
+            quarantine_payload(key, job, content, home, for_failure=for_failure, reason=conflict,
+                               replay=False if unconfirmed else None)
+            # A quarantine with a replay still outstanding is a HELD delivery; one whose single
+            # attempt is spent (or refused as ``admission_started``) is terminal and must book as
+            # the failed delivery it is, with the record kept as evidence.
+            replay_pending = not unconfirmed and conflict in QUARANTINE_REPLAY_REFUSALS
+            job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
+                "status": "quarantined", "delivery_id": key, "reason": conflict,
+                "replay": replay_pending}
+            logger.warning("Job '%s': Bot Chat %s refused (%s) — payload quarantined under "
+                           "receipt %s (%s)", job_id, profile_label, conflict, key,
+                           "no replay: outcome unconfirmed" if unconfirmed
+                           else "one fresh-id replay pending")
+            return (f"{target} quarantined (receipt {key}): target Bot Chat refused ({conflict}); "
+                    + ("the outcome is unconfirmed, so the alert is held as evidence without a replay"
+                       if unconfirmed else
+                       "the alert is held in cron/bot_chat_quarantine for one fresh-id replay"))
         if (reason and getattr(exc, "admitted", True) is not False and key and home and target):
             from cron.bot_chat_legacy import defer
             defer(key, job, content, home, for_failure=for_failure)
@@ -1197,8 +1246,14 @@ def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
     queued = {target: receipt for target, receipt in
               job.get("_bot_chat_delivery_receipts", {}).items()
               if receipt["status"] in ("queued", "claimed")} or None
+    # A quarantine is neither queued nor settled: it is an explicit held state that the operator
+    # (and the cron drop-watch) must be able to see on the job without reading logs.
+    quarantined = {target: receipt for target, receipt in
+                   job.get("_bot_chat_delivery_receipts", {}).items()
+                   if receipt["status"] == "quarantined"} or None
     values = {key: value for key, value in {
         "last_delivery_unverified": new_value, "last_delivery_queued": queued,
+        "last_delivery_quarantined": quarantined,
         "last_delivery_reached_none": job.pop("_delivery_reached_none", None) or None,
     }.items() if (job.get(key) or None) != value}
     if not values:
@@ -2003,15 +2058,23 @@ def _deliver_result(
             bot_chat_error = _deliver_to_bot_chat(job, content, target["chat_id"], for_failure=for_failure)
             suppressed_targets += job.pop("_notification_all_targets_suppressed", False)
             receipt = None
+            held = False
             if bot_chat_error:
                 receipt_target = f"bot-chat:{target['chat_id'] or '(own)'}"
                 receipt = job.get("_bot_chat_delivery_receipts", {}).get(receipt_target)
-                if not receipt or receipt["status"] not in ("queued", "claimed"):
+                # A quarantined payload with its single replay still outstanding is HELD, like a
+                # queued send: booking the run ``delivery_failed`` — which means "nothing will
+                # happen" — would be the lie that hid 39-41 stuck alert legs on 2026-12-14. A
+                # spent-replay quarantine is terminal and books as failed, with the record kept.
+                held = bool(receipt) and (receipt["status"] in ("queued", "claimed")
+                                          or (receipt["status"] == "quarantined"
+                                              and receipt.get("replay")))
+                if not held:
                     delivery_errors.append(bot_chat_error)
                 if receipt and receipt["status"] == "ambiguous":
                     unverified_targets.append(bot_chat_error)
             # A queued, claimed or ambiguous send may still arrive; anything else reached nobody.
-            reached += not bot_chat_error or bool(receipt and receipt["status"] in ("queued", "claimed", "ambiguous"))
+            reached += not bot_chat_error or held
             continue
         if target["platform"] in (ROOM_PLATFORM, _inbox.INBOX_PLATFORM):  # local stores, no adapter
             store_error = (deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
