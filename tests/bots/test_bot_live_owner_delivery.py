@@ -370,3 +370,69 @@ def test_pre_dial_failure_on_a_retried_intent_stays_ambiguous(tmp_path, monkeypa
     with pytest.raises(live.PreDialError):
         bot_mode_dm._admit_live_dm(None, dm_file)
     assert intent.exists() and Path(dm_file).exists()
+
+
+def test_owner_refusal_on_a_notify_only_send_is_a_definite_no_send(tmp_path, monkeypatch):
+    """t_323b035b: an owner-state refusal (queue_full et al.) proves nothing was admitted — the
+    authority promises the same id admits LATER, but a notify-only send starts no waiting runner,
+    so nothing ever replays the pinned intent. The old fallthrough booked it 'ambiguous / Do not
+    resend' and the message was silently lost (three operator sends to @pve, 2026-12-14). The
+    sender must hear a definite NOT-sent, safe-to-resend answer and the local pins must go."""
+    from bots import live_delivery as live
+    from bots import dm_delivery as bot_mode_dm
+    from hermes_cli.gateway_client import GatewayRPCError
+
+    def refused(home, params):
+        raise GatewayRPCError("queue_full")
+
+    monkeypatch.setattr(live, "find_canonical_live_owner", lambda home: _owner(tmp_path))
+    monkeypatch.setattr(live, "authority_delivery", refused)
+    dm_files = _spy_dm_files(bot_mode_dm, monkeypatch)
+
+    payload = json.loads(bot_mode_dm._start_delivery(
+        ["hermes", "-p", "researcher"], "hello", "@researcher",
+        stdin_file=False, task_id=None, agent=None, profile_home=tmp_path, wake="none"))
+
+    assert payload["reason"] == "queue_full"
+    assert "was NOT sent" in payload["error"]
+    assert "safe to resend" in payload["error"]
+    assert "Do not resend" not in payload["error"]
+    dm_file = Path(dm_files[0])
+    assert not dm_file.exists()  # definite no-send: nothing retained, the resend starts fresh
+    assert not Path(str(dm_file) + ".live.json").exists()
+
+
+def test_non_refusal_admission_failure_stays_ambiguous(tmp_path, monkeypatch):
+    """Only the authority's own refusal vocabulary becomes a definite no-send; arbitrary errors
+    prove nothing about admission and keep the old unknown-outcome contract and retained pins."""
+    from bots import live_delivery as live
+    from bots import dm_delivery as bot_mode_dm
+
+    def broke(home, params):
+        raise RuntimeError("socket died mid-frame")
+
+    monkeypatch.setattr(live, "find_canonical_live_owner", lambda home: _owner(tmp_path))
+    monkeypatch.setattr(live, "authority_delivery", broke)
+    dm_files = _spy_dm_files(bot_mode_dm, monkeypatch)
+
+    payload = json.loads(bot_mode_dm._start_delivery(
+        ["hermes", "-p", "researcher"], "hello", "@researcher",
+        stdin_file=False, task_id=None, agent=None, profile_home=tmp_path, wake="none"))
+
+    assert payload["status"] == "ambiguous"
+    assert "Do not resend" in payload["error"]
+    dm_file = Path(dm_files[0])
+    assert dm_file.exists() and Path(str(dm_file) + ".live.json").exists()
+    _unlink = bot_mode_dm._unlink_dm_file
+    _unlink(str(dm_file) + ".live.json")
+    _unlink(str(dm_file))
+
+
+def test_dm_refusal_vocabulary_matches_the_authority():
+    """The DM path reads the authority's own parking set; the local fallback exists only for
+    unimportable-gateway harnesses, and drift between the two is caught here, not by a lost send
+    (same contract test discipline as cron.scheduler_delivery)."""
+    from gateway.session_bot import OWNER_STATE_REFUSALS
+    from bots import dm_delivery as bot_mode_dm
+
+    assert bot_mode_dm._OWNER_STATE_REFUSALS == OWNER_STATE_REFUSALS

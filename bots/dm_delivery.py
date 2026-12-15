@@ -373,6 +373,59 @@ def _settled_no_send(dm_file: str, exc: LiveTargetUnavailableError) -> str:
     return _unavailable_payload(dm_file, exc)
 
 
+# The parking vocabulary belongs to the gateway authority (``gateway.session_bot``): a refusal in
+# that set proves nothing was admitted and promises the SAME delivery id admits later. That
+# promise only helps a send whose pins someone will replay — a notify-only send starts no waiting
+# runner, so the old ambiguous fallthrough stranded the intent and silently lost the message
+# (t_323b035b: three operator sends refused queue_full on 2026-12-14). The literal below is only a
+# fallback for harnesses where the gateway module is unimportable; a contract test keeps it in
+# step, the same discipline cron.scheduler_delivery follows.
+_OWNER_STATE_REFUSALS = frozenset({
+    "queue_full", "runtime_draining", "runtime_retired", "stale_epoch", "stale_generation",
+    "storage_unavailable", "runtime_coordination_required", "session_busy", "not_found",
+})
+
+
+def _owner_refusal_code(exc: BaseException) -> str:
+    """The authority's bounded refusal code for this exception, from whichever side of the
+    boundary it arrived: ``.reason`` inside the gateway process, ``str(exc)`` for a client's
+    ``GatewayRPCError`` (its documented contract; reading only ``.reason`` was the 2026-12-11
+    follow-up defect on the cron path). Empty when the exception is not an owner-state refusal —
+    only codes from the authority's own closed vocabulary qualify, so arbitrary error text can
+    never turn a genuinely unknown outcome into a definite verdict."""
+    try:
+        from gateway.session_bot import OWNER_STATE_REFUSALS
+        allowed = OWNER_STATE_REFUSALS
+    except Exception:  # noqa: BLE001 - an unimportable gateway must not break delivery reporting
+        allowed = _OWNER_STATE_REFUSALS
+    data = getattr(exc, "data", None)
+    for value in (getattr(exc, "reason", None),
+                  data.get("reason") if isinstance(data, dict) else None,
+                  str(exc)):
+        text = str(value or "").strip()
+        if text and text in allowed:
+            return text
+    return ""
+
+
+def _refused_no_send(dm_file: str, code: str) -> str:
+    """The answer when the authority refused admission under this id and — by its own refusal
+    contract — admitted nothing: first the payload and the pinned intent go, so nothing local can
+    strand or half-replay the delivery, then the definite safe-to-resend payload. A file that is
+    still there is not settlement: the answer is then the unknown outcome, never "safe to resend"."""
+    delivery_id = _dm_delivery_id(dm_file)
+    left = []
+    for path in (_live_intent_file(dm_file), dm_file):
+        _unlink_dm_file(path)
+        if os.path.lexists(path):
+            left.append(path)
+    if left:
+        return _live_outcome_unknown(dm_file, f"could not remove {left[0]}")
+    return json.dumps({"reason": code, "delivery_id": delivery_id,
+                       "error": f"The target Bot Chat refused admission ({code}) — the message "
+                                "was NOT sent; it is safe to resend once the target admits again."})
+
+
 def _held_disposition(record: dict | None) -> bool:
     """The owner's terminal not-sent receipt for a delivery refused while another writer held the
     chat (``gateway/session_bot.py:_not_sent_record``)."""
@@ -606,6 +659,12 @@ def _run_delivery(argv: list[str], dm_file: str, *, stdin_file: bool,
                 print(_unavailable_payload(dm_file, exc))
                 return 1
             except Exception as exc:
+                if code := _owner_refusal_code(exc):
+                    # The owner's refusal admits nothing under this id, and this runner is the
+                    # last party holding the pins: settle them and report the definite no-send
+                    # instead of stranding the intent (t_323b035b).
+                    print(_refused_no_send(dm_file, code))
+                    return 1
                 print(_live_outcome_unknown(dm_file, exc))
                 return 1
             if record is not None:
@@ -661,6 +720,12 @@ def _start_delivery(argv: list[str], content: str, label: str, *, stdin_file: bo
         except LiveTargetUnavailableError as exc:
             return _settled_no_send(dm_file, exc)
         except Exception as exc:
+            if code := _owner_refusal_code(exc):
+                # The authority refused admission under this id and admitted nothing; with no
+                # waiting runner for a notify-only send, nothing would ever replay the pinned
+                # intent, so this is a definite no-send the sender may retry, not an unknown
+                # outcome (t_323b035b: three queue_full refusals were silently lost that way).
+                return _refused_no_send(dm_file, code)
             return json.dumps({"status": "ambiguous", "delivery_id": _dm_delivery_id(dm_file),
                 "error": f"Live delivery admission could not be confirmed: {exc}. Do not resend.",
                 "evidence_file": dm_file})
