@@ -375,9 +375,9 @@ def test_pre_dial_failure_on_a_retried_intent_stays_ambiguous(tmp_path, monkeypa
 def test_owner_refusal_on_a_notify_only_send_is_a_definite_no_send(tmp_path, monkeypatch):
     """t_323b035b: an owner-state refusal (queue_full et al.) proves nothing was admitted — the
     authority promises the same id admits LATER, but a notify-only send starts no waiting runner,
-    so nothing ever replays the pinned intent. The old fallthrough booked it 'ambiguous / Do not
-    resend' and the message was silently lost (three operator sends to @pve, 2026-12-14). The
-    sender must hear a definite NOT-sent, safe-to-resend answer and the local pins must go."""
+    so the pinned intent used to vanish (three operator sends to @pve, 2026-12-14). Superseded by
+    t_a6eb07fa: the refusal now parks for one guaranteed automatic replay, and the sender must
+    hear definite NOT-sent + do-not-resend so the pins and the guarantee stay consistent."""
     from bots import live_delivery as live
     from bots import dm_delivery as bot_mode_dm
     from hermes_cli.gateway_client import GatewayRPCError
@@ -395,7 +395,10 @@ def test_owner_refusal_on_a_notify_only_send_is_a_definite_no_send(tmp_path, mon
 
     assert payload["reason"] == "queue_full"
     assert "was NOT sent" in payload["error"]
-    assert "safe to resend" in payload["error"]
+    # t_a6eb07fa superseded "safe to resend": the refusal now parks for ONE guaranteed automatic
+    # replay on drain, so a manual resend could double-deliver — the sender must hear do-not-resend.
+    assert "parked for one automatic replay" in payload["error"]
+    assert "do not resend" in payload["error"]
     assert "Do not resend" not in payload["error"]
     dm_file = Path(dm_files[0])
     assert not dm_file.exists()  # definite no-send: nothing retained, the resend starts fresh
