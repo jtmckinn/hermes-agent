@@ -21,6 +21,7 @@ silent verdict, never a duplicate wake, and a quarantine is replayed EXACTLY ONC
 """
 import importlib
 import json
+import time
 
 import pytest
 
@@ -129,6 +130,14 @@ def _records(paths):
     return [json.loads(p.read_text()) for p in paths]
 
 
+def _rewrite_redrive_not_before(home, record_id, value):
+    """Bring a quarantined record's next-rung deadline into (or out of) the now window."""
+    path = home / "cron" / "bot_chat_quarantine" / f"{record_id}.json"
+    data = json.loads(path.read_text())
+    data["redrive_not_before"] = int(value)
+    path.write_text(json.dumps(data))
+
+
 def _key(job):
     return job["_bot_chat_delivery_receipts"]["bot-chat:(own)"]["delivery_id"]
 
@@ -221,18 +230,41 @@ def test_quarantine_gets_exactly_one_replay_under_a_fresh_id(home):
     assert record["id"] == spent
 
 
-def test_second_conflict_ends_the_replay_without_an_unbounded_loop(home):
-    """A replay refused again stays quarantined forever: bounded, and it stays visible."""
-    from cron.bot_chat_legacy import drain_quarantined
+def test_second_conflict_spends_ladder_rungs_and_closes_bounded(home):
+    """A replay refused again is not a dead end: each refusal climbs one fresh-id rung with a
+    delay, and when the budget is spent the payload closes EXPLICITLY — bounded, visible, and
+    never an unbounded loop (ladder contract per card t_ca7eba4f; the old single-replay
+    contract died with the silent-drop class it failed to cover)."""
+    from cron.bot_chat_legacy import (
+        MAX_REDRIVE_ATTEMPTS,
+        drain_quarantined,
+        replay_id,
+    )
 
     _refuse(home, "admission_conflict")
-    delivery._deliver_result(_job(), "erpnext-feedback-to-delivery-lead alert")
+    job = _job()
+    delivery._deliver_result(job, "erpnext-feedback-to-delivery-lead alert")
+    spent = _key(job)
 
     before = len(_state(home)["calls"])
-    for _ in range(5):
+    for rung in range(1, MAX_REDRIVE_ATTEMPTS + 1):
+        _rewrite_redrive_not_before(home, spent, 0)  # suite must not sleep 5/15/30 minutes
         drain_quarantined()
+        rec = _records(_quarantine(home))[0]
+        assert rec["attempts"] == rung, rec
+        if rung < MAX_REDRIVE_ATTEMPTS:
+            assert not rec.get("replay_exhausted")
+            assert rec["redrive_not_before"] > time.time_ns(), "rung must wait before the next attempt"
+        else:
+            assert rec["replay_exhausted"] is True
 
-    assert len(_state(home)["calls"]) == before + 1, _state(home)["calls"]
+    assert [c[0] for c in _state(home)["calls"][before:]] == [
+        replay_id(spent, n) for n in range(1, MAX_REDRIVE_ATTEMPTS + 1)
+    ], "every rung must ride a fresh id, never the conflicted one"
+
+    _rewrite_redrive_not_before(home, spent, 0)
+    drain_quarantined()  # closed stays closed
+    assert len(_state(home)["calls"]) == before + MAX_REDRIVE_ATTEMPTS
     record = _records(_quarantine(home))[0]
     assert record["status"] == "quarantined" and record["replayed"] is True
     assert record["last_error"]

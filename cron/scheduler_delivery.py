@@ -916,7 +916,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             # through to the terminal branch below, and the alert was booked ``delivery_failed``
             # with nothing kept (measured: llmops ``bd0d8cdc4fc2``, the paiton-ghcr image-tag
             # watch, died on exactly this string). The payload is now quarantined explicitly: a
-            # durable record, one fresh-id replay, and an unverified status that names the state.
+            # durable record, bounded fresh-id redelivery, and an unverified status that names the state.
             from cron.bot_chat_legacy import quarantine
             quarantined = quarantine(key, job, content, home, for_failure=for_failure,
                                      reason="payload_conflict")
@@ -925,10 +925,10 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                 "replay": True}
             logger.warning("Job '%s': Bot Chat %s delivery id %s belongs to a different payload — "
                            "payload %s under the same id", job_id, profile_label, key,
-                           "quarantined for one replay" if quarantined else "already quarantined")
+                           "quarantined for bounded redelivery" if quarantined else "already quarantined")
             return (f"{target} quarantined (receipt {key}): delivery id already belongs to a "
-                    "different payload; the alert is held in cron/bot_chat_quarantine for one "
-                    "fresh-id replay")
+                    "different payload; the alert is held in cron/bot_chat_quarantine for "
+                    "bounded fresh-id redelivery")
         status = receipt["status"]
         receipts = job.setdefault("_bot_chat_delivery_receipts", {})
         receipts[target] = {"status": status, "delivery_id": key}
@@ -952,8 +952,8 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         # A CONFLICT is not a busy target. ``admission_conflict`` / ``admission_started`` say this
         # delivery id is spent or bound to another payload, so the parking lane's promise ("the
         # same id admits later") cannot hold and re-offering it would spin forever. Book the payload
-        # into the quarantine lane: a durable explicit state, one fresh-id replay for the refusals
-        # that prove no wake exists, and never a second replay.
+        # into the quarantine lane: a durable explicit state, bounded fresh-id redelivery for the refusals
+        # that prove no wake exists, with no replay of uncertain admissions.
         from cron.bot_chat_legacy import (
             QUARANTINE_REFUSALS, QUARANTINE_REPLAY_REFUSALS,
             quarantine as quarantine_payload)
@@ -962,7 +962,7 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             unconfirmed = getattr(exc, "admitted", True) is False
             quarantine_payload(key, job, content, home, for_failure=for_failure, reason=conflict,
                                replay=False if unconfirmed else None)
-            # A quarantine with a replay still outstanding is a HELD delivery; one whose single
+            # A quarantine with a replay still outstanding is a HELD delivery; one whose allowed
             # attempt is spent (or refused as ``admission_started``) is terminal and must book as
             # the failed delivery it is, with the record kept as evidence.
             replay_pending = not unconfirmed and conflict in QUARANTINE_REPLAY_REFUSALS
@@ -972,11 +972,11 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             logger.warning("Job '%s': Bot Chat %s refused (%s) — payload quarantined under "
                            "receipt %s (%s)", job_id, profile_label, conflict, key,
                            "no replay: outcome unconfirmed" if unconfirmed
-                           else "one fresh-id replay pending")
+                           else "bounded fresh-id redelivery pending")
             return (f"{target} quarantined (receipt {key}): target Bot Chat refused ({conflict}); "
                     + ("the outcome is unconfirmed, so the alert is held as evidence without a replay"
                        if unconfirmed else
-                       "the alert is held in cron/bot_chat_quarantine for one fresh-id replay"))
+                       "the alert is held in cron/bot_chat_quarantine for bounded fresh-id redelivery"))
         if (reason and getattr(exc, "admitted", True) is not False and key and home and target):
             from cron.bot_chat_legacy import defer
             defer(key, job, content, home, for_failure=for_failure)

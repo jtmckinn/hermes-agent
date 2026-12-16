@@ -94,8 +94,9 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
         drain_legacy_pending()
     except Exception as _legacy_exc:
         _sched.logger.warning("Legacy Bot Chat pending drain failed: %s", _legacy_exc, exc_info=True)
-    # The quarantine lane: each held payload gets exactly one fresh-id replay, and each
-    # registration-quarantined job exactly one re-registration. Both are bounded by their own
+    # The quarantine lane: cron reports get a bounded fresh-id ladder; raw A2A
+    # notices keep one replay. Registration-quarantined jobs get one re-registration.
+    # These continuations are bounded by their own
     # durable record, so a stuck target can never turn into an unbounded retry loop.
     try:
         from cron.bot_chat_legacy import drain_quarantined

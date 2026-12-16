@@ -71,10 +71,16 @@ def parked_age_s(record: dict) -> float | None:
 
 
 def defer(key: str, job: dict, content: str, home: Path, *, for_failure: bool,
-          raw: bool = False, author: dict | None = None) -> None:
-    """Park one never-admitted output under its delivery id; a later tick hands it to the owner."""
+          raw: bool = False, author: dict | None = None,
+          redrive: dict | None = None, source_root: Path | None = None) -> None:
+    """Park one never-admitted output under its delivery id; a later tick hands it to the owner.
+
+    ``redrive`` is the quarantine-chain stamp (``{"key": <quarantine id>, "attempts": <n>}``):
+    when a park created from a quarantine replay expires, the expiry re-arms the chain's root
+    record on the redrive ladder instead of ending the payload's life at ``expired``.
+    """
     import time
-    root = get_hermes_home().resolve() / "cron" / "bot_chat_pending"
+    root = source_root if source_root is not None else get_hermes_home().resolve() / "cron" / "bot_chat_pending"
     make_user_dir(root, parents=True, exist_ok=True, mode=0o700)
     path = root / f"{key}.json"
     if not path.exists():  # an existing record (queued or already transferred) keeps its status
@@ -82,7 +88,8 @@ def defer(key: str, job: dict, content: str, home: Path, *, for_failure: bool,
             id=key, status="queued", job={k: job[k] for k in ("id", "name") if k in job}, content=content,
             home=str(home), for_failure=for_failure, sequence=time.time_ns(),
             parked_at=time.time_ns(),
-            **({"raw": True} if raw else {}), **({"author": author} if author else {})),
+            **({"raw": True} if raw else {}), **({"author": author} if author else {}),
+            **({"redrive": redrive} if isinstance(redrive, dict) else {})),
             fsync_dir=True, mode=0o600)
 
 
@@ -130,13 +137,25 @@ def _dispose(path: Path, record: dict) -> bool:
         # Bounded retry. A park is a promise that the target will eventually have room; past the
         # bound it is stale information, and an unbounded queue behind a target that never clears
         # is the same silent loss with a file in it. Booked as evidence so the drop-watch can page
-        # the disposition (PARK-EXPIRED) instead of it rotting unnoticed.
+        # the disposition (PARK-EXPIRED) instead of it rotting unnoticed. Expiry is NOT the end of
+        # the payload's life: a park that never got admitted provably woke nobody, so it re-enters
+        # the quarantine lane under a FRESH id (the redrive ladder). Never the same id again, and
+        # never a silent drop (card t_ca7eba4f: no waiting for the schedule's next occurrence).
         attempts = int(record.get("attempts") or 0)
         last = str(record.get("last_error") or "").strip()
+        # A transport error may have followed admission. Never turn expiry
+        # into permission for a fresh wake, including pre-upgrade records.
+        last_code = last.split(": ", 1)[-1]
+        uncertain = record.get("outcome_unconfirmed") or (
+            attempts and last and last_code not in _owner_state_refusals_local())
+        if not uncertain:
+            # Persist continuation first; a failed write leaves this park queued.
+            _redrive_expired_park(path, record)
         record.update(status="expired", error=(
             f"not handed off within {PARK_MAX_AGE_S / 3600:.1f} h after {attempts} hand-off "
             f"attempt(s)" + (f": {last}" if last else "")
-            + "; the target Bot Chat never had room for this alert"))
+            + ("; admission outcome unconfirmed; held without a fresh wake" if uncertain else
+               "; the target Bot Chat never had room for this alert")))
         return True
     home = Path(record["home"]).resolve()
     for_failure = bool(record.get("for_failure"))
@@ -171,6 +190,9 @@ def _dispose(path: Path, record: dict) -> bool:
             _warned.add(path)
             record["attempts"] = int(record.get("attempts") or 0) + 1
             record["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
+            from cron.scheduler_delivery import _wire_reason_code
+            if not _wire_reason_code(exc) or getattr(exc, "admitted", True) is False:
+                record["outcome_unconfirmed"] = True
             return False
         receipt_status = receipt.get("status") if isinstance(receipt, dict) else None
         record.update(status="transferred", error=None, receipt_status=receipt_status)
@@ -187,43 +209,99 @@ def _dispose(path: Path, record: dict) -> bool:
 # never succeed, and booking it as a plain failure is exactly how 39-41 cron alert legs across five
 # profiles were silently dropped on 2026-12-14 (llmops ``bd0d8cdc4fc2`` died on "delivery id already
 # belongs to a different payload"). The golden rule: uncertainty gets an EXPLICIT durable state,
-# never an inferred silent verdict. One payload, one replay attempt, under a fresh id, ever — a
-# second attempt would risk the duplicate wake the parking lane is carefully built to avoid.
+# never an inferred silent verdict.
+#
+# Recovery is a BOUNDED REDRIVE LADDER (card t_ca7eba4f, 2026-12-15), not the old single replay:
+# one payload gets at most ``MAX_REDRIVE_ATTEMPTS`` fresh-id hand-offs — the first replay now,
+# then rungs spaced 5/15/30 min (the same Cowork pacing as ``cron.unreachable_retry``, applied to
+# delivering a persisted payload rather than re-running a job). A new rung is taken ONLY when the
+# previous attempt provably woke nobody (a replay-eligible conflict, or the parking lane's
+# bounded wait expiring without admission). A discarded reply is not proof that
+# its admitted turn had no side effects. An unconfirmed
+# outcome is NEVER re-offered — it may already be a wake. When the ladder is exhausted the record
+# is marked terminal with its evidence, and the payload stops: explicit evidence, never silence,
+# and never a silently widened cutoff.
 # ---------------------------------------------------------------------------
 
-#: Conflicts that prove the ORIGINAL id carries no wake, so one fresh-id replay is safe.
+#: Only a definite no-admission refusal can use a fresh identity. An unbound
+#: response is not such proof: its turn may already have acted.
 QUARANTINE_REPLAY_REFUSALS = frozenset({"admission_conflict", "payload_conflict"})
 #: Conflicts recorded as terminal evidence: the id was consumed by a real admission, so a replay
 #: would be a second wake for the same alert.
 QUARANTINE_TERMINAL_REFUSALS = frozenset({"admission_started"})
 QUARANTINE_REFUSALS = QUARANTINE_REPLAY_REFUSALS | QUARANTINE_TERMINAL_REFUSALS
 
+#: Redrive pacing after the first replay is spent without landing: 5, 15, 30 minutes (Cowork's
+#: ladder lineage — cron.unreachable_retry.RETRY_DELAYS_SECONDS — reused for payload redelivery).
+REDRIVE_LADDER_SECONDS: tuple[int, ...] = (300, 900, 1800)
+#: Total hand-off attempts per payload: the first replay plus one redrive per ladder rung.
+MAX_REDRIVE_ATTEMPTS = 1 + len(REDRIVE_LADDER_SECONDS)
+#: How long a settled-chain record keeps watching its superseded originals for closure.
+TWIN_CLOSE_MAX_AGE_S = 7 * 24 * 3600
+
+
+def _attempt_limit(record: dict) -> int:
+    # The sibling A2A contract promises exactly one replay. This card expands
+    # cron report recovery only, never the number of bot-to-bot wake attempts.
+    return 1 if record.get("raw") else MAX_REDRIVE_ATTEMPTS
+
 
 def quarantine_root() -> Path:
     return get_hermes_home().resolve() / "cron" / "bot_chat_quarantine"
 
 
-def replay_id(key: str) -> str:
-    """The single replay identity for a quarantined payload (never the spent id)."""
+def quarantine_roots() -> list[Path]:
+    """Every cron home that can hold a quarantine record.
+
+    A job's delivery leg runs with ``HERMES_HOME`` set to the OWNING profile's home (the
+    per-fire scope), so a refused payload lands in that profile's quarantine dir — while
+    the drain ticks in the root gateway. Draining only the root home would leave every
+    profile-held payload stuck exactly where it fell, which is the same silent loss this
+    lane exists to remove. Records stay where they were written; the drain visits each
+    home, and the idempotent door absorbs any cross-home double claim.
+    """
+    root = get_hermes_home().resolve()
+    dirs = [root / "cron" / "bot_chat_quarantine"]
+    profiles = root / "profiles"
+    if profiles.is_dir():
+        dirs.extend(path for path in sorted(
+            profile_home / "cron" / "bot_chat_quarantine"
+            for profile_home in profiles.iterdir()) if path.is_dir())
+    return dirs
+
+
+def replay_id(key: str, rung: int = 1) -> str:
+    """The fresh-id redrive identity for attempt *rung* of a quarantined payload.
+
+    Rung 1 is byte-identical to the pre-ladder single-replay identity, so an in-flight payload
+    from before this version keeps its promise (and its idempotency) across the upgrade.
+    """
     import hashlib
-    return hashlib.sha256(f"replay-1\0{key}".encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"replay-{int(rung)}\0{key}".encode("utf-8")).hexdigest()
 
 
 def quarantine(key: str, job: dict, content: str, home: Path, *, for_failure: bool,
                reason: str, replay: bool | None = None, raw: bool = False,
-               author: dict | None = None) -> bool:
+               author: dict | None = None, supersedes: list[str] | None = None,
+               attempts: int = 0, source_root: Path | None = None) -> bool:
     """Park one payload the authority will not admit under *key* again. True when newly written.
 
     The record is durable evidence with an explicit ``quarantined`` state, the refusing reason, and
-    whether its single replay is still unspent. Never overwrites an existing record. ``replay``
+    whether its redrive attempt is still unspent. Never overwrites an existing record. ``replay``
     defaults from *reason*; pass ``False`` when the outcome is unknown (``admitted: false``) — an
     unknown outcome must never be re-offered, because it may already be a wake.
 
+    ``attempts`` counts hand-offs already spent on this payload's chain.
+    ``supersedes`` lists the chain's earlier ids
+    whose receipts a settled redelivery should close (identity-bound; only ids whose receipt is
+    PROVABLY this payload's may be listed, so ``payload_conflict`` passes none — the pinned
+    receipt belongs to another payload).
+
     A2A senders (``bots.dm_delivery``) park non-job payloads: ``raw`` replays the content verbatim
     (no cron header — the text is already shaped for the target's A2A contract) and ``author``
-    carries the original sender identity through the single replay.
+    carries the original sender identity through the redrive attempts.
     """
-    root = quarantine_root()
+    root = source_root if source_root is not None else quarantine_root()
     make_user_dir(root, parents=True, exist_ok=True, mode=0o700)
     path = root / f"{key}.json"
     if path.exists():
@@ -234,6 +312,7 @@ def quarantine(key: str, job: dict, content: str, home: Path, *, for_failure: bo
         home=str(home), for_failure=for_failure, reason=str(reason or "")[:120],
         replay=bool(reason in QUARANTINE_REPLAY_REFUSALS) if replay is None else bool(replay),
         replayed=False, sequence=time.time_ns(), parked_at=time.time_ns(),
+        attempts=int(attempts or 0), supersedes=[str(s) for s in (supersedes or [])],
         **({"raw": True} if raw else {}), **({"author": author} if author else {})),
         fsync_dir=True, mode=0o600)
     return True
@@ -257,11 +336,84 @@ def _quarantined(root: Path) -> list[tuple[Path, dict]]:
     return sorted(found, key=lambda item: (item[1].get("sequence", 0), item[0].name))
 
 
-def _dispose_quarantine(path: Path, record: dict) -> bool:
-    """Spend the record's single replay attempt; False leaves it unspent for a later tick.
+def _arm_next_attempt(record: dict, delay_s: int, outcome: str) -> None:
+    """Put a spent attempt to rest and arm the next redrive rung *delay_s* from now.
 
-    Only an actual hand-off call consumes the attempt. Owner-discovery uncertainty (the target's
-    gateway is down or still starting) admits nothing, so it is not an attempt.
+    History is appended, never overwritten: the disposition trail (which ids were spent, with
+    what outcome) is the record's evidence and stays legible across the whole ladder.
+    """
+    hist = record.setdefault("history", [])
+    hist.append({"at": time.time_ns(), "spent": record.get("replay_id"),
+                 "outcome": str(outcome or "")[:300]})
+    del hist[:-8]  # bounded trail; the full text of the last refusal also rides in last_error
+    record.update(status="quarantined", replayed=False, error=None,
+                  redrive_not_before=time.time_ns() + int(delay_s) * 10 ** 9)
+
+
+def _spent_ids(record: dict) -> list[str]:
+    spent = [str(s) for s in (record.get("supersedes") or [])]
+    rid = record.get("replay_id")
+    if isinstance(rid, str) and rid and rid not in spent:
+        spent.append(rid)
+    return spent
+
+
+def _rearm_parent_quarantine(key: str, attempts: int, park_id: str, root: Path) -> bool:
+    """Re-arm a chain's root record after its parking-lane attempt expired unadmitted.
+
+    The park never got admission, so it provably woke nobody: the payload's life continues on
+    the redrive ladder under a FRESH id (never the parked one). False when the root record is
+    gone or no longer a replay-eligible quarantine (it was manually dispositioned).
+    """
+    path = root / f"{key}.json"
+    try:
+        record = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return False
+    # Idempotent completion of the two-file transition: a crash may leave
+    # the parent advanced while the park still says queued. This exact park
+    # identity in the parent's committed predecessor set proves that advance.
+    if (isinstance(record, dict) and park_id in (record.get("supersedes") or [])
+            and int(record.get("attempts") or 0) >= attempts):
+        return True
+    if (not isinstance(record, dict) or record.get("status") != "handed_off"
+            or not record.get("replay") or record.get("replay_id") != park_id):
+        raise ValueError("expired park no longer matches its quarantine chain")
+    if park_id and park_id not in (record.get("supersedes") or []):
+        record["supersedes"] = [*(record.get("supersedes") or []), park_id]
+    record["attempts"] = max(int(record.get("attempts") or 0), int(attempts or 0))
+    if int(record["attempts"]) >= _attempt_limit(record):
+        record.update(status="quarantined", replayed=True, replay_exhausted=True, error=(
+            f"the redrive ladder was spent ({record['attempts']} attempt(s)); kept as evidence"))
+    else:
+        _arm_next_attempt(record, 0, f"parked hand-off {park_id[:12]} expired unadmitted")
+    atomic_json_write(path, record, fsync_dir=True, mode=0o600)
+    return True
+
+
+def _redrive_expired_park(path: Path, record: dict) -> None:
+    """Persist one continuation before expiring a never-admitted park."""
+    redrive = record.get("redrive") if isinstance(record.get("redrive"), dict) else None
+    root = path.parent.parent / "bot_chat_quarantine"
+    if redrive and redrive.get("key"):
+        if _rearm_parent_quarantine(str(redrive["key"]), int(redrive.get("attempts") or 0),
+                                    str(record.get("id") or ""), root):
+            return
+        # A missing root must not reset the lifetime attempt budget.
+        raise ValueError("expired park quarantine chain is missing")
+    quarantine(str(record.get("id") or ""), record.get("job") or {}, record["content"],
+               Path(record["home"]), for_failure=bool(record.get("for_failure")),
+               reason="park_expired", replay=True, supersedes=[str(record.get("id") or "")],
+               raw=bool(record.get("raw")), source_root=root,
+               author=record.get("author") if isinstance(record.get("author"), dict) else None)
+
+
+def _dispose_quarantine(path: Path, record: dict) -> bool:
+    """Spend one redrive attempt on the record; False leaves it for a later tick.
+
+    Only an actual hand-off call consumes an attempt. Owner-discovery uncertainty (the target's
+    gateway is down or still starting) admits nothing, so it is not an attempt, and a re-armed
+    record still inside its ladder delay is not due yet.
     """
     from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM, bot_chat_message
     from gateway.warning_notifications import warning_notifications_enabled
@@ -269,16 +421,27 @@ def _dispose_quarantine(path: Path, record: dict) -> bool:
     from bots.live_delivery import deliver_to_live_owner, find_canonical_live_owner
     from cron.scheduler_delivery import _wire_reason_code
 
+    try:
+        due = int(record.get("redrive_not_before") or 0)
+    except (TypeError, ValueError):
+        due = 0
+    if due and time.time_ns() < due:
+        return False  # Ladder pacing: this rung is not due yet.
+    if int(record.get("attempts") or 0) >= _attempt_limit(record):
+        record.update(replayed=True, replay_exhausted=True,
+                      error="redrive lifetime attempt budget already spent; held as evidence")
+        return True
     if reason := _malformed(record):
-        record.update(replayed=True, error=reason)
+        record.update(replayed=True, replay_exhausted=True, error=reason)
         return True
     home = Path(record["home"]).resolve()
     for_failure = bool(record.get("for_failure"))
     if not (home / "state.db").is_file():
-        record.update(replayed=True, error=f"bot-chat delivery target no longer exists: {home}")
+        record.update(replayed=True, replay_exhausted=True,
+                      error=f"bot-chat delivery target no longer exists: {home}")
     elif for_failure and not warning_notifications_enabled(
             BOT_CHAT_POLICY_PLATFORM, load_user_config_effective(home / "config.yaml")):
-        record.update(replayed=True, status="suppressed", error=None)
+        record.update(replayed=True, replay_exhausted=True, status="suppressed", error=None)
     else:
         try:
             owner = find_canonical_live_owner(home)
@@ -286,9 +449,13 @@ def _dispose_quarantine(path: Path, record: dict) -> bool:
             return False  # Discovery uncertainty spends nothing.
         if owner is None:
             return False
+        attempts = int(record.get("attempts") or 0)
+        rung = attempts + 1
+        rid = replay_id(record["id"], rung)
         # The attempt is spent BEFORE the call: a hand-off whose outcome is unknown must never be
         # replayed a second time.
-        record.update(replayed=True, replayed_at=time.time_ns(), replay_id=replay_id(record["id"]))
+        record.update(replayed=True, replayed_at=time.time_ns(), replay_id=rid, attempts=rung)
+        atomic_json_write(path, record, fsync_dir=True, mode=0o600)
         if record.get("raw"):
             # An A2A sender payload: the text is already shaped for the target's A2A contract;
             # the cron wrapper would attribute it to a job that does not exist.
@@ -298,24 +465,58 @@ def _dispose_quarantine(path: Path, record: dict) -> bool:
         try:
             receipt = deliver_to_live_owner(
                 home, owner, message,
-                delivery_id=record["replay_id"],
+                delivery_id=rid,
                 **({"author": record["author"]} if isinstance(record.get("author"), dict) else {}),
                 notification_category="diagnostic" if for_failure else "result")
         except Exception as exc:
-            record["attempts"] = int(record.get("attempts") or 0) + 1
             record["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
-            if _wire_reason_code(exc) in _owner_state_refusals_local():
+            # The quarantine lane classifies codes the parking set deliberately omits, so the
+            # replay stage must resolve refusals against the widened vocabulary. With the
+            # default set an ``admission_conflict`` at replay time collapsed to an unclassified
+            # dead end — the lane meant to recover busy-target losses became a slower silent
+            # drop (card t_ca7eba4f; found by the ladder test, not by production).
+            code = _wire_reason_code(
+                exc, _owner_state_refusals_local() | QUARANTINE_REFUSALS)
+            if getattr(exc, "admitted", True) is False:
+                record.update(replay_exhausted=True,
+                              error="outcome unconfirmed; held as evidence without another wake")
+            elif code in _owner_state_refusals_local():
                 # The target is merely busy: the parking lane owns the bounded retry from here,
-                # under the replay id, and this quarantine record is closed.
-                defer(record["replay_id"], record.get("job") or {}, record["content"], home,
+                # under the replay id, carrying the chain stamp so an expiry re-arms the ladder
+                # instead of ending the payload. This quarantine record is closed meanwhile.
+                defer(rid, record.get("job") or {}, record["content"], home,
                       for_failure=for_failure, raw=bool(record.get("raw")),
-                      author=record.get("author") if isinstance(record.get("author"), dict) else None)
+                      author=record.get("author") if isinstance(record.get("author"), dict) else None,
+                      redrive={"key": record["id"], "attempts": rung},
+                      source_root=path.parent.parent / "bot_chat_pending")
                 record.update(status="handed_off", error=(
-                    f"replay refused for target state ({_wire_reason_code(exc)}); "
+                    f"redrive attempt {rung} refused for target state ({code}); "
                     "parked for a bounded retry"))
+            elif code in QUARANTINE_REPLAY_REFUSALS and rung < _attempt_limit(record):
+                # A payload conflict may pin another payload: never close its receipt.
+                if code != "payload_conflict":
+                    record["supersedes"] = _spent_ids(record)
+                _arm_next_attempt(record, REDRIVE_LADDER_SECONDS[rung - 1],
+                                  f"attempt {rung} refused ({code}); redrive scheduled")
+            elif (code in QUARANTINE_TERMINAL_REFUSALS
+                  or getattr(exc, "admitted", True) is False
+                  or code in QUARANTINE_REPLAY_REFUSALS):
+                record["replay_exhausted"] = True
+                record["error"] = (
+                    f"the redrive ladder ended at attempt {rung} "
+                    f"({'the id was consumed by a real admission' if code in QUARANTINE_TERMINAL_REFUSALS else 'the ladder budget is spent'}); "
+                    "kept as evidence, never replayed again")
             else:
-                record["error"] = ("the target refused the single replay too; kept as evidence, "
-                                   "never replayed again")
+                record["replay_exhausted"] = True
+                record["error"] = (f"redrive attempt {rung} refused ({code or type(exc).__name__}); "
+                                   "outcome unconfirmed — held as evidence, never replayed again")
+            return True
+        if not isinstance(receipt, dict) or receipt.get("status") not in {"queued", "claimed", "settled"}:
+            # A failed reply (including output-binding quarantine) does not prove
+            # the admitted turn never acted. Never re-execute it automatically.
+            record.update(replay_exhausted=True, receipt_status=(
+                receipt.get("status") if isinstance(receipt, dict) else None),
+                error="redrive outcome failed or unconfirmed; held without another wake")
             return True
         record.update(status="transferred", error=None,
                       receipt_status=receipt.get("status") if isinstance(receipt, dict) else None)
@@ -332,43 +533,124 @@ def _owner_state_refusals_local() -> frozenset:
         return _OWNER_STATE_REFUSALS_FALLBACK
 
 
-def drain_quarantined() -> None:
-    """Give each quarantined payload its ONE fresh-id replay; never delete evidence."""
-    root = quarantine_root()
-    if not root.is_dir():
-        return
-    for path, record in _quarantined(root):
-        before = json.dumps(record, sort_keys=True)
-        try:
-            disposed = _dispose_quarantine(path, record)
-            if disposed or json.dumps(record, sort_keys=True) != before:
-                atomic_json_write(path, record, fsync_dir=True, mode=0o600)
-            if not disposed:
-                continue
-        except Exception as exc:
-            logger.log(logging.DEBUG if path in _warned else logging.WARNING,
-                       "Quarantined Bot Chat record %s left quarantined: %s", path, exc, exc_info=True)
-            _warned.add(path)
+def reconcile_superseded() -> None:
+    """Close superseded original receipts once a chain's redelivery has SETTLED.
+
+    Identity only: the chain ids recorded at quarantine/park time — never content matching,
+    never timing. A predecessor is closed exclusively through ``cancel_queued_delivery``, which
+    touches a receipt only while it is ``queued`` AND was never admitted, so a claimed or
+    admitted turn is left alone (the golden rule: never infer away uncertainty). Failed
+    predecessors (class C's discarded originals) are terminal evidence and stay as they are.
+    """
+    from bots.live_delivery import read_delivery_result, cancel_queued_delivery
+    now = time.time_ns()
+    for record in list_quarantined():
+        preds = [str(s) for s in (record.get("supersedes") or [])]
+        if (not preds or record.get("superseded_closed") is not None
+                or record.get("status") not in ("transferred", "handed_off")):
             continue
-        logger.info("Quarantined Bot Chat record %s -> %s (replayed=%s)",
-                    path.name, record["status"], record.get("replayed"))
+        try:
+            home = Path(str(record.get("home") or "")).resolve()
+        except (OSError, ValueError):
+            continue
+        if not str(record.get("home") or "") or not home.is_dir():
+            continue
+        winner = str(record.get("replay_id") or record.get("id") or "")
+        try:
+            aged = record.get("replayed_at") and (now - int(record["replayed_at"])) > TWIN_CLOSE_MAX_AGE_S * 10 ** 9
+        except (TypeError, ValueError):
+            aged = False
+        if aged:
+            record["superseded_closed"] = []
+            record["superseded_check"] = "aged-out"
+        else:
+            try:
+                result = read_delivery_result(home, winner)
+            except Exception:  # noqa: BLE001 - next tick retries; never break the drain
+                continue
+            if not result or result.get("status") != "settled":
+                continue
+            closed, retry = [], False
+            for pred in preds:
+                try:
+                    r = cancel_queued_delivery(home, pred,
+                                               error=f"superseded by redelivery {winner}",
+                                               reason="superseded")
+                except Exception:  # noqa: BLE001 - a target-side lockout is retried next tick
+                    retry = True
+                    continue
+                if isinstance(r, dict) and r.get("status") == "cancelled":
+                    closed.append(pred)
+            if not retry:
+                record["superseded_closed"] = closed
+        try:
+            where = record.pop("path", None)
+            atomic_json_write(Path(where) if where else quarantine_root() / f"{record['id']}.json",
+                              record, fsync_dir=True, mode=0o600)
+        except OSError as exc:
+            logger.warning("Bot Chat chain %s twin-close state not written: %s", record.get("id"), exc)
+
+
+def drain_quarantined() -> None:
+    """Advance every quarantined payload on its bounded redrive ladder; never delete evidence.
+
+    Visits every cron home (root + profiles): a job's delivery leg runs with HERMES_HOME
+    set to the owning profile, so a refused payload waits in that profile's dir; draining
+    only the root home would leave exactly the lost-week payload where it fell.
+    """
+    for root in quarantine_roots():
+        for path, record in _quarantined(root):
+            before = json.dumps(record, sort_keys=True)
+            try:
+                disposed = _dispose_quarantine(path, record)
+                if disposed or json.dumps(record, sort_keys=True) != before:
+                    atomic_json_write(path, record, fsync_dir=True, mode=0o600)
+                if not disposed:
+                    continue
+            except Exception as exc:
+                logger.log(logging.DEBUG if path in _warned else logging.WARNING,
+                           "Quarantined Bot Chat record %s left quarantined: %s", path, exc, exc_info=True)
+                _warned.add(path)
+                continue
+            logger.info("Quarantined Bot Chat record %s -> %s (replayed=%s, attempts=%s)",
+                        path.name, record["status"], record.get("replayed"), record.get("attempts"))
+    try:
+        reconcile_superseded()
+    except Exception as exc:  # noqa: BLE001 - twin closure never breaks the delivery drain
+        logger.warning("Bot Chat superseded-receipt reconciliation failed this tick: %s", exc)
 
 
 def list_quarantined() -> list[dict]:
-    """Every quarantine record (the drop-watch's page source); unreadable files are reported too."""
-    root = quarantine_root()
-    if not root.is_dir():
-        return []
+    """Metadata census API for quarantine records in every cron home.
+
+    Each row carries its ``path`` so callers (and twin closure) write back to the home
+    that holds the record, not to wherever the listing process happens to run.
+    """
     out = []
-    for path in sorted(root.glob("*.json")):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError) as exc:
-            record = {"id": path.stem, "status": "unreadable", "error": str(exc)[:200]}
-        if isinstance(record, dict):
-            record.setdefault("id", path.stem)
-            out.append(record)
+    for root in quarantine_roots():
+        for path in sorted(root.glob("*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError) as exc:
+                record = {"id": path.stem, "status": "unreadable", "error": str(exc)[:200]}
+            if isinstance(record, dict):
+                record.setdefault("id", path.stem)
+                record["path"] = str(path)
+                out.append(record)
     return out
+
+
+def legacy_pending_roots() -> list[Path]:
+    """Root + every profile cron home holding the legacy pending dir (same reasoning as
+    :func:`quarantine_roots`: the delivery leg runs in the owning profile's home)."""
+    root = get_hermes_home().resolve()
+    dirs = [root / "cron" / "bot_chat_pending"]
+    profiles = root / "profiles"
+    if profiles.is_dir():
+        dirs.extend(path for path in sorted(
+            profile_home / "cron" / "bot_chat_pending"
+            for profile_home in profiles.iterdir()) if path.is_dir())
+    return dirs
 
 
 def drain_legacy_pending() -> None:
@@ -376,24 +658,24 @@ def drain_legacy_pending() -> None:
 
     Each record is isolated: a malformed one is kept as ``ambiguous`` evidence and an
     unexpected failure leaves only that record queued, so one bad file never stops cron.
+    Every cron home is visited (root + profiles) for the same reason as the quarantine
+    drain: the producing leg runs in the owning profile's home.
     """
-    root = get_hermes_home().resolve() / "cron" / "bot_chat_pending"
-    if not root.is_dir():
-        return
-    for path, record in _queued(root):
-        before = json.dumps(record, sort_keys=True)
-        try:
-            disposed = _dispose(path, record)
-            # Written on a disposition AND on a plain retry that changed the record: attempts and
-            # last_error are what make an aging park legible to the next reader (and to the
-            # drop-watch). An unchanged record (owner simply not running) is left untouched.
-            if disposed or json.dumps(record, sort_keys=True) != before:
-                atomic_json_write(path, record, fsync_dir=True, mode=0o600)
-            if not disposed:
+    for root in legacy_pending_roots():
+        for path, record in _queued(root):
+            before = json.dumps(record, sort_keys=True)
+            try:
+                disposed = _dispose(path, record)
+                # Written on a disposition AND on a plain retry that changed the record: attempts and
+                # last_error are what make an aging park legible to the next reader (and to the
+                # drop-watch). An unchanged record (owner simply not running) is left untouched.
+                if disposed or json.dumps(record, sort_keys=True) != before:
+                    atomic_json_write(path, record, fsync_dir=True, mode=0o600)
+                if not disposed:
+                    continue
+            except Exception as exc:
+                logger.log(logging.DEBUG if path in _warned else logging.WARNING,
+                           "Legacy Bot Chat pending record %s left queued: %s", path, exc, exc_info=True)
+                _warned.add(path)
                 continue
-        except Exception as exc:
-            logger.log(logging.DEBUG if path in _warned else logging.WARNING,
-                       "Legacy Bot Chat pending record %s left queued: %s", path, exc, exc_info=True)
-            _warned.add(path)
-            continue
-        logger.info("Legacy Bot Chat pending record %s -> %s", path.name, record["status"])
+            logger.info("Legacy Bot Chat pending record %s -> %s", path.name, record["status"])
