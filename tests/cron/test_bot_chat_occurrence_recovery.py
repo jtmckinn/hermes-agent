@@ -429,3 +429,21 @@ def test_observation_cannot_overwrite_a_newer_inflight_claim(lane, monkeypatch):
     monkeypatch.setattr(tracker, '_observe', stale_observation)
     tracker.reconcile()
     assert rows(home)[0]['winner_id'] == 'newer-winner'
+
+
+def test_housekeeping_query_excludes_closed_history(lane, monkeypatch):
+    home, state = lane
+    job = jobs.create_job(prompt='p', schedule='every 1d', deliver='bot-chat')
+    scheduler.run_one_job(job)
+    scheduler.drain_delivery_queue({}, None)
+    import cron.bot_chat_occurrences as tracker
+    connect = tracker.sqlite3.connect
+    statements = []
+    def traced(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+    monkeypatch.setattr(tracker.sqlite3, 'connect', traced)
+    tracker.reconcile()
+    reads = [q for q in statements if q.startswith('SELECT * FROM bot_chat_occurrences')]
+    assert reads and all('WHERE writeback_done=0' in q for q in reads), 'history growth must not grow each housekeeping scan'

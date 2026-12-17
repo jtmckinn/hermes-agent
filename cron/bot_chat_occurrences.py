@@ -32,6 +32,7 @@ def _schema(db):
         attempts_spent INTEGER NOT NULL DEFAULT 0,
         writeback_done INTEGER NOT NULL DEFAULT 0)''')
     db.execute('CREATE INDEX IF NOT EXISTS bot_chat_occurrence_run ON bot_chat_occurrences(execution_id)')
+    db.execute('CREATE INDEX IF NOT EXISTS bot_chat_occurrence_open ON bot_chat_occurrences(writeback_done)')
     from hermes_cli.sqlite_util import add_column_if_missing
     columns = {r[1] for r in db.execute('PRAGMA table_info(bot_chat_occurrences)')}
     for field in ('attempts_spent', 'others_confirmed'):
@@ -51,7 +52,7 @@ def _db(home=None):
         db.close()
 
 
-def records(home=None):
+def records(home=None, *, pending_only=False, execution_id=None):
     """Read-only detector interface; inspection never creates/migrates a store."""
     home = Path(home) if home is not None else get_hermes_home()
     if not (home / 'cron' / 'deliveries.db').is_file():
@@ -62,7 +63,16 @@ def records(home=None):
     try:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='bot_chat_occurrences'").fetchone():
             return []
-        return [dict(r) for r in db.execute('SELECT * FROM bot_chat_occurrences')]
+        clauses, parameters = [], []
+        if pending_only:
+            clauses.append('writeback_done=0')
+        if execution_id is not None:
+            clauses.append('execution_id=?')
+            parameters.append(execution_id)
+        query = 'SELECT * FROM bot_chat_occurrences'
+        if clauses:
+            query += ' WHERE ' + ' AND '.join(clauses)
+        return [dict(r) for r in db.execute(query, parameters)]
     finally:
         db.close()
 
@@ -121,7 +131,7 @@ def note_redrive_claim(home, key, rung, winner):
 
 def pending_delivery(execution_id):
     """A transport hand-off must not turn a still-held Bot Chat occurrence green."""
-    group = [r for r in records() if r['execution_id'] == execution_id]
+    group = records(execution_id=execution_id)
     return bool(group) and any(r['state'] not in ('settled', 'suppressed') for r in group)
 
 
@@ -249,7 +259,7 @@ def reconcile():
         homes.extend(p for p in sorted((root / 'profiles').iterdir()) if p.is_dir())
     for home in homes:
         group_map = {}
-        for row in records(home):
+        for row in records(home, pending_only=True):
             if row['writeback_done']:
                 continue
             try:
