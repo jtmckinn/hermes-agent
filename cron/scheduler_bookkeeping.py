@@ -65,8 +65,8 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     mark_kwargs: dict = {"delivery_error": d.delivery_error}
     from cron.scheduler_authority import journal_path
     journal = journal_path(job['id'], execution_id)
-    if not job.get('no_agent'):
-        mark_kwargs['execution_id'] = execution_id
+    # Script-only reports need the same execution fence as agent reports.
+    mark_kwargs['execution_id'] = execution_id
     if not d.success and job.pop("_model_unreachable", False):
         # Never-reached-the-model failure: schedule the Cowork-style bounded re-run
         # (cron/unreachable_retry.py) inside the same fenced store write.
@@ -84,7 +84,9 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         # Provider window closed for a known duration: park past it (cron/quota_hold.py, #89376).
         mark_kwargs["quota_hold_seconds"] = _hold_s
         mark_kwargs["recover_consumed_fire"] = bool(job.get("_scheduled_instant"))
-    if d.success and not d.delivery_error and d.should_deliver and job.get("last_delivery_queued"):
+    bot_held = any(r.get("replay") for r in (job.get("last_delivery_quarantined") or {}).values())
+    held_delivery = job.get("last_delivery_queued") or bot_held
+    if d.success and not d.delivery_error and d.should_deliver and held_delivery:
         mark_kwargs["status"] = "delivery_queued"
     if fire_owner is not None:
         mark_kwargs["expected_fire_owner"] = fire_owner
@@ -103,7 +105,7 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         return True
     delivery_outcome = _classify_delivery_outcome(
         delivery_error=d.delivery_error,
-        delivery_queued=job.get("last_delivery_queued"),
+        delivery_queued=held_delivery,
         notification_suppressed=bool(job.get("_notification_all_targets_suppressed")),
         should_deliver=d.should_deliver,
         unresolved_origin=d.unresolved_origin,

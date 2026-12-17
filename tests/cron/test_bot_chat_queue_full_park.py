@@ -72,7 +72,9 @@ def test_queue_full_parks_and_is_admitted_once_when_the_fifo_clears(home, monkey
     key = job["_bot_chat_delivery_receipts"]["bot-chat:(own)"]["delivery_id"]
     assert record["status"] == "queued" and record["id"] == key
     assert "Playwright Facebook auth RECOVERED" in record["content"]
-    assert record["job"] == {"id": "digest", "name": "Digest"}
+    # REBASED: parks now retain the occurrence stamp so a replay renders the
+    # same envelope, rather than losing its execution identity at hand-off.
+    assert record["job"] == {"id": "digest", "name": "Digest", "execution_id": "run-1"}
 
     admitted = []
 

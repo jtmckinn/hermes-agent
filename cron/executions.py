@@ -479,6 +479,23 @@ def settle_delivery_outcome(execution_id: str, outcome: str) -> bool:
     return cur.rowcount == 1
 
 
+def settle_report_delivery_outcome(execution_id: str, job_id: str, *, outcome: str = 'delivered') -> bool:
+    """Exact report recovery proof may repair failed/queued delivery, never execution status.
+
+    Called only after the occurrence tracker proves every original target settled.
+    Historical runs retain their own identity; no schedule/occurrence claim is taken.
+    """
+    if outcome not in ('delivered', 'failed', 'suppressed'):
+        raise ValueError('invalid report delivery outcome')
+    with _transaction() as conn:
+        cur = conn.execute(
+            """UPDATE executions SET delivery_outcome=?
+               WHERE id=? AND job_id=? AND status IN ('completed','failed','unknown')
+                 AND delivery_outcome IN ('failed','queued','delivered','suppressed')""",
+            (outcome, execution_id, job_id))
+    return cur.rowcount == 1
+
+
 _OWNER_GONE_REASON = (
     "Scheduler restarted after this execution's owner exited before a durable "
     "terminal state; whether side effects ran is unknown."

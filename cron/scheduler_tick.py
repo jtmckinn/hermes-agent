@@ -104,6 +104,11 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
     except Exception as _q_exc:
         _sched.logger.warning("Bot Chat quarantine replay failed: %s", _q_exc, exc_info=True)
     try:
+        from cron.bot_chat_occurrences import reconcile
+        reconcile()
+    except Exception as _o_exc:
+        _sched.logger.warning("Bot Chat occurrence recovery failed: %s", _o_exc, exc_info=True)
+    try:
         _sched.retry_quarantined_registrations()
     except Exception as _r_exc:
         _sched.logger.warning("Scheduler-registration quarantine replay failed: %s", _r_exc, exc_info=True)

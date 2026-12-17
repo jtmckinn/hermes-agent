@@ -26,7 +26,8 @@ _LEDGER_OUTCOME = {
 }
 
 
-def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[str]) -> bool:
+def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[str], *,
+                       recovered_report: bool = False) -> bool:
     """Stamp the outcome onto the job only while *execution_id* is still its current run:
     the ledger's latest attempt for the job AND the job's latest recorded completion."""
     from cron.executions import latest_execution
@@ -36,21 +37,29 @@ def _settle_job_record(job_id: str, execution_id: str, delivery_error: Optional[
     # The queue row is redacted but not length-bounded; jobs.json gets the same cap as every
     # other last_delivery_error writer, and the no-op check compares the stored form.
     delivery_error = sanitize_persisted_error(delivery_error)
-    latest = latest_execution(job_id)
-    if latest is None or latest.get("id") != execution_id:
-        return False
-
     def apply(jobs, _i, job):
+        # Read under the job lock: a new fire claim may have landed since the
+        # delivery completed. Never rewrite a currently owned run's mirror.
+        if job.get("fire_claim") or job.get("run_claim"):
+            return False
+        latest = latest_execution(job_id)
+        if latest is None or latest.get("id") != execution_id:
+            return False
         completions = job.get("canonical_completions") or []
         if not completions or completions[-1] != execution_id:
             return False
         status = job.get("last_status")
-        if status == "delivery_queued":
+        if status == "delivery_queued" or (recovered_report and status == "delivery_failed"):
             status = "delivery_failed" if delivery_error else "ok"
-        if (status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error")):
+        if ((status, delivery_error) == (job.get("last_status"), job.get("last_delivery_error"))
+                and not (recovered_report and not delivery_error and (
+                    job.get("last_delivery_queued") or job.get("last_delivery_quarantined")))):
             return True
         job["last_status"] = status
         job["last_delivery_error"] = delivery_error
+        if recovered_report and not delivery_error:
+            job["last_delivery_queued"] = None
+            job["last_delivery_quarantined"] = None
         save_jobs(jobs)
         return True
 
@@ -64,6 +73,10 @@ def _terminal(execution_id: str) -> Optional[tuple[str, Optional[str]]]:
     row = get_status(str(execution_id))
     if not row or row["status"] not in _LEDGER_OUTCOME:
         return None
+    if row["status"] == "delivered":
+        from cron.bot_chat_occurrences import pending_delivery
+        if pending_delivery(execution_id):
+            return None  # transport hand-off is not a completed Bot Chat turn
     delivery_error = None
     if row["status"] in ("failed", "unknown"):
         delivery_error = str(row.get("error") or f"delivery {row['status']}")

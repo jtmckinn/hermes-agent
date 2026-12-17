@@ -85,7 +85,7 @@ def defer(key: str, job: dict, content: str, home: Path, *, for_failure: bool,
     path = root / f"{key}.json"
     if not path.exists():  # an existing record (queued or already transferred) keeps its status
         atomic_json_write(path, dict(
-            id=key, status="queued", job={k: job[k] for k in ("id", "name") if k in job}, content=content,
+            id=key, status="queued", job={k: job[k] for k in ("id", "name", "execution_id", "_scheduled_instant") if k in job}, content=content,
             home=str(home), for_failure=for_failure, sequence=time.time_ns(),
             parked_at=time.time_ns(),
             **({"raw": True} if raw else {}), **({"author": author} if author else {}),
@@ -308,7 +308,7 @@ def quarantine(key: str, job: dict, content: str, home: Path, *, for_failure: bo
         return False
     atomic_json_write(path, dict(
         id=key, status="quarantined",
-        job={k: job[k] for k in ("id", "name") if k in job}, content=content,
+        job={k: job[k] for k in ("id", "name", "execution_id", "_scheduled_instant") if k in job}, content=content,
         home=str(home), for_failure=for_failure, reason=str(reason or "")[:120],
         replay=bool(reason in QUARANTINE_REPLAY_REFUSALS) if replay is None else bool(replay),
         replayed=False, sequence=time.time_ns(), parked_at=time.time_ns(),
@@ -455,6 +455,9 @@ def _dispose_quarantine(path: Path, record: dict) -> bool:
         # The attempt is spent BEFORE the call: a hand-off whose outcome is unknown must never be
         # replayed a second time.
         record.update(replayed=True, replayed_at=time.time_ns(), replay_id=rid, attempts=rung)
+        if not record.get("raw"):
+            from cron.bot_chat_occurrences import note_redrive_claim
+            note_redrive_claim(path.parent.parent.parent, record["id"], rung, rid)
         atomic_json_write(path, record, fsync_dir=True, mode=0o600)
         if record.get("raw"):
             # An A2A sender payload: the text is already shaped for the target's A2A contract;

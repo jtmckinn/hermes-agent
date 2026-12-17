@@ -783,8 +783,12 @@ def bot_chat_message(job: dict, content: str) -> str:
     """
     content = _redact_cron_payload(content, "bot-chat payload")
     job_name = _redact_cron_payload(job.get("name", job.get("id", "?")), "job name")
+    # The authority coalesces byte-identical envelopes inside its pin-grace
+    # window. Distinct report occurrences must remain distinct even when an
+    # older identical report settled late. Parks retain this execution stamp.
+    occurrence = (f" (execution {job['execution_id']})" if job.get("execution_id") else "")
     return (
-        f'[Cronjob "{job_name}" output — '
+        f'[Cronjob "{job_name}" output{occurrence} — '
         f"scheduled job, not the user. Review it, act on anything that needs action, and "
         f"summarize for the chat.]\n\n{content}"
     )
@@ -863,10 +867,14 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
 
     job_id = job.get("id", "?")
     profile_label = profile or "(own)"
+    # Every durable recovery copy must contain the same scrubbed body as the
+    # admitted envelope, not a second unredacted copy of script/model output.
+    content = _redact_cron_payload(content, "bot-chat recovery payload")
     message = bot_chat_message(job, content)
     # Bound before the try: the transient-refusal handler below parks under the SAME id it was
     # refused with, and an exception raised earlier must not invent an unbound one.
     key = home = target = None
+    tracked = False
     try:
         source_home = get_hermes_home().resolve()
         home = (get_profile_dir(profile) if profile else source_home).resolve()
@@ -886,6 +894,9 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
              hashlib.sha256(message.encode("utf-8")).hexdigest()],
             ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8")).hexdigest()
+        from cron.bot_chat_occurrences import prepare
+        prepare(key, job, content, home, message, for_failure=for_failure)
+        tracked = True
         # Read BEFORE discovery: the previous owner may have exited after accepting.
         receipt = read_delivery_result(home, key)
         target = f"bot-chat:{profile_label}"
@@ -987,6 +998,10 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             return f"{target} queued (receipt {key}): target Bot Chat refused ({reason}); admitted once it clears"
         logger.warning("Job '%s': Bot Chat %s delivery unverified: %s", job_id, profile_label, exc)
         return f"bot-chat delivery to profile '{profile_label}' unverified: {exc}"
+    finally:
+        if tracked and key and job.get("execution_id"):
+            from cron.bot_chat_occurrences import note_result
+            note_result(key, job.get("_bot_chat_delivery_receipts", {}).get(target))
 
 
 def _normalize_deliver_value(deliver) -> str:
@@ -2114,6 +2129,9 @@ def _deliver_result(
         delivery_errors.extend(policy_drop_errors)
     job["_delivery_reached_none"] = bool(delivery_errors) and not reached
     _record_delivery_verification(job, unverified_targets)
+    from cron.bot_chat_occurrences import finalize_targets
+    finalize_targets(job, targets, skipped=bool(skipped or policy_drop_errors),
+                     errors=bool(delivery_errors), unverified=bool(unverified_targets))
     return "; ".join(delivery_errors) if delivery_errors else None
 
 
