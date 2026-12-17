@@ -176,6 +176,9 @@ _SPECS = [
                   "deterministic branch. See `hermes project list`."),
         _TENANT,
         _PRIORITY,
+        _arg("--urgent", action="store_true",
+             help="Admit through the bounded urgent lane (kanban.urgent_burst) if the "
+                  "host cap is already full — minutes-scale deadlines only"),
         _arg("--triage", action="store_true",
              help="Park in triage — a specifier will flesh out the spec and promote to todo"),
         _arg("--idempotency-key",
@@ -309,6 +312,11 @@ _SPECS = [
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=int, help="Replace the task priority"),
+        _arg("--urgent", action="store_true",
+             help="Mark for the bounded urgent admission lane (kanban.urgent_burst) — "
+                  "the only default trigger while kanban.urgent_priority is 0"),
+        _arg("--not-urgent", action="store_true",
+             help="Remove the urgent mark so the card waits on the normal host cap again"),
         _arg("--result", help="Backfilled task result text for a done task"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),

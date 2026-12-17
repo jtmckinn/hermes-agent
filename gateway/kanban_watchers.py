@@ -367,9 +367,25 @@ class GatewayKanbanWatchersMixin:
                             # is one calm line per window, not one per tick.
                             bad_ticks = 0
                             if now - last_capacity_logged >= _CAPACITY_LOG_INTERVAL:
+                                # The urgent lane gets named here on purpose. The
+                                # whole point of the lane (t_4600783e) is that
+                                # "every slot is full" is no longer one flat fact:
+                                # a time-critical card may have gone anyway, and a
+                                # reader who cannot tell those two saturation states
+                                # apart will page someone for a queue that is
+                                # actually draining its urgent work.
+                                burst = max(
+                                    (r.urgent_lane.used
+                                     for _slug, r in (results or [])
+                                     if getattr(r, "urgent_lane", None) is not None),
+                                    default=0,
+                                )
                                 logger.info(
                                     "kanban dispatcher at capacity: %s — ready work is queued "
-                                    "for a free slot; every holder measured alive.", capacity_line)
+                                    "for a free slot; every holder measured alive; urgent lane "
+                                    "admitted %d card(s) above the cap this tick.",
+                                    capacity_line, burst,
+                                )
                                 last_capacity_logged = now
                         else:
                             bad_ticks = bad_ticks + 1
