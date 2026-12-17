@@ -318,18 +318,22 @@ def _kept_local_history(own_profile, row, rule, subject=None):
     return False
 
 
-def _moved_aside_by_this_door(authority, holder, pinned):
-    """Whether *pinned*, the Bot Chat the producer discovered, is the title holder this delivery's
-    ``_target`` just moved aside. The producer pins the id it read before asking, so the first
-    delivery after a move would otherwise be refused ``admission_conflict`` for the chat the door
-    itself replaced, and land only on the next beat."""
+def _pins_the_resolved_bot_chat(authority, holder, pinned):
+    """Whether *pinned*, the Bot Chat the producer discovered, names the title holder this
+    delivery's ``_target`` resolved: either the holder it just moved aside (the producer pins the
+    id it read before asking, so the first delivery after a move would otherwise be refused
+    ``admission_conflict`` for the chat the door itself replaced), or a holder that still owns the
+    title while its route now serves a newer session (``/new`` in the Bot Chat keeps the title on
+    the row the chat began as, so every producer's pin is that row and the door refused every
+    delivery for good)."""
     if holder is None:
         return False
     store = authority_persistence(authority)
     if pinned not in (holder.session_id, store.lineage.tip(holder.session_id)):
         return False
     current = store.sessions.get(holder.session_id)
-    return str((current.title if current is not None else None) or '').startswith('Bot Chat (')
+    title = str((current.title if current is not None else None) or '')
+    return title == 'Bot Chat' or title.startswith('Bot Chat (')
 
 
 def _displace_bot_chat(store, sid):
@@ -909,7 +913,7 @@ async def _deliver(connection, params):
             holder = authority_persistence(authority).sessions.get_by_title('Bot Chat')
             ref, live, entry = await _target(authority, actor)
             pinned = params.get('session_id', entry.session_id)
-            if pinned != entry.session_id and not _moved_aside_by_this_door(authority, holder, pinned):
+            if pinned != entry.session_id and not _pins_the_resolved_bot_chat(authority, holder, pinned):
                 raise AuthorityRefusal('admission_conflict')
             return await _admit(authority, actor, home, root, key, message, ref, live, entry, author=author,
                                 notification_category=category)
