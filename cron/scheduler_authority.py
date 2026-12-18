@@ -237,6 +237,16 @@ def reconcile_pending(*, allow_connect=True):
                     atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
                 continue
             success, output, answer, error = state['result']
+            if record.get('failure_notified') and not success:
+                # The dead worker's waiter already announced this fire's failure and booked the
+                # run (record_unknown_worker_outcome). A failed receipt is that same failure:
+                # settle the row and lift the pause, but do not notify or count it twice.
+                from cron.executions import recover_receipted_execution
+                recover_receipted_execution(params['request_id'], params['job_id'], success=False,
+                                            error=error, delivery_outcome='suppressed')
+                journal.unlink(missing_ok=True)
+                _lift_pause(params['job_id'], record.get('pause_recorded'))
+                continue
             job = dict(state['job'], **(state.get('job_flags') or {}))
             job['execution_id'] = params['request_id']
             # The same result verdicts as the ordinary tail: an agent-declared [CRON_FAILURE] and a

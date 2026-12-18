@@ -33,6 +33,7 @@ def record_unknown_worker_outcome(
             )
         finally:
             scheduler._reset_fire_secret_scope(scope_tokens)
+            _stamp_admission_notified(job["id"], str(job["execution_id"]))
             scheduler.mark_job_run(
                 job["id"],
                 False,
@@ -43,6 +44,33 @@ def record_unknown_worker_outcome(
                 **({"ladder_rung": True} if is_retry_run(job) else {}),
             )
     return True
+
+
+def _stamp_admission_notified(job_id: str, execution_id: str) -> None:
+    """Record on this fire's gateway admission that its failure notice already went out.
+
+    The admission survives the worker; after a gateway restart ``reconcile_pending`` books its
+    receipt. A failed receipt (``interrupted``) is the same failure this notice announced, so
+    the stamp lets it settle without a second notice or a second streak count. Best-effort:
+    a lost stamp costs only the duplicate notice it exists to prevent.
+    """
+    import json
+    import logging
+
+    try:
+        from cron.scheduler_authority import journal_path
+        from utils import atomic_json_write
+
+        path = journal_path(job_id, execution_id)
+        if not path.exists():
+            return
+        record = json.loads(path.read_text(encoding="utf-8-sig"))
+        record["failure_notified"] = True
+        atomic_json_write(path, record, mode=0o600, fsync_dir=True)
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Cron %s: could not stamp admission %s as notified", job_id, execution_id,
+            exc_info=True)
 
 
 def external_worker_exited_reason(returncode: int | None) -> str:
