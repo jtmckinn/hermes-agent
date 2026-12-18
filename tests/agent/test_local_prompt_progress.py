@@ -262,8 +262,29 @@ class TestLocalStaleBreakerReset:
         with patch.object(h, "_streams_llamacpp", return_value=True), \
                 patch.object(h, "_local_server_answers", return_value=False):
             assert h.retry_recovered_local_server(agent) is False
+        cloud = SimpleNamespace(_consecutive_stale_streams=5, base_url="https://api.example.com/v1")
         with patch.object(h, "_streams_llamacpp", return_value=False), \
                 patch.object(h, "_local_server_answers", return_value=True) as health:
-            assert h.retry_recovered_local_server(agent) is False
+            assert h.retry_recovered_local_server(cloud) is False
             health.assert_not_called()
         assert agent._consecutive_stale_streams == 5
+        assert cloud._consecutive_stale_streams == 5
+
+    def test_unmanaged_local_endpoint_gets_one_attempt(self):
+        """A custom provider on a loopback/LAN server (e.g. a vLLM/router proxy that is not the
+        managed llama-server) must also half-open once it answers /health; otherwise a long-lived
+        gateway session latches dead forever and every later cron wake fails without a call."""
+        from agent import chat_completion_local as h
+
+        agent = SimpleNamespace(_consecutive_stale_streams=5, provider="custom",
+                                base_url="http://127.0.0.1:8091/v1/", api_mode="chat_completions")
+        with patch.object(h, "_streams_llamacpp", return_value=False), \
+                patch.object(h, "_local_server_answers", return_value=True):
+            assert h.retry_recovered_local_server(agent) is True
+        assert agent._consecutive_stale_streams == 4
+        down = SimpleNamespace(_consecutive_stale_streams=5, provider="custom",
+                               base_url="http://127.0.0.1:8091/v1/", api_mode="chat_completions")
+        with patch.object(h, "_streams_llamacpp", return_value=False), \
+                patch.object(h, "_local_server_answers", return_value=False):
+            assert h.retry_recovered_local_server(down) is False
+        assert down._consecutive_stale_streams == 5

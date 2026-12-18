@@ -51,6 +51,17 @@ def _local_server_answers(agent) -> bool:
         return False
 
 
+def _is_local_server(agent) -> bool:
+    """The managed llama-server, or any custom/self-hosted endpoint on loopback/LAN (a vLLM or
+    router proxy). Both can recover behind a long-lived gateway session that has no human to
+    /model-swap it, so both earn the turn-start health-check half-open. Cloud stays latched."""
+    if _streams_llamacpp(agent):
+        return True
+    from agent.model_metadata import is_local_endpoint
+
+    return is_local_endpoint(str(getattr(agent, "base_url", "") or ""))
+
+
 def retry_recovered_local_server(agent) -> bool:
     """Turn start: when the stale breaker is open, the agent talks to llama-server, and the
     server answers its health check, let one attempt through. Within a turn the breaker stops
@@ -60,7 +71,7 @@ def retry_recovered_local_server(agent) -> bool:
     from agent.chat_completion_helpers import _stale_streak
 
     giveup, streak = stale_giveup(), _stale_streak(agent)
-    if giveup <= 0 or streak < giveup or not _streams_llamacpp(agent) or not _local_server_answers(agent):
+    if giveup <= 0 or streak < giveup or not _is_local_server(agent) or not _local_server_answers(agent):
         return False
     logger.info("Local model server answers its health check after %d stale attempts; trying once more.", streak)
     agent._consecutive_stale_streams = giveup - 1
