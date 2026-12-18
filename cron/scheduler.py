@@ -356,19 +356,66 @@ def _repeat_alert_withheld(incident: dict) -> bool:
     return _elapsed_seconds(_hermes_now(), last) < hours * 3600
 
 
+# Identifiers that change on every run of the SAME failure: record/ticket ids (ISS-2026-00010),
+# numeric task/serial keys (PVE task 130091474), uuids and long hex ids (admission/delivery ids).
+# ``cron.incidents`` keys an incident by its error text, so raw volatile ids mint a fresh incident
+# per run: the alert-once gate never engages, and each ping renders ``failure_streak + 1`` — a
+# number that can only grow — into a target FIFO that is often already saturated by its own
+# alerts (fleet evidence 2026-12-16/17: ~124 owner alerts in a day from a handful of broken jobs,
+# and a real 3-day stall reported 127 times). Masking them gives coalescing a stable identity.
+_VOLATILE_TICKET_ID_RE = re.compile(r"([A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*[-_])\d[\d-]*")
+_LONG_NUMBER_RE = re.compile(r"\b\d{4,}\b")
+_HEX_ID_RE = re.compile(r"(?i)\b[0-9a-f]{16,}\b")
+_UUID_RE = re.compile(
+    r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+
+
+def _stable_failure_fingerprint(error: str) -> str:
+    """Failure identity with per-run identifiers masked, for incident coalescing.
+
+    Deliberately narrow: over-coalescing must not hide a real change, so only what carries no
+    information across runs is masked.
+    * digit runs of 4+ (record/task/serial ids) collapse to ``#``; 1-3-digit values — HTTP status,
+      attempt counts, timeout minutes — stay, so ``401`` is not ``429``;
+    * ticket-shaped tokens keep their letter prefix (``ISS-2026-00010`` -> ``ISS-#``), so a change
+      of source system still mints a new incident;
+    * uuids and 16+ hex runs (opaque ids) collapse to ``<id>``;
+    * dotted-quad hosts are untouched (10.0.0.7 vs 10.1.2.9 are different failures).
+    The delivered message is rendered from the RAW error by the caller, so the operator still sees
+    the real identifier; masking affects the dedup key only — the incident row keeps the raw error
+    text (``upsert_incident(error_key=...)``), and the run's full evidence stays in ``output_file``.
+    """
+    text = str(error or "")
+    if not text:
+        return ""
+    try:  # Same normalization the store applies, so secrets and clocks never split a class.
+        from cron.incidents import _DURATION_RE, _normalize_error, _redact_error
+
+        text = _DURATION_RE.sub("#s", _normalize_error(_redact_error(text)))
+    except Exception:
+        pass
+    text = _UUID_RE.sub("<id>", text)
+    text = _HEX_ID_RE.sub("<id>", text)
+    text = _VOLATILE_TICKET_ID_RE.sub(r"\1#", text)
+    return _LONG_NUMBER_RE.sub("#", text)
+
+
 def _upsert_incident_for_failure(
     job: dict, error: str, *, output_file: Optional[Any] = None, failure_type: Optional[str] = None
 ) -> tuple[bool, Optional[str]]:
     """Record a durable failure incident (grouped by job + error signature). Returns
     ``(withheld, incident_id)``; withheld=True when the signature's incident is already ``closed``
     (operator ack) or ``alerted`` inside the ``cron.failure_repeat_alert_hours`` cooldown (a ping
-    already went out) -> suppress the per-run ping. Store errors log at debug; the caller delivers
+    already went out) -> suppress the per-run ping. The key uses ``_stable_failure_fingerprint``,
+    so a failure whose text differs only by a per-run identifier coalesces into the incident that
+    was already reported instead of re-paging. Store errors log at debug; the caller delivers
     as if none existed."""
     try:
         from cron.incidents import get_incident, upsert_incident
 
         incident_id, _is_new = upsert_incident(
             job["id"], str(error or ""), job_name=job.get("name"),
+            error_key=_stable_failure_fingerprint(str(error or "")),
             output_file=output_file, failure_type=failure_type)
         incident = get_incident(incident_id)
         state = incident.get("state") if incident else None
