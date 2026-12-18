@@ -238,6 +238,65 @@ def test_a_per_profile_lane_cap_names_the_lane_and_its_holder(kanban_home):
         conn.close()
 
 
+def test_the_hold_line_counts_the_ready_work_a_full_cap_is_blocking(kanban_home):
+    """A full cap with no backlog is steady state; a full cap hiding a waiting
+    queue is latency nobody can see from the alert (2026-12-16: a host hold
+    fired at 4/2 while cards sat unrendered; the line carried no queue at all).
+    """
+    a, b, waiting = _hold_two_live_slots((conn := kbc.connect()))
+    try:
+        depth, age = kbd._ready_queue_backlog(conn)
+        assert depth == 1 and age is not None and age < 60, (depth, age)
+        res = kbd.dispatch_once(conn, spawn_fn=_never_spawned(), max_in_progress=2)
+        line = kbd.describe_suppression([res])
+        assert "1 ready waiting (oldest " in line, line
+        assert res.capacity_hold.ready_depth == 1
+        # Age is the queue's, not the tick's: backdate the waiting card.
+        conn.execute("UPDATE tasks SET created_at = ? WHERE id = ?",
+                     (int(time.time()) - 2850, waiting))
+        conn.commit()
+        res = kbd.dispatch_once(conn, spawn_fn=_never_spawned(), max_in_progress=2)
+        assert "1 ready waiting (oldest 47m)" in kbd.describe_suppression([res]), line
+        # Drained queue says zero and carries no age parenthetical.
+        conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (waiting,))
+        conn.commit()
+        res = kbd.dispatch_once(conn, spawn_fn=_never_spawned(), max_in_progress=2)
+        line = kbd.describe_suppression([res])
+        assert "0 ready waiting" in line and "(oldest" not in line, line
+    finally:
+        conn.close()
+
+
+def test_a_no_pid_holder_is_reported_once_not_twice(kanban_home):
+    """The liveness token already says ``no-pid``; appending the legacy
+    fallback as well rendered ``no-pid hb 300s no-pid`` — the review caught
+    the duplicate on the shipped format."""
+    a, b, waiting = _hold_two_live_slots((conn := kbc.connect()))
+    try:
+        _set_holder_pid(conn, b, None)
+        res = kbd.dispatch_once(conn, spawn_fn=_never_spawned(), max_in_progress=2)
+        benign, rendered = kbd.capacity_verdict([res])
+        assert benign is False, rendered
+        assert f"{b}@default (bob) no-pid" in rendered, rendered
+        assert rendered.count("no-pid") == 1, rendered
+    finally:
+        conn.close()
+
+
+def test_running_above_the_cap_says_how_far_over_and_why(kanban_home):
+    """``(4/2)`` alone read as a broken counter during the 2026-12-16 incident:
+    the urgent lane admits slots ABOVE ``max_in_progress``, and a cap lowered
+    after admission does the same. Spell the overage and its cause."""
+    burst = kbd.UrgentBurst(burst=2, used=2, free=0, threshold=3, demand=0,
+                            suppressed_by=None, admitted=False, board_budget=None)
+    over = kbd.CapacityHold(scope="host", running=4, cap=2, holders=[],
+                            urgent_lane=burst, ready_depth=0)
+    assert "(4/2) [2 above cap via urgent burst]" in over.render(), over.render()
+    plain = kbd.CapacityHold(scope="host", running=4, cap=2, holders=[], ready_depth=0)
+    assert "(4/2) [2 above cap]" in plain.render(), plain.render()
+    assert "urgent" not in plain.render(), plain.render()
+
+
 def test_a_tick_with_no_cap_in_play_stays_alert_biased(kanban_home):
     """No capacity hold means no proof of benignity: the stuck path must stay armed."""
     assert kbd.capacity_verdict([kbd.DispatchResult()]) == (False, "")

@@ -394,6 +394,10 @@ def test_reclaim_fences_orphan_before_release(conn, fence_home):
 
 
 def test_reclaim_defers_when_fence_unproven(conn, fence_home, monkeypatch):
+    """Fresh-heartbeat deferral: a worker that touched its heartbeat seconds
+    before the fence came up indeterminate may still be mid-syscall; hold this
+    one tick. Without a fresh heartbeat a proven-dead holder is released on the
+    same sweep instead (``test_reclaim_releases_a_dead_holder...``)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_dispatch as kbd
     host = kb._claimer_id().split(":", 1)[0]
@@ -402,6 +406,9 @@ def test_reclaim_defers_when_fence_unproven(conn, fence_home, monkeypatch):
     orphan = _spawn_sleep()
     try:
         dead_pid = _dead_worker_with_fence(kbd, conn, tid, fence_home, orphan)
+        conn.execute("UPDATE tasks SET last_heartbeat_at = ? WHERE id = ?",
+                     (int(time.time()), tid))
+        conn.commit()
         monkeypatch.setattr(wtf, "fence_lost_worker",
                             lambda *a, **k: {"error": "simulated fence failure", "fenced": [],
                                              "survivors": [], "preserved": [], "gone": 0, "files": []})
@@ -417,6 +424,50 @@ def test_reclaim_defers_when_fence_unproven(conn, fence_home, monkeypatch):
     finally:
         orphan.kill()
         orphan.wait()
+
+
+@pytest.mark.parametrize("heartbeat_age_s", [None, 120])
+def test_reclaim_releases_a_dead_holder_despite_a_blocked_orphan_fence(
+        conn, fence_home, monkeypatch, heartbeat_age_s):
+    """The 84-tick wedge (2026-12-16): a proven-dead holder whose orphan fence
+    stayed indeterminate deferred its claim forever, pinning the admission
+    slot while ready work queued behind it. Duplicate-writer safety for the
+    successor is enforced independently at admission (``_orphan_spawn_gate``
+    re-derives the same fence), so a dead holder with no fresh heartbeat is
+    released on this sweep instead of waiting out the 4 h TTL."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_dispatch as kbd
+    host = kb._claimer_id().split(":", 1)[0]
+    tid = kb.create_task(conn, title="dead-release", assignee="w")
+    kb.claim_task(conn, tid, claimer=f"{host}:A")
+    orphan = _spawn_sleep()
+    try:
+        dead_pid = _dead_worker_with_fence(kbd, conn, tid, fence_home, orphan)
+        if heartbeat_age_s is not None:
+            conn.execute("UPDATE tasks SET last_heartbeat_at = ? WHERE id = ?",
+                         (int(time.time()) - heartbeat_age_s, tid))
+            conn.commit()
+        monkeypatch.setattr(wtf, "fence_lost_worker",
+                            lambda *a, **k: {"error": "simulated fence failure", "fenced": [],
+                                             "survivors": [], "preserved": [], "gone": 0, "files": []})
+        kbd.detect_crashed_workers(conn)
+        row = conn.execute(
+            "SELECT status, claim_lock, worker_pid FROM tasks WHERE id=?", (tid,)).fetchone()
+        assert row["status"] == "ready"  # requeued THIS sweep, not after the 4 h TTL
+        assert row["worker_pid"] is None and row["claim_lock"] is None
+        events = [r["kind"] for r in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id=? ORDER BY id", (tid,))]
+        assert "orphan_fence_dead_release" in events
+        assert "reclaim_deferred" not in events
+        assert _alive(orphan.pid)  # an error fence still signals nothing
+        # Release returns the slot to the counter, not admission: the successor
+        # is still gated while the bound run's orphans are unproven.
+        reason = kbd._orphan_spawn_gate(conn, tid)
+        assert reason is not None and str(dead_pid) in reason
+    finally:
+        if _alive(orphan.pid):
+            orphan.kill()
+            orphan.wait()
 
 
 def test_spawn_gate_fences_prior_run_orphan(conn, fence_home):

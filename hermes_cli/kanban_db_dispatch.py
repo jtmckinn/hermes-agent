@@ -89,7 +89,10 @@ class SlotHolder:
     assignee: Optional[str] = None
 
     def render(self) -> str:
-        pid = f" pid {self.pid}" if self.pid else " no-pid"
+        # A missing pid needs no pid token: the liveness field below already
+        # answers with its own ``no-pid`` (LIVENESS_NO_PID), and emitting both
+        # read "no-pid no-pid". The pid number is shown only when it exists.
+        pid = f" pid {self.pid}" if self.pid else ""
         hb = "" if self.heartbeat_age_s is None else f" hb {self.heartbeat_age_s}s"
         who = f" ({self.assignee})" if self.assignee else ""
         # Say what a non-local answer MEANS: a reader must not have to know
@@ -158,6 +161,37 @@ class UrgentBurst:
                 f"the cap ({knob}); no urgent work waiting")
 
 
+def _fmt_wait_age(seconds: Optional[int]) -> str:
+    """Compact human-facing wait age for diagnostic lines: 45s / 47m / 3h12m."""
+    if seconds is None:
+        return "unknown"
+    if seconds < 90:
+        return f"{seconds}s"
+    if seconds < 5400:
+        return f"{seconds // 60}m"
+    return f"{seconds // 3600}h{(seconds % 3600) // 60:02d}m"
+
+
+def _ready_queue_backlog(conn: sqlite3.Connection) -> tuple[Optional[int], Optional[int]]:
+    """``(ready_depth, oldest_ready_age_seconds)`` for this board, this tick.
+
+    Deliberately the same definition ``board_stats`` publishes as
+    ``oldest_ready_age_seconds`` (``MIN(created_at)`` over ``status = 'ready'``
+    rows) so the dispatcher line and ``hermes kanban stats`` can never disagree
+    about how long work has been waiting. Cost is one COUNT/MIN over a
+    row-count-bounded table, paid only on a tick that is actually holding.
+    """
+    row = conn.execute(
+        "SELECT COUNT(*) AS n, MIN(created_at) AS ts FROM tasks WHERE status = 'ready'"
+    ).fetchone()
+    depth = int(row["n"]) if row is not None else 0
+    if depth == 0:
+        return 0, None
+    ts = row["ts"]
+    age = max(int(time.time()) - int(ts), 0) if ts is not None else None
+    return depth, age
+
+
 @dataclass
 class CapacityHold:
     """This tick claimed nothing because the slot budget was already full.
@@ -180,6 +214,14 @@ class CapacityHold:
     # stops the NORMAL lane, so the lane state rides along here to say plainly
     # that urgent work is not stuck behind this hold.
     urgent_lane: Optional[UrgentBurst] = None
+    # Backlog measured on this tick for the board the cap bound: how many cards
+    # sit ``ready`` and how long the oldest has waited (same definition as
+    # ``board_stats``' ``oldest_ready_age_seconds``: MIN(created_at) over ready
+    # rows). Without it a hold line cannot distinguish "slot frozen while work
+    # backs up" — the dead-holder wedge (84 deferred ticks) — from "cap reached
+    # on an idle board, nothing wants this slot".
+    ready_depth: Optional[int] = None
+    ready_oldest_age_s: Optional[int] = None
 
     @property
     def holders_all_alive(self) -> bool:
@@ -195,8 +237,24 @@ class CapacityHold:
         extra = len(self.holders) - _MAX_CAPACITY_HOLDER_ROWS
         if extra > 0:
             named += f" (+{extra} more)"
-        line = (f"{self.scope} cap reached ({self.running}/{self.cap}) holders: "
+        above = ""
+        if self.running > self.cap:
+            # Running above the configured cap is not a broken counter: the
+            # urgent lane admits slots ABOVE ``max_in_progress``, and a cap
+            # lowered after admission also leaves the headroom negative. Say
+            # which, or "(4/2)" reads as an arithmetic bug.
+            via = (
+                " via urgent burst"
+                if self.urgent_lane is not None and self.urgent_lane.used > 0
+                else ""
+            )
+            above = f" [{self.running - self.cap} above cap{via}]"
+        line = (f"{self.scope} cap reached ({self.running}/{self.cap}){above} holders: "
                 f"{named or 'none enumerable'}")
+        if self.ready_depth is not None:
+            line += f"; {self.ready_depth} ready waiting"
+            if self.ready_oldest_age_s is not None:
+                line += f" (oldest {_fmt_wait_age(self.ready_oldest_age_s)})"
         if self.urgent_lane is not None:
             line = f"{line}; {self.urgent_lane.render()}"
         return line
@@ -1537,18 +1595,34 @@ def _fence_bound_worker_incarnations(
     return results, blocked
 
 
+# A proven-absent worker whose heartbeat is older than this is a *dead holder*:
+# holding its claim buys nothing, because the independent spawn-time orphan gate
+# (``_orphan_spawn_gate``) already refuses to admit a successor while any
+# terminal orphan survives or the fence stays indeterminate.  Indefinite claim
+# deferral for such a holder only froze the admission slot (84 consecutive
+# ``reclaim_deferred`` ticks observed on a live board before this release).
+_DEAD_HOLDER_RELEASE_HEARTBEAT_STALE_SECONDS = 60
+
+
 def _fence_dead_worker_orphans(
     conn: sqlite3.Connection, *, board: Optional[str] = None,
 ) -> set[str]:
     """Fence terminal children before releasing a dead worker's claim.
 
-    ``survivors`` or an indeterminate registry error holds the claim.  This is
-    the fail-closed complement to the primary process-group owner supervisor.
+    ``survivors`` or an indeterminate registry error holds the claim **only
+    while the holder's heartbeat is still fresh** — this is the fail-closed
+    complement to the primary process-group owner supervisor, not a claim lock
+    for processes that no longer exist.  Once the bound worker is proven absent
+    (this pass only reaches here after the crash-grace window) and its
+    heartbeat is stale or missing, the claim is released on this same sweep;
+    duplicate-writer safety for a *successor* is enforced independently at
+    admission by ``_orphan_spawn_gate`` re-deriving the identical fence.
     """
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked
 
     rows = conn.execute(
-        "SELECT id, current_run_id, worker_pid, worker_started_at, claim_lock, started_at "
+        "SELECT id, current_run_id, worker_pid, worker_started_at, claim_lock, started_at, "
+        "last_heartbeat_at "
         "FROM tasks WHERE status = 'running' AND worker_pid IS NOT NULL"
     ).fetchall()
     host_prefix = _kb._host_prefix()
@@ -1581,12 +1655,37 @@ def _fence_dead_worker_orphans(
                     {"incarnations": completed}, run_id=run_id,
                 )
         if blocked:
-            deferred.add(row["id"])
-            _defer_reclaim_for_live_worker(
-                conn, row["id"], row["claim_lock"], now,
-                {"orphan_fences": [item[2] for item in fences], "board": board},
-                reason="terminal orphans survived loss fence",
+            heartbeat_at = _kb._to_epoch(_kb._row_get(row, "last_heartbeat_at"))
+            heartbeat_fresh = (
+                heartbeat_at is not None
+                and now - heartbeat_at < _DEAD_HOLDER_RELEASE_HEARTBEAT_STALE_SECONDS
             )
+            if heartbeat_fresh:
+                # The process is gone but its heartbeat touched seconds ago
+                # (identity race or an immediate re-claim): hold this one tick;
+                # the heartbeat can only go stale, so this self-clears.
+                deferred.add(row["id"])
+                _defer_reclaim_for_live_worker(
+                    conn, row["id"], row["claim_lock"], now,
+                    {"orphan_fences": [item[2] for item in fences], "board": board},
+                    reason="terminal orphans survived loss fence; heartbeat fresh",
+                )
+                continue
+            # Dead holder: the process is proven absent and no heartbeat has
+            # landed since the stale bound. Releasing the claim returns the
+            # admission slot on this sweep instead of deferring forever; the
+            # fence verdict (and its evidence) is recorded, and the successor
+            # remains gated by ``_orphan_spawn_gate`` re-deriving it live.
+            with _kb.write_txn(conn):
+                _kb._append_event(
+                    conn, row["id"], "orphan_fence_dead_release",
+                    {
+                        "reason": "dead holder claim released despite blocked orphan fence",
+                        "orphan_fences": [item[2] for item in fences],
+                        "board": board,
+                    },
+                    run_id=_kb._current_run_id(conn, row["id"]),
+                )
     return deferred
 
 
@@ -3219,9 +3318,11 @@ def _tick_spawn_budget(
     # Both ready and review loops consume from the same budget.
     if max_spawn is not None:
         if running_count >= max_spawn:
+            depth, oldest = _ready_queue_backlog(conn)
             result.capacity_hold = CapacityHold(
                 scope="board", running=running_count, cap=int(max_spawn),
                 holders=running_slot_holders(conn, board),
+                ready_depth=depth, ready_oldest_age_s=oldest,
             )
             return False, None
         spawn_budget = max_spawn - running_count
@@ -3233,9 +3334,11 @@ def _tick_spawn_budget(
     if max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
+            depth, oldest = _ready_queue_backlog(conn)
             result.capacity_hold = CapacityHold(
                 scope="host", running=total_running, cap=int(max_in_progress),
                 holders=running_slot_holders(conn, board),
+                ready_depth=depth, ready_oldest_age_s=oldest,
                 urgent_lane=_urgent_burst_state(
                     conn, running=total_running, cap=int(max_in_progress),
                     burst=urgent_burst_slots(urgent_cfg or {}, pressure),
@@ -3461,11 +3564,13 @@ def _dispatch_once_locked(
         # counter. Name those lanes' own holders, so "at capacity" stays a
         # measurement here too and a dead lane holder is still visible.
         capped_lanes = {lane for (_tid, lane, _n) in result.skipped_per_profile_capped}
+        depth, oldest = _ready_queue_backlog(conn)
         result.capacity_hold = CapacityHold(
             scope="lane",
             running=max(int(n) for (_tid, _lane, n) in result.skipped_per_profile_capped),
             cap=int(per_profile_cap),
             holders=[h for h in running_slot_holders(conn, board) if h.assignee in capped_lanes],
+            ready_depth=depth, ready_oldest_age_s=oldest,
         )
     return result
 
