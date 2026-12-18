@@ -1983,6 +1983,45 @@ def _collision_free_path(dest_dir: Path, safe_name: str) -> Path:
     return dest_dir / candidate
 
 
+def _require_existing_board_for_attachment_write(path: Path) -> None:
+    """Refuse an attachment write that would silently mkdir a phantom board.
+
+    Only a path that resolves under ``boards_root()`` implies a named board:
+    the ``default`` board's root and env-pinned roots (``HERMES_KANBAN_*``)
+    sit elsewhere and are left alone. The DB side already refuses to
+    resurrect a dead board in ``connect()`` (cae57adfa0), but the attachments
+    path had no mirror — and unlike ``kanban_db_path`` the attachments pin
+    (``HERMES_KANBAN_ATTACHMENTS_ROOT``) is not injected into workers, so a
+    fenced session's explicit ``board=`` wrote blobs under
+    ``boards/<slug>/`` while the metadata row went to the pinned DB. An
+    attachments-only dir with no ``kanban.db`` is not a board: it breaks
+    board-scanning tools (observed: one stray ``boards/ops/`` dir blinded the
+    fleet board detector for 30+ minutes, t_72316ab4).
+    """
+    root = boards_root()
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return
+    if not rel.parts:
+        return
+    slug = rel.parts[0]
+    if slug == DEFAULT_BOARD:
+        return
+    if not _dir_holds_board(board_dir(slug)):
+        raise ValueError(
+            f"kanban board {slug!r} does not exist; create it with "
+            f"`hermes kanban boards create {slug}` (refusing to mkdir "
+            f"{root / slug} for an attachment write)"
+        )
+    # An archived board leaves a tombstone board.json at the original slug;
+    # it is dead for writes exactly as for connect() (#43243).
+    if read_board_metadata(slug).get("archived"):
+        raise ValueError(
+            f"kanban board {slug!r} is archived; refusing the attachment write"
+        )
+
+
 def store_attachment_bytes(
     conn: sqlite3.Connection, task_id: str, filename: str, data: bytes, *,
     content_type: Optional[str] = None, uploaded_by: Optional[str] = None,
@@ -1990,14 +2029,21 @@ def store_attachment_bytes(
 ) -> int:
     """Single attachment write path (dashboard, tools, CLI): size cap, safe
     basename, collision-free blob under :func:`task_attachments_dir`, then the
-    metadata row. Raises :class:`AttachmentTooLarge` / ``ValueError``; a blob
-    whose row insert fails is removed before re-raising. Returns the new id."""
+    metadata row. Raises :class:`AttachmentTooLarge` / ``ValueError`` (unknown
+    task, unknown board — validated BEFORE the first mkdir, t_72316ab4); a
+    blob whose row insert fails is removed before re-raising. Returns the new id."""
     if max_bytes is None:
         max_bytes = KANBAN_ATTACHMENT_MAX_BYTES
     if len(data) > max_bytes:
         raise AttachmentTooLarge(f"attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
     safe_name = _safe_attachment_name(filename)
+    # Validate before touching the filesystem (t_72316ab4): mkdir-first left
+    # orphan per-task/per-board dirs whenever the metadata insert failed, and
+    # an explicit board= naming no real board silently created a phantom
+    # board dir instead of refusing.
+    _require_task(conn, task_id)
     dest_dir = task_attachments_dir(task_id, board=board)
+    _require_existing_board_for_attachment_write(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = _collision_free_path(dest_dir, safe_name)
     dest_path.write_bytes(data)

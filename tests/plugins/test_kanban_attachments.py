@@ -283,6 +283,70 @@ def test_store_attachment_bytes_roundtrip(kanban_home):
         conn.close()
 
 
+def test_store_attachment_bytes_unknown_task_creates_no_dirs(kanban_home):
+    """t_72316ab4: the task must be validated BEFORE the first mkdir. The
+    Dec-8 incident left an orphan per-task dir (blob cleaned, dirs orphaned)
+    because ``store_attachment_bytes`` mkdir'ed first and only then failed the
+    metadata insert."""
+    conn = kbc.connect()
+    try:
+        with pytest.raises(ValueError, match="unknown task"):
+            kb.store_attachment_bytes(conn, "t_nosuch", "evidence.txt", b"x")
+        assert not (kb.attachments_root() / "t_nosuch").exists()
+    finally:
+        conn.close()
+
+
+def test_store_attachment_bytes_unknown_board_refuses_and_creates_no_dir(kanban_home):
+    """t_72316ab4: an explicit ``board=`` naming no real board must refuse
+    instead of mkdir'ing a phantom board under ``boards/`` — an attachments-only
+    dir without ``kanban.db`` blinded the board-scanning fleet detector for over
+    half an hour. The conn here is the default/pinned DB, mirroring the fenced-
+    worker split that produced the incident (DB resolves through the pin,
+    ``attachments_root`` does not when ``HERMES_KANBAN_ATTACHMENTS_ROOT`` is
+    unset)."""
+    conn = kbc.connect()
+    try:
+        task_id = _make_task(conn, title="phantom-probe")
+        with pytest.raises(ValueError, match="does not exist"):
+            kb.store_attachment_bytes(conn, task_id, "evidence.txt", b"x", board="ghostops")
+        assert not (kb.boards_root() / "ghostops").exists()
+    finally:
+        conn.close()
+
+
+def test_store_attachment_bytes_archived_board_refused(kanban_home):
+    """An archived board is dead: attach must refuse, not resurrect its dir."""
+    kb.create_board("deadbeat")
+    kb.remove_board("deadbeat", archive=True)
+    conn = kbc.connect()
+    try:
+        task_id = _make_task(conn, title="archived-probe")
+        with pytest.raises(ValueError, match="archived"):
+            kb.store_attachment_bytes(conn, task_id, "x.txt", b"x", board="deadbeat")
+        assert not (kb.boards_root() / "deadbeat" / "attachments").exists()
+    finally:
+        conn.close()
+
+
+def test_store_attachment_bytes_named_board_roundtrip(kanban_home):
+    """Positive control: attach to a REAL named board still lands under
+    ``boards/<slug>/attachments/<task>/`` — the guard must not break the
+    documented per-board attachment layout."""
+    kb.create_board("teamx")
+    conn = kbc.connect(board="teamx")
+    try:
+        task_id = kb.create_task(conn, title="named-board-attach")
+        att_id = kb.store_attachment_bytes(conn, task_id, "doc.txt", b"hello", board="teamx")
+        a = kb.get_attachment(conn, att_id)
+        assert a is not None
+        assert Path(a.stored_path).read_bytes() == b"hello"
+        assert Path(a.stored_path).resolve().is_relative_to(
+            kb.task_attachments_dir(task_id, board="teamx").resolve())
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # CLI — hermes kanban attach / attachments / attach-rm
 # ---------------------------------------------------------------------------
