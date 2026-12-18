@@ -2727,6 +2727,7 @@ def _machine_id() -> str:
 def claim_job_for_fire(
     job_id: str, *, claim_ttl_seconds: int = FIRE_CLAIM_TTL_SECONDS, force: bool = False,
     manual: bool = False, return_job: bool = False, occurrence: Optional[str] = None,
+    caller: str = "",
 ) -> bool | dict[str, Any]:
     """Atomically claim a job for one external 'fire' (multi-machine at-most-once); True iff THIS
     caller won (``CronScheduler.fire_due``: exactly one of N replicas runs a job). Under the
@@ -2736,7 +2737,15 @@ def claim_job_for_fire(
     resume: no occurrence stamp, so the still-pending ``next_run_at`` slot is not skipped. Lose if a claim younger than
     ``claim_ttl_seconds`` exists (the TTL lets another fire reclaim after a crash; mark_job_run
     clears the claim). Otherwise stamp ``fire_claim`` and, for recurring jobs, advance
-    ``next_run_at``; a re-delivery naming a slot a run already took (``occurrence``) loses too."""
+    ``next_run_at``; a re-delivery naming a slot a run already took (``occurrence``) loses too.
+
+    FORCE POLICY (2026-12-15 pause-disarm specimen: 00:30:18 ``cron pause``, force fire 00:56:19,
+    enabled=true by 03:09 with no resume command anywhere): only a human-initiated trigger
+    (dashboard Trigger / Run-now, or an explicit CLI/dashboard fire of a paused job) may pass
+    ``force``; catch-up, misfire-backstop, extra-fire and redelivery lanes claim WITHOUT force
+    and must leave a paused job paused. The tool surface's 'run' is ``manual`` (fire-once without
+    resume). ``caller`` labels the dispatching path on the force-reactivation INFO audit line so
+    the next specimen names its attributor instead of leaving a silent state flip."""
     def apply(jobs, _i, job):
         if is_terminal_job(job) and not _is_recoverable_error_job(job):
             return False
@@ -2774,7 +2783,15 @@ def claim_job_for_fire(
                     job["next_run_at"] = nxt
                     save_jobs(jobs)
             return False
+        reactivated_from = None
         if force:
+            # Force reactivation clears a user pause; capture the pre-claim state so the flip
+            # leaves an artifact (see FORCE POLICY above — a silent resume made the 2026-12-15
+            # specimen unattributable from logs).
+            if (not bool(job.get("enabled", True)) or job.get("state") == "paused"
+                    or job.get("paused_at") is not None):
+                reactivated_from = (bool(job.get("enabled", True)), job.get("state"),
+                                    job.get("paused_at"), job.get("paused_reason"))
             _activate_job_record(job)
         # Per-acquisition token: a process may legitimately reclaim its own stale lease, and the
         # previous runner must not heartbeat the new claim merely because hostname + PID match.
@@ -2789,6 +2806,14 @@ def claim_job_for_fire(
             if nxt:
                 job["next_run_at"] = nxt
         save_jobs(jobs)
+        if reactivated_from is not None:
+            logger.info(
+                "claim force-reactivated paused job %s by %s "
+                "(was enabled=%s state=%s paused_at=%s paused_reason=%s)",
+                job_id, caller or "unlabeled",
+                reactivated_from[0], reactivated_from[1],
+                reactivated_from[2], reactivated_from[3],
+            )
         return dict(copy.deepcopy(job), _scheduled_instant=instant) if return_job else True
 
     return _under_fire_fence(job_id, lambda: _with_job(job_id, apply, False))
