@@ -930,6 +930,11 @@ def _handle_complete(args: dict, **kw) -> str:
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")
+            status_refusal = kb.completion_status_refusal(conn, tid)
+            if status_refusal:
+                # A parked/terminal status is the refusal; an older run's
+                # last_failure_error (e.g. a quota wall) would mislead.
+                raise _Reject(status_refusal + _stale_run_note(kb, conn, tid))
             _check(False, ((task.last_failure_error if task else None) or
                            f"could not complete {tid} (unknown id, stale run, or already terminal)")
                    + _stale_run_note(kb, conn, tid))

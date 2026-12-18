@@ -2347,6 +2347,31 @@ def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
     ).fetchone() is None
 
 
+# Statuses complete_task's UPDATE accepts; keep in step with its WHERE clause.
+COMPLETABLE_STATUSES = ("running", "ready", "blocked", "review")
+
+
+def completion_status_refusal(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Name a status-based completion refusal, or None when status is not the reason.
+
+    complete_task refuses every non-completable status with bare False. Callers used
+    to echo an earlier run's last_failure_error (e.g. a quota wall) or claim
+    "terminal state" for a parked ``scheduled``/``todo`` card, so the operator chased
+    the wrong cause. This names the actual status and the verb that moves it.
+    """
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        return f"cannot complete {task_id}: unknown task id"
+    status = row["status"]
+    if status in COMPLETABLE_STATUSES:
+        return None
+    if status in ("done", "archived"):
+        return f"cannot complete {task_id}: already {status}"
+    return (f"cannot complete {task_id}: status is '{status}', which completion does not "
+            f"accept (needs one of {', '.join(COMPLETABLE_STATUSES)}); move it first "
+            f"(e.g. `hermes kanban unblock {task_id}` for a scheduled/parked card), then complete")
+
+
 def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, str]]:
     """``(parent_id, status)`` for every direct parent :func:`_parents_satisfied`
     still counts as open (``done`` / ``archived`` release the child), in id

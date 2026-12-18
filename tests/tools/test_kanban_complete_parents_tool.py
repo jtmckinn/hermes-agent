@@ -72,6 +72,42 @@ def test_complete_names_unsatisfied_parent(running_child_with_parent):
     assert shown["unsatisfied_parents"] == [{"id": parent_id, "status": "todo"}]
 
 
+def test_complete_scheduled_names_status_not_stale_failure(monkeypatch, tmp_path):
+    """A parked (``scheduled``) card is refused for its status, not with an old run's error.
+
+    The tool used to echo ``last_failure_error`` from an earlier, unrelated run
+    (e.g. a quota wall), so the operator chased a rate limit while the real
+    refusal was that ``complete_task`` never accepts a ``scheduled`` card.
+    """
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
+    from pathlib import Path as _Path
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from tools import kanban_tools as kt
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="parked go-live", assignee="op")
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = 'scheduled', "
+                "last_failure_error = 'pid 1 exited rate-limited (quota wall)' WHERE id = ?",
+                (tid,),
+            )
+    finally:
+        conn.close()
+    out = json.loads(kt._handle_complete({"task_id": tid, "summary": "proved live"}))
+    assert out.get("error")
+    assert "scheduled" in out["error"]
+    assert "quota wall" not in out["error"]
+
+
 def test_cli_complete_names_unsatisfied_parent(running_child_with_parent, monkeypatch, capsys):
     """`hermes kanban complete` (operator, --force) reports the same blockers."""
     import argparse
@@ -86,3 +122,33 @@ def test_cli_complete_names_unsatisfied_parent(running_child_with_parent, monkey
     assert rc != 0
     assert parent_id in out.out + out.err
     assert "unknown id or terminal state" not in out.out + out.err
+
+
+def test_cli_complete_scheduled_names_status(monkeypatch, tmp_path, capsys):
+    """`hermes kanban complete` on a parked card names its status, not "terminal state"."""
+    import argparse
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    from pathlib import Path as _Path
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    from hermes_cli import kanban as kc
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="parked", assignee="op")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'scheduled' WHERE id = ?", (tid,))
+    finally:
+        conn.close()
+    rc = kc._cmd_complete(argparse.Namespace(
+        task_ids=[tid], result="proved", summary=None, metadata=None, force=True))
+    out = capsys.readouterr()
+    assert rc != 0
+    assert "'scheduled'" in out.out + out.err
+    assert "terminal state" not in out.out + out.err
