@@ -330,6 +330,33 @@ def test_result_and_failure_notice_do_not_share_one_delivery_id(home):
     assert categories == ["diagnostic", "result"]
 
 
+def test_empty_payload_pair_on_one_execution_gets_distinct_delivery_ids(home):
+    """Round-1 correction 2, literal: the @pve pair 30f0ea1d1b2a / 864a6057b376 — BOTH legs had
+    ``content=''`` and the id was byte-identical, so the second attempt died as
+    ``admission_conflict`` against the confirmed-admitted first one (rows in deliveries.db).
+
+    The sibling test above proves the discriminator only with distinct payloads; this is the
+    byte-identical-payload shape itself: TWO EMPTY payloads, ONE execution id, for_failure 1 then
+    0. Base (a2f74a4c7f) keyed the id on [source_home, job, run, target] only → one digest for
+    both legs → the result leg replays/quashes the diagnostic leg's admission instead of landing.
+    Fixed code must admit both, under DISTINCT ids, with nothing parked or quarantined.
+    """
+    job = _job(seq="exec-empty-pair")
+    assert delivery._deliver_result(job, "", for_failure=True) is None
+    first = _key(job)
+    assert delivery._deliver_result(job, "", for_failure=False) is None
+    second = _key(job)
+
+    assert first != second, f"both empty-payload legs derived one id {first}"
+    admitted = _state(home)["admissions"]
+    assert sorted(admitted) == sorted({first, second}), admitted
+    assert sorted(r["notification_category"] for r in admitted.values()) == [
+        "diagnostic", "result"]
+    assert all(r["message"].endswith("\n\n") or not r["message"].split("\n\n", 1)[-1]
+               for r in admitted.values()), admitted
+    assert _quarantine(home) == [] and _pending(home) == []
+
+
 def test_authority_side_payload_conflict_quarantines_the_new_payload(home):
     """If the authority already pinned this id to another payload, the new one is held, not lost."""
     from cron.bot_chat_legacy import drain_quarantined
