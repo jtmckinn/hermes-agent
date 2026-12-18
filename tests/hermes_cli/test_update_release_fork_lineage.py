@@ -132,7 +132,8 @@ def _run_release_update(monkeypatch, clone, release_sha):
         target_ref=release_sha, pre_sync_sha=plan.pre_sync_sha,
         rollback_branch=plan.rollback_branch, sync_upstream=False,
         assume_yes=True, in_place_update=plan.in_place_update,
-        _windows_gateway_resume=None, expected_sha=None)
+        _windows_gateway_resume=None, expected_sha=None,
+        release_in_place=plan.release_in_place)
     return plan
 
 

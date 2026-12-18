@@ -1092,10 +1092,35 @@ def _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha) -> N
     sys.exit(1)
 
 
+def _merge_release_into_fork_branch(git_cmd, target_sha: str) -> None:
+    """Land a release commit ON the current fork branch instead of detaching off it.
+
+    Fast-forwards when the branch is strictly behind, else records one merge commit, so both
+    the release content and the branch's own commits stay in the RUNNING tree. A conflict
+    aborts the merge and refuses the update with exit 1 — branch, tip and working tree are
+    left exactly as before, never silently rewritten or dropped (#fork-lineage).
+    """
+    result = _git_run(git_cmd, ["-c", "commit.gpgsign=false", "-c", "core.editor=true",
+                                "merge", "--no-edit", "--ff", target_sha])
+    if result.returncode == 0:
+        return
+    _git_run(git_cmd, ["merge", "--abort"])  # no merge in progress (e.g. untracked-file refusal): no-op
+    detail = (result.stderr or result.stdout or "").strip()
+    if detail:
+        print(f"  {detail.splitlines()[-1]}")
+    print(f"✗ Release update refused: the release conflicts with local commits on branch "
+          f"'{_current_branch_name(git_cmd) or 'the current branch'}'.")
+    print("  Nothing moved: branch, tip and working tree were left untouched (merge was aborted).")
+    print("  Rebase the branch onto the release manually, or drop updates.parked_branch_strategy="
+          "update_in_place to land detached as before.")
+    _record_stop("merge_conflict")
+    sys.exit(1)
+
+
 def _pull_updates(
     git_cmd, branch, auto_stash_ref, *, prompt_for_restore, gw_input_fn, discard_local_changes,
     keep_stash, target_ref=None, pre_sync_sha=None, rollback_branch=None, sync_upstream=False, assume_yes=False,
-    in_place_update=False, _windows_gateway_resume=None, expected_sha=None):
+    in_place_update=False, _windows_gateway_resume=None, expected_sha=None, release_in_place=False):
     """Fast-forward onto ``origin/<branch>`` and settle the autostash. Divergence by shape:
     custom branch -> merge, same branch -> rescue ref then reset; a
     post-pull syntax error in a critical file rolls back. Exits on failure; returns the SHA HEAD had to move off."""
@@ -1136,7 +1161,10 @@ def _pull_updates(
         try:
             # The paused gateways' tree gate must know this move's target before git writes a file.
             with _checkout_move(_windows_gateway_resume, target_sha):
-                _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha)
+                if release_in_place:
+                    _merge_release_into_fork_branch(git_cmd, target_sha)
+                else:
+                    _move_checkout_to(git_cmd, branch, merge_ref, target_sha, pre_pull_sha)
             _refuse_unselected_head(git_cmd, target_sha, pre_pull_sha)  # before the marker goes
         except KeyboardInterrupt:
             raise  # Ctrl-C reached git too (same process group): the tree may be torn, keep the marker
@@ -1337,6 +1365,102 @@ class _CheckoutPlan:
     rollback_branch: str | None = None
     # The switch changed the running code with no new commits to count (commit_count == -1).
     switched_without_new_commits: bool = False
+    # A release target lands ON the current fork branch (merge), not detached off it.
+    # Decided by _release_lineage_guard; executed by _pull_updates (#fork-lineage).
+    release_in_place: bool = False
+
+
+def _fork_lineage_strategy() -> str:
+    """``updates.parked_branch_strategy`` (default ``switch``); read failure never blocks an update."""
+    try:
+        return str(_updates_config().get("parked_branch_strategy", "switch") or "switch")
+    except Exception:
+        return "switch"
+
+
+def _unique_commits_against(git_cmd, target_ref: str) -> int:
+    """Commits reachable from HEAD that ``target_ref`` lacks; 0 on any read failure."""
+    try:
+        result = _git_run(git_cmd, ["rev-list", "--count", f"{target_ref}..HEAD"])
+        return int((result.stdout or "0").strip() or "0") if result.returncode == 0 else 0
+    except Exception:
+        return 0
+
+
+def _release_lineage_guard(git_cmd, current_branch: str, target_ref: str) -> bool:
+    """Decide how a pinned release lands when the checkout is parked on a fork branch.
+
+    The proven landing for a release target is ``checkout --detach <release>``. On a named
+    branch carrying commits the release lacks, that silently orphans the lineage: the ref
+    keeps the commits while the RUNNING tree loses them (#fork-lineage). Returns True (the
+    release is merged INTO the branch) only when a named branch carries unique commits AND
+    ``updates.parked_branch_strategy`` says ``update_in_place``; every other case keeps the
+    historical detach — and the default case now names the commits that stay behind, so the
+    orphaning is never silent.
+    """
+    if not current_branch or current_branch == "HEAD":
+        return False
+    unique = _unique_commits_against(git_cmd, target_ref)
+    if unique <= 0:
+        return False
+    if _fork_lineage_strategy() == "update_in_place":
+        print(f"  ℹ Branch '{current_branch}' carries {unique} commit(s) the release lacks — "
+              "merging the release INTO the branch (fork lineage preserved, no detach).")
+        return True
+    print(f"  ⚠ Branch '{current_branch}' carries {unique} local commit(s) the release does NOT contain.")
+    print("    The release lands DETACHED as before: those commits are KEPT on the branch but are")
+    print("    not in the running tree afterwards. Set updates.parked_branch_strategy=update_in_place")
+    print("    to merge releases INTO the branch instead of detaching off it.")
+    return False
+
+
+def _plan_release_target(git_cmd, branch: str):
+    """Newest fetched release identity tag, else the branch's origin tip: (ref, label) or (None, '')."""
+    result = _git_run(git_cmd, ["for-each-ref", "--sort=-creatordate",
+                                "--format=%(refname:short)", "refs/tags"])
+    if result.returncode == 0:
+        from hermes_cli.update_channel import release_version
+        for tag in (result.stdout or "").splitlines():
+            if tag.strip() and release_version(tag.strip()):
+                return tag.strip(), f"release {tag.strip()}"
+    origin_ref = f"origin/{branch}"
+    if _git_run(git_cmd, ["rev-parse", "--verify", "--quiet", origin_ref]).returncode == 0:
+        return origin_ref, f"the fetched origin tip {origin_ref} (no release tag fetched yet)"
+    return None, ""
+
+
+def print_fork_lineage_plan() -> None:
+    """``hermes update --plan`` addendum: where a release update lands on THIS checkout.
+
+    Read-only and network-free — it counts against the newest release tag the checkout has
+    already fetched (or its fetched origin tip), so a checkout that never fetched tags says
+    so instead of inventing a number. Same verdict rules as ``_release_lineage_guard``.
+    """
+    try:
+        _, git_cmd, _ = _prepare_git_command(checkout_move=None)
+    except BaseException:  # SystemExit (not a git repo) or anything odd: plain git, or stay silent
+        git_cmd = ["git"]
+    current = _current_branch_name(git_cmd)
+    if not current or current == "HEAD":
+        return  # detached / unreadable: the historical detach is exactly what --plan already says
+    print("Fork lineage plan (how a pinned release update lands):")
+    print(f"  Branch: {current}")
+    strategy = _fork_lineage_strategy()
+    target, label = _plan_release_target(git_cmd, current)
+    if target is None:
+        print("  No release tag or fetched origin tip to compare against yet — run 'hermes update' once.")
+        return
+    unique = _unique_commits_against(git_cmd, target)
+    if unique <= 0:
+        print(f"  No local commits beyond {label}: a release detaches at its commit (unchanged).")
+    elif strategy == "update_in_place":
+        print(f"  {unique} commit(s) the release lacks. Strategy update_in_place: the release is MERGED")
+        print(f"  INTO '{current}' — lineage stays in the running tree; a merge conflict refuses the")
+        print("  update with branch, tip and tree untouched.")
+    else:
+        print(f"  {unique} commit(s) the release lacks. Default strategy: the release DETACHES at its")
+        print(f"  commit; those commits stay KEPT on '{current}' but leave the running tree.")
+        print("  Set updates.parked_branch_strategy=update_in_place to merge releases into the branch instead.")
 
 
 def _apply_parked_branch_guard(
@@ -1443,7 +1567,8 @@ def _prepare_checkout_for_update(
         return _CheckoutPlan(
             auto_stash_ref=auto_stash_ref, commit_count=0 if head_sha == target_ref else -1,
             in_place_update=True, parked_branch_switched=False,
-            prompt_for_restore=prompt_for_restore, switch_block_reason=None, upstream_checked=True)
+            prompt_for_restore=prompt_for_restore, switch_block_reason=None, upstream_checked=True,
+            release_in_place=_release_lineage_guard(git_cmd, current_branch, target_ref))
 
     # On shallow checkouts `rev-list --count` can report the entire remote ancestry. The
     # zero/nonzero gate is still sound; treat the shallow NUMBER as unknown and recover it
@@ -1986,7 +2111,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             rollback_branch=_plan.rollback_branch,
             sync_upstream=is_fork and branch == "main" and not release_sha, assume_yes=assume_yes,
             in_place_update=_plan.in_place_update, _windows_gateway_resume=_windows_gateway_resume,
-            expected_sha=completion_request.get("expected_sha"))
+            expected_sha=completion_request.get("expected_sha"), release_in_place=_plan.release_in_place)
         _apply_pulled_update(
             git_cmd, branch, movement_baseline, _plan,
             _windows_gateway_resume=_windows_gateway_resume, completion_request=completion_request)

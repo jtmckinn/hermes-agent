@@ -2082,6 +2082,10 @@ def _update_preflight_handled(args) -> bool:
         )
 
         print_update_plan(collect_runtime_inventory())
+        # Fork-lineage addendum: where a release lands on a checkout parked on a fork branch.
+        from hermes_cli.update_cmd import print_fork_lineage_plan
+
+        print_fork_lineage_plan()
         return True
 
     if getattr(args, "list_venv_holders", False):
