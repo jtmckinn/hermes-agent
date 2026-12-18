@@ -389,7 +389,8 @@ def _fire_cron_job_for_profile(profile: str, job_id: str, *, force: bool = False
                     detail=(
                         f"Cron provider '{getattr(provider, 'name', 'custom')}' "
                         "does not support atomic forced firing of paused jobs"))
-            return bool(provider.fire_due(job_id, adapters=None, loop=None, force=True))
+            return bool(provider.fire_due(job_id, adapters=None, loop=None, force=True,
+                                          caller="dashboard-run-now"))
         # Off-tick run-now: never stamp next_run_at as the occurrence (#104790); third-party
         # providers without the kwarg keep the legacy call.
         if provider_fire_due_accepts(provider, "manual"):

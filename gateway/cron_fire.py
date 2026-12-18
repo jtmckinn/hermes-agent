@@ -210,7 +210,13 @@ def _run_now(runner: Any, loop: Any, params: dict, profile: Optional[str], recei
             return _answer(409, error=f"Cron provider '{getattr(provider, 'name', 'custom')}' "
                                       "does not support atomic forced firing of paused jobs")
         # Off-tick: never stamp next_run_at as the occurrence (#104790).
-        claim = {"force": True} if force else {"manual": True} if provider_fire_due_accepts(provider, "manual") else {}
+        claim: dict[str, Any] = ({"force": True} if force
+                                 else {"manual": True} if provider_fire_due_accepts(provider, "manual")
+                                 else {})
+        if force and provider_fire_due_accepts(provider, "caller"):
+            # Names the surface in the force-reactivation audit line (t_c74cc527); only
+            # providers whose fire_due/claim_fire accept it get the kwarg.
+            claim["caller"] = "dashboard-run-now"
         run_kwargs = {"adapters": _delivery_adapters(runner, profile), "loop": loop}
         if not provider_supports_split_fire(provider):
             _run_detached(job_id, _ADMISSIONS.release, provider.fire_due, job_id, **claim, **run_kwargs)

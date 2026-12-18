@@ -26,6 +26,9 @@ from cron.jobs import (
     heartbeat_run_claim,
     get_due_jobs,
     save_job_output,
+    trigger_job,
+    is_job_runnable,
+    MANUAL_RUN_STATE_RESTORE_KEY,
     _hermes_now,
 )
 
@@ -2019,3 +2022,112 @@ class TestEnsureCronDirWidened:
         with pytest.raises(FileNotFoundError):
             jobs._ensure_cron_dir(scripts_dir)
         assert not deleted_home.exists()
+
+# =========================================================================
+# Fire-once-without-resume: a run-now borrows a paused/disabled job
+# =========================================================================
+
+class TestManualRunBorrowPauseSurvival:
+    """A run-now against a paused job borrows it for ONE execution (t_c74cc527).
+
+    The 2026-12-15 overnight cron shed was defeated by a single force fire: the
+    fire-claim force branch cleared pause markers silently (no log artifact ever
+    existed for the flip) and a deliberately paused job ticked all night.
+    Fire-once-without-resume: the run executes, then the job returns to its
+    prior state; only an explicit resume makes the re-activation permanent.
+    Every force re-activation now logs an audit line naming the caller.
+    """
+
+    def _recurring(self, name="borrow"):
+        return create_job(prompt="p", name=name, schedule="every 5m")
+
+    def test_run_now_on_paused_job_fires_once_and_repause(self, hermes_home, caplog):
+        import logging
+        job = self._recurring()
+        paused = pause_job(job["id"], reason="shed")
+        assert paused["enabled"] is False and paused["state"] == "paused"
+
+        with caplog.at_level(logging.INFO, logger="cron.jobs"):
+            triggered = trigger_job(job["id"], caller="dashboard-run-now")
+        # borrowed: runnable for this fire, snapshot stamped, audit line logged
+        assert triggered["enabled"] is True and triggered["state"] == "scheduled"
+        assert triggered["paused_at"] is None
+        assert "force-reactivated paused job" in caplog.text
+        assert "dashboard-run-now" in caplog.text
+        snapshot = triggered[MANUAL_RUN_STATE_RESTORE_KEY]
+        assert snapshot["restore_source"] == "paused"
+        assert snapshot["paused_reason"] == "shed"
+
+        # the borrowed run completes: prior state returns, snapshot consumed
+        with caplog.at_level(logging.INFO, logger="cron.jobs"):
+            assert mark_job_run(job["id"], success=True) is True
+        stored = next(j for j in load_jobs() if j["id"] == job["id"])
+        assert stored["enabled"] is False
+        assert stored["state"] == "paused"
+        assert stored["paused_reason"] == "shed"
+        assert MANUAL_RUN_STATE_RESTORE_KEY not in stored
+        assert "returned job" in caplog.text
+        # due scans keep respecting the pause afterwards
+        assert is_job_runnable(stored) is False
+
+    def test_run_now_on_enabled_job_leaves_no_snapshot(self, hermes_home, caplog):
+        import logging
+        job = self._recurring("plain")
+        with caplog.at_level(logging.INFO, logger="cron.jobs"):
+            triggered = trigger_job(job["id"])
+        assert MANUAL_RUN_STATE_RESTORE_KEY not in triggered
+        assert "force-reactivated" not in caplog.text
+        assert mark_job_run(job["id"], success=True) is True
+        stored = next(j for j in load_jobs() if j["id"] == job["id"])
+        assert stored["enabled"] is True and stored["state"] == "scheduled"
+
+    def test_explicit_resume_during_borrowed_run_wins(self, hermes_home):
+        job = self._recurring("resumewins")
+        pause_job(job["id"], reason="shed")
+        trigger_job(job["id"], caller="cli")
+        resumed = resume_job(job["id"])
+        assert resumed["enabled"] is True
+        # resume clears the borrowed-run snapshot (None is this module's clear value)
+        assert not resumed.get(MANUAL_RUN_STATE_RESTORE_KEY)
+        assert mark_job_run(job["id"], success=True) is True
+        stored = next(j for j in load_jobs() if j["id"] == job["id"])
+        assert stored["enabled"] is True and stored["state"] == "scheduled"
+
+    def test_pause_during_borrowed_run_is_current_intent(self, hermes_home):
+        job = self._recurring("repause")
+        pause_job(job["id"], reason="first")
+        trigger_job(job["id"], caller="cli")
+        pause_job(job["id"], reason="second")  # pause issued mid-run
+        assert mark_job_run(job["id"], success=True) is True
+        stored = next(j for j in load_jobs() if j["id"] == job["id"])
+        assert stored["enabled"] is False and stored["state"] == "paused"
+        assert stored["paused_reason"] == "second"
+
+    def test_disabled_job_run_now_restores_disabled(self, hermes_home):
+        job = self._recurring("off")
+        update_job(job["id"], {"enabled": False})
+        triggered = trigger_job(job["id"], caller="cli")
+        assert triggered["enabled"] is True
+        assert triggered[MANUAL_RUN_STATE_RESTORE_KEY]["restore_source"] == "disabled"
+        assert mark_job_run(job["id"], success=True) is True
+        stored = next(j for j in load_jobs() if j["id"] == job["id"])
+        assert stored["enabled"] is False
+
+    def test_forced_fire_claim_logs_and_snapshots(self, hermes_home, caplog):
+        """The external claim path (fire_due(force=True)) gets the same audit line
+        and the same fire-once semantics at completion."""
+        import logging
+        job = self._recurring("claimforce")
+        pause_job(job["id"], reason="shed")
+        with caplog.at_level(logging.INFO, logger="cron.jobs"):
+            won = claim_job_for_fire(job["id"], force=True, manual=True, return_job=True,
+                                     caller="dashboard-run-now")
+        assert isinstance(won, dict)
+        assert won["enabled"] is True
+        assert "force-reactivated" in caplog.text
+        assert "dashboard-run-now" in caplog.text
+        assert won[MANUAL_RUN_STATE_RESTORE_KEY]["restore_source"] == "paused"
+        assert mark_job_run(job["id"], success=True,
+                            expected_fire_owner=won["fire_claim"]["by"]) is True
+        stored = next(j for j in load_jobs() if j["id"] == job["id"])
+        assert stored["enabled"] is False and stored["state"] == "paused"

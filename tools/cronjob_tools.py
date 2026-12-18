@@ -203,7 +203,7 @@ def _hand_off_primary_routed_run(job: dict[str, Any], extra_prompt: Optional[str
                 f"This job delivers to {', '.join(sorted(routed))} through the primary "
                 f"gateway's profile route, which has no standalone sender. {cause}"),
         })
-    updated = trigger_job(job["id"], extra_prompt=extra_prompt)
+    updated = trigger_job(job["id"], extra_prompt=extra_prompt, caller="cron-tool-run")
     _notify_provider_jobs_changed_safe()
     if updated is None:
         return tool_error(f"Job '{job['id']}' not found.", success=False)

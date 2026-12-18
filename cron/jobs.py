@@ -116,6 +116,11 @@ ONESHOT_GRACE_SECONDS = 120
 # Set by ``pause_job(skip_missed=True)`` (a transfer's paused copy), cleared when the job runs
 # again: its first resume starts at the next future occurrence, never an overdue one.
 SKIP_MISSED_ON_RESUME = "skip_missed_on_resume"
+# Snapshot of the paused/disabled state a run-now borrows a non-runnable job
+# from; applied back by mark_job_run when that one run completes
+# (fire-once-without-resume). Distinct from extra_fire.RESTORE_KEY, which
+# carries the overwritten pending next_run_at slot.
+MANUAL_RUN_STATE_RESTORE_KEY = "manual_run_state_restore_at"
 # When that first resume happened: the stale-error re-arm counts from it, so an old failed run on
 # the other computer does not fire the copy before its next scheduled time.
 SKIP_MISSED_RESUMED_AT = "skip_missed_resumed_at"
@@ -1658,8 +1663,44 @@ def _complete_job_record(job: dict[str, Any]) -> None:
     job.update(enabled=False, state="completed", next_run_at=None)
 
 
+def _manual_run_restore_snapshot(job: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """The paused/disabled snapshot a run-now borrows a non-runnable record from, or
+    ``None`` when the record is already runnable. ``mark_job_run`` applies this back
+    when the borrowed run finishes (fire-once-without-resume, t_c74cc527); an explicit
+    resume clears the snapshot so the resume wins."""
+    restore_source = None
+    if _has_pause_marker(job) or _coerce_job_text(job.get("state")) == "paused":
+        restore_source = "paused"
+    elif job.get("enabled") is False:
+        restore_source = "disabled"
+    if restore_source is None:
+        return None
+    snapshot: dict[str, Any] = {
+        "enabled": bool(job.get("enabled", True)),
+        "state": _coerce_job_text(job.get("state")) or "paused",
+        "restore_source": restore_source,
+    }
+    paused_at = _coerce_job_text(job.get("paused_at"))
+    if paused_at is not None:
+        snapshot["paused_at"] = paused_at
+    paused_reason = _coerce_job_text(job.get("paused_reason"))
+    if paused_reason is not None:
+        snapshot["paused_reason"] = paused_reason
+    return snapshot
+
+
 def _activate_job_record(job: dict[str, Any]) -> None:
-    """Clear pause markers in place so *job* is runnable again."""
+    """Clear pause markers in place so *job* is runnable again.
+
+    Also stamps a manual-run state snapshot (see
+    :func:`_manual_run_restore_snapshot`) so a forced run-now against a
+    paused/disabled job returns it to that state when the run completes
+    instead of silently resuming it forever (t_c74cc527).
+    """
+    if not job.get(MANUAL_RUN_STATE_RESTORE_KEY):
+        snapshot = _manual_run_restore_snapshot(job)
+        if snapshot is not None:
+            job[MANUAL_RUN_STATE_RESTORE_KEY] = snapshot
     job.update(enabled=True, state="scheduled", paused_at=None, paused_reason=None)
     job.pop(SKIP_MISSED_ON_RESUME, None)
 
@@ -2166,6 +2207,9 @@ def pause_job(job_id: str, reason: Optional[str] = None, *,
         "state": "paused",
         "paused_at": _hermes_now().isoformat(),
         "paused_reason": reason,
+        # A fresh pause is current intent; any borrowed-run snapshot from a run still
+        # in flight is stale and must not fight this pause at completion.
+        MANUAL_RUN_STATE_RESTORE_KEY: None,
         **({SKIP_MISSED_ON_RESUME: True} if skip_missed else {}),
     })
 
@@ -2211,14 +2255,19 @@ def resume_job(job_id: str) -> Optional[dict[str, Any]]:
         "paused_at": None,
         "paused_reason": None,
         "next_run_at": next_run_at,
+        # An explicit resume is permanent intent: drop any borrowed-run snapshot so a
+        # run-now that is still in flight cannot re-pause the job at completion.
+        MANUAL_RUN_STATE_RESTORE_KEY: None,
         **({SKIP_MISSED_ON_RESUME: None, SKIP_MISSED_RESUMED_AT: _hermes_now().isoformat()}
            if skip_missed else {}),
     })
 
 
-def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dict[str, Any]]:
+def trigger_job(job_id: str, extra_prompt: Optional[str] = None, *,
+                caller: Optional[str] = None) -> Optional[dict[str, Any]]:
     """Schedule a job for the next tick (ID or name). ``extra_prompt`` is stamped as
-    ``manual_run_prompt`` for that single fire only; ``mark_job_run`` clears it."""
+    ``manual_run_prompt`` for that single fire only; ``mark_job_run`` clears it.
+    ``caller`` names the surface requesting the run in the force-reactivation audit line."""
     job = resolve_job_ref(job_id)
     if not job:
         return None
@@ -2229,6 +2278,17 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dic
             f"Create a new occurrence with 'hermes cron resume {name} "
             "--run-now' or '--at <ISO-8601>'.")
     manual_run_at = _hermes_now().isoformat()
+    # Fire-once-without-resume (t_c74cc527): a run-now against a paused/disabled job
+    # borrows it for this single execution. The activation still has to happen (the
+    # tick only claims runnable jobs), but the snapshot makes mark_job_run return
+    # the job to its prior state when this run completes instead of silently
+    # resuming it forever. An explicit resume during the run clears the snapshot.
+    snapshot = _manual_run_restore_snapshot(job)
+    if snapshot is not None:
+        logger.info("cron run-now: force-reactivated %s job '%s' (%s) by %s; prior state returns "
+                    "when the run completes (resume to make it permanent)",
+                    snapshot["restore_source"], job.get("name", job["id"]), job["id"],
+                    _coerce_job_text(caller) or "unlabeled")
     return update_job(job["id"], {
         "enabled": True,
         "state": "scheduled",
@@ -2240,6 +2300,7 @@ def trigger_job(job_id: str, extra_prompt: Optional[str] = None) -> Optional[dic
         "manual_run_at": manual_run_at, extra_fire.RESTORE_KEY: extra_fire.restore_target(job),
         "manual_run_prompt": (extra_prompt or None),
         **({SKIP_MISSED_ON_RESUME: None} if job.get(SKIP_MISSED_ON_RESUME) else {}),
+        **({MANUAL_RUN_STATE_RESTORE_KEY: snapshot} if snapshot is not None else {}),
     })
 
 
@@ -2552,6 +2613,22 @@ def mark_job_run(
             quota_hold.plan_hold(job, quota_hold_seconds, recover_consumed_fire=recover_consumed_fire)
         else:
             quota_hold.clear_state(job)
+        # Fire-once-without-resume (t_c74cc527): when a run-now borrowed a paused or
+        # disabled job, the borrow ends with this run -- the prior state returns. An
+        # explicit resume during the run clears the snapshot (see resume_job) so the
+        # resume wins; a pause issued during the run carries its own marker and also
+        # outranks this (now stale) snapshot. A terminal completion (one-shot repeat
+        # exhausted) outranks it too: retirement is the record's real terminal state.
+        state_snapshot = job.pop(MANUAL_RUN_STATE_RESTORE_KEY, None)
+        if (isinstance(state_snapshot, dict) and not is_terminal_job(job)
+                and not _has_pause_marker(job)):
+            for _key in ("enabled", "state", "paused_at", "paused_reason"):
+                if _key in state_snapshot:
+                    job[_key] = state_snapshot[_key]
+            logger.info(
+                "cron: returned job '%s' (%s) to its %s state after the borrowed manual run "
+                "(resume to keep it running)", job.get("name", job_id), job_id,
+                state_snapshot.get("restore_source") or "prior")
         # A run rewrites all jobs, including legacy failure stamps on idle siblings.
         for stored_job in jobs:
             jobs_error_text.scrub_retained_stamps(stored_job)
@@ -2732,8 +2809,10 @@ def claim_job_for_fire(
     """Atomically claim a job for one external 'fire' (multi-machine at-most-once); True iff THIS
     caller won (``CronScheduler.fire_due``: exactly one of N replicas runs a job). Under the
     fence + file lock: reject missing/terminal/paused jobs unless ``force`` (explicit manual
-    fire, which also resumes the job atomically; external callbacks must leave it false so a
-    stale callback cannot resurrect a paused job). ``manual`` = off-tick run-now without the
+    fire, which borrows the job atomically for this one run: the prior paused/disabled state is
+    snapshotted and returns when the run completes -- fire-once-without-resume, t_c74cc527;
+    external callbacks must leave it false so a stale callback cannot resurrect a paused job).
+    ``manual`` = off-tick run-now without the
     resume: no occurrence stamp, so the still-pending ``next_run_at`` slot is not skipped. Lose if a claim younger than
     ``claim_ttl_seconds`` exists (the TTL lets another fire reclaim after a crash; mark_job_run
     clears the claim). Otherwise stamp ``fire_claim`` and, for recurring jobs, advance
@@ -2783,15 +2862,15 @@ def claim_job_for_fire(
                     job["next_run_at"] = nxt
                     save_jobs(jobs)
             return False
-        reactivated_from = None
+        reactivated = None
         if force:
-            # Force reactivation clears a user pause; capture the pre-claim state so the flip
-            # leaves an artifact (see FORCE POLICY above — a silent resume made the 2026-12-15
-            # specimen unattributable from logs).
-            if (not bool(job.get("enabled", True)) or job.get("state") == "paused"
-                    or job.get("paused_at") is not None):
-                reactivated_from = (bool(job.get("enabled", True)), job.get("state"),
-                                    job.get("paused_at"), job.get("paused_reason"))
+            # Fire-once-without-resume (t_c74cc527) + FORCE POLICY audit (b4646f835b):
+            # activating a paused/disabled job here is a borrow for this single run --
+            # _manual_run_restore_snapshot captures the pre-claim state, _activate_job_record
+            # stamps it on the record, and mark_job_run applies it back at completion. The
+            # post-save audit line names the caller and the exact state cleared (2026-12-15
+            # specimen: a silent resume left the flip unattributable from any log).
+            reactivated = _manual_run_restore_snapshot(job)
             _activate_job_record(job)
         # Per-acquisition token: a process may legitimately reclaim its own stale lease, and the
         # previous runner must not heartbeat the new claim merely because hostname + PID match.
@@ -2806,13 +2885,15 @@ def claim_job_for_fire(
             if nxt:
                 job["next_run_at"] = nxt
         save_jobs(jobs)
-        if reactivated_from is not None:
+        if reactivated is not None:
             logger.info(
                 "claim force-reactivated paused job %s by %s "
-                "(was enabled=%s state=%s paused_at=%s paused_reason=%s)",
+                "(was enabled=%s state=%s paused_at=%s paused_reason=%s restore_source=%s); "
+                "the prior state returns when this run completes (resume to make it permanent)",
                 job_id, caller or "unlabeled",
-                reactivated_from[0], reactivated_from[1],
-                reactivated_from[2], reactivated_from[3],
+                reactivated["enabled"], reactivated["state"],
+                reactivated.get("paused_at"), reactivated.get("paused_reason"),
+                reactivated["restore_source"],
             )
         return dict(copy.deepcopy(job), _scheduled_instant=instant) if return_job else True
 
