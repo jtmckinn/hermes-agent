@@ -27,6 +27,11 @@ from run_agent import AIAgent
 
 from agent.turn_preflight import PreflightGateVerdict, run_preflight_compression
 
+# A payload big enough to be unmistakably "the un-summarised body" if it reaches the
+# provider, and small enough to stay inside the fixture's 262k-token window.
+_LARGE_MARK = "WALRUS-PART-9C41"
+_LARGE_PART = _LARGE_MARK + " " + ("filler text for a large history part " * 900)
+
 
 @pytest.fixture(autouse=True)
 def _no_compression_sleep(monkeypatch):
@@ -114,14 +119,14 @@ def _verdict(agent):
     )
 
 
-def _run_gate(agent, v, *, pressure=96_370):
+def _run_gate(agent, v, *, pressure=96_370, provider_overflow_preflight=False):
     with patch("agent.turn_preflight.ensure_compression_feasibility_checked"):
         return run_preflight_compression(
             agent,
             v,
             compressor=agent.context_compressor,
             request_pressure_tokens=pressure,
-            provider_overflow_preflight=False,
+            provider_overflow_preflight=provider_overflow_preflight,
             defer_preflight=lambda _tokens: False,
             moa_prepared_request=None,
             system_message="sys",
@@ -131,6 +136,14 @@ def _run_gate(agent, v, *, pressure=96_370):
         )
 
 
+def _primed_verdict(agent):
+    """Verdict plus the harness state the loop would have set before the gate."""
+    v = _verdict(agent)
+    agent._api_call_count = v.api_call_count
+    agent.iteration_budget.consume()  # the provisional iteration the gate may refund
+    return v
+
+
 def test_gate_timeout_with_request_inside_window_falls_through():
     """Incident shape: 96,370 request tokens against a 262,144-token window."""
     agent = _make_agent()
@@ -138,7 +151,11 @@ def test_gate_timeout_with_request_inside_window_falls_through():
     calls: list[int] = []
     _stub_timed_out_compression(agent, calls)
 
-    v = _run_gate(agent, _verdict(agent))
+    v = _primed_verdict(agent)
+    _api_calls, _used = v.api_call_count, agent.iteration_budget.used
+    _pre_api_input = v.messages
+
+    v = _run_gate(agent, v)
 
     assert calls, "the gate should have attempted compression"
     # Summariser stalled, request fits → send it unchanged instead of ending the turn.
@@ -149,6 +166,16 @@ def test_gate_timeout_with_request_inside_window_falls_through():
     assert v.failed is False
     assert v._turn_exit_reason != "context_compression_timeout"
     assert v.final_response is None
+    # The request must reach the provider byte-identical: the timeout return preserves
+    # list identity, so nothing was rebuilt or dropped on the way out.
+    assert v.messages is _pre_api_input
+    # And the provisional iteration is NOT refunded — the provider call follows in this
+    # same iteration. Refunding would under-report _api_call_count, reuse the previous
+    # api_request_id, and hand the loop one free iteration per stall.
+    assert v.api_call_count == _api_calls
+    assert agent._api_call_count == _api_calls
+    assert agent.iteration_budget.used == _used
+    assert agent.iteration_budget.remaining == agent.iteration_budget.max_total - _used
 
 
 def test_gate_timeout_with_request_above_window_still_fails_closed():
@@ -158,13 +185,41 @@ def test_gate_timeout_with_request_above_window_still_fails_closed():
     calls: list[int] = []
     _stub_timed_out_compression(agent, calls)
 
-    v = _run_gate(agent, _verdict(agent))
+    v = _primed_verdict(agent)
+    _api_calls, _used = v.api_call_count, agent.iteration_budget.used
+
+    v = _run_gate(agent, v)
 
     assert calls
     assert v.action == "break"
     assert v.failed is True
     assert v._compression_timeout_exhausted is True
     assert v._turn_exit_reason == "context_compression_timeout"
+    # This pass never reaches the provider, so the provisional call/budget IS refunded.
+    assert v.api_call_count == _api_calls - 1
+    assert agent._api_call_count == _api_calls - 1
+    assert agent.iteration_budget.used == _used - 1
+
+
+def test_gate_timeout_forced_by_provider_overflow_fails_closed_even_if_estimate_fits():
+    """A provider 413 proved the request does not fit; the token estimate
+    undercounts by design (omits system/tools) and cannot authorise a resend."""
+    agent = _make_agent()
+    agent.context_compressor._resolved_context_length = 262_144
+    calls: list[int] = []
+    _stub_timed_out_compression(agent, calls)
+
+    v = _primed_verdict(agent)
+    _api_calls, _used = v.api_call_count, agent.iteration_budget.used
+
+    v = _run_gate(agent, v, provider_overflow_preflight=True)
+
+    assert calls
+    assert v.action == "break"
+    assert v.failed is True
+    assert v._turn_exit_reason == "context_compression_timeout"
+    assert v.api_call_count == _api_calls - 1
+    assert agent.iteration_budget.used == _used - 1
 
 
 def test_gate_timeout_with_unknown_window_still_fails_closed():
@@ -182,7 +237,8 @@ def test_gate_timeout_with_unknown_window_still_fails_closed():
 
 
 def test_turn_loop_sends_request_that_fits_after_gate_timeout():
-    """Consumer-level proof through ``run_conversation``: the provider is reached."""
+    """Consumer-level proof through ``run_conversation``: the provider is reached
+    with the un-reduced transcript — the large part is still in the sent request."""
     agent = _make_agent()
     agent.context_compressor._resolved_context_length = 262_144
     tool_call = SimpleNamespace(
@@ -207,7 +263,7 @@ def test_turn_loop_sends_request_that_fits_after_gate_timeout():
         result = agent.run_conversation(
             "continue",
             conversation_history=[
-                {"role": "user", "content": "old request"},
+                {"role": "user", "content": _LARGE_PART},
                 {"role": "assistant", "content": "old response"},
             ],
         )
@@ -219,3 +275,10 @@ def test_turn_loop_sends_request_that_fits_after_gate_timeout():
     )
     assert result.get("failed") is not True
     assert result.get("turn_exit_reason") != "context_compression_timeout"
+    # The incident was a *refusal to serve* a request that fits. Prove the second call
+    # actually carried the un-reduced body, not just that a call happened.
+    _sent = str(agent.client.chat.completions.create.call_args_list[-1].kwargs)
+    assert _LARGE_MARK in _sent, (
+        "the request that fits its window must be sent unchanged after the "
+        "compression timeout, not dropped or summarised away"
+    )

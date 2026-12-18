@@ -154,25 +154,34 @@ def run_preflight_compression(
             task_id=effective_task_id, trigger="pre_api",
         )
         if context_compression_timed_out(agent):
-            # Progress-aware timeout: the pass never reached the provider — refund the
-            # call/budget. Only a request the model cannot accept (above its window, or
-            # of unknown fit) ends the turn; a request that still fits is sent
-            # unchanged, exactly as ``_fail_closed_after_preflight_timeout`` sends it at
-            # the turn-start boundary (#113646, #114594). A stalled summariser is
-            # evidence about the summariser, not about whether this request fits:
-            # ending the turn here turned a degraded auxiliary route into a dead lane
-            # (host incident 2026-12-18 — 96,370 tokens against a 262,144 window, 25
-            # failed cron deliveries in 3 days). An over-window request still stops,
-            # because an overflow retry would only re-compress (#98722).
-            v.api_call_count = _refund_api_call(agent, v.api_call_count)
-            if request_exceeds_model_window(agent, request_pressure_tokens) is False:
+            # Progress-aware timeout: the request ends the turn ONLY when the model
+            # cannot accept it — above its window, of unknown fit, or already proven
+            # oversized by a provider 413 (``provider_overflow_preflight``, where the
+            # token estimate undercounts by design and cannot authorize a resend). A
+            # request that provably fits is sent unchanged, exactly as
+            # ``_fail_closed_after_preflight_timeout`` sends it at the turn-start
+            # boundary (#113646, #114594): a stalled summariser is evidence about the
+            # summariser, not about whether this request fits. Ending the turn here
+            # turned a degraded auxiliary route into a dead lane (host incident
+            # 2026-12-18 — 96,370 tokens against a 262,144 window, 25 failed cron
+            # deliveries in 3 days). An over-window request still stops, because an
+            # overflow retry would only re-compress (#98722).
+            if (
+                request_exceeds_model_window(agent, request_pressure_tokens) is False
+                and not provider_overflow_preflight
+            ):
                 logger.warning(
                     "Pre-API compression timed out but the request (~%s tokens) fits the "
                     "model window (%s); sending it uncompressed this turn",
                     f"{request_pressure_tokens:,}",
                     f"{int(_context_length):,}",
                 )
+                # No refund: the provider call follows in this same iteration, so the
+                # provisional call/budget is legitimately consumed. Refunding here would
+                # under-report ``_api_call_count``, reuse the previous ``api_request_id``
+                # and hand the loop one free iteration per stall.
                 return _done("fallthrough")
+            v.api_call_count = _refund_api_call(agent, v.api_call_count)
             v.final_response = _COMPRESSION_TIMEOUT_FINAL_RESPONSE
             v.failed = True
             v._compression_timeout_exhausted = True
