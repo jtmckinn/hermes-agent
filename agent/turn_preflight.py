@@ -17,7 +17,8 @@ from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import automatic_compaction_status_message
 from agent.conversation_compression import (
     PRE_API_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches, compression_blocked_transiently,
-    compression_skipped_due_to_lock, context_compression_timed_out, conversation_history_after_compression,
+    compression_skipped_due_to_lock, context_compression_timed_out,
+    conversation_history_after_compression, request_exceeds_model_window,
 )
 from agent.conversation_compression_feasibility import ensure_compression_feasibility_checked
 from agent.turn_context import _review_fork_first_request_pending
@@ -65,8 +66,10 @@ def run_preflight_compression(
     ``v.action``. A compression pass that never reaches the provider refunds the
     call/budget in every branch (skip, re-run, timeout) so ``api_call_count`` never
     over-reports; a lock/transient skip refunds the attempt and leaves the progress
-    blocker unarmed. A forced provider-overflow preflight that any gate blocks fails
-    closed (llama.cpp may silently truncate)."""
+    blocker unarmed. A compression timeout ends the turn only when the request cannot
+    fit its model window (or the window is unknown) — a request that fits is sent
+    uncompressed, as at the turn-start boundary. A forced provider-overflow preflight
+    that any gate blocks fails closed (llama.cpp may silently truncate)."""
     from agent.conversation_loop import (
         _COMPRESSION_TIMEOUT_FINAL_RESPONSE, _HANDOFF_SKIP_FINAL_RESPONSE,
         _compression_deferred_result, _maybe_grow_local_window, _provider_overflow_exhausted_result,
@@ -151,9 +154,25 @@ def run_preflight_compression(
             task_id=effective_task_id, trigger="pre_api",
         )
         if context_compression_timed_out(agent):
-            # Progress-aware timeout: never reached the provider — refund the
-            # call/budget and stop; an overflow retry would only re-compress.
+            # Progress-aware timeout: the pass never reached the provider — refund the
+            # call/budget. Only a request the model cannot accept (above its window, or
+            # of unknown fit) ends the turn; a request that still fits is sent
+            # unchanged, exactly as ``_fail_closed_after_preflight_timeout`` sends it at
+            # the turn-start boundary (#113646, #114594). A stalled summariser is
+            # evidence about the summariser, not about whether this request fits:
+            # ending the turn here turned a degraded auxiliary route into a dead lane
+            # (host incident 2026-12-18 — 96,370 tokens against a 262,144 window, 25
+            # failed cron deliveries in 3 days). An over-window request still stops,
+            # because an overflow retry would only re-compress (#98722).
             v.api_call_count = _refund_api_call(agent, v.api_call_count)
+            if request_exceeds_model_window(agent, request_pressure_tokens) is False:
+                logger.warning(
+                    "Pre-API compression timed out but the request (~%s tokens) fits the "
+                    "model window (%s); sending it uncompressed this turn",
+                    f"{request_pressure_tokens:,}",
+                    f"{int(_context_length):,}",
+                )
+                return _done("fallthrough")
             v.final_response = _COMPRESSION_TIMEOUT_FINAL_RESPONSE
             v.failed = True
             v._compression_timeout_exhausted = True
