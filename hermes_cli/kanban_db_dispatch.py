@@ -326,6 +326,13 @@ class DispatchResult:
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
     a failure — a long quota window must never trip the circuit breaker."""
+    harness_interrupted: list[str] = field(default_factory=list)
+    """Task ids whose bound workers were killed by a gateway drain/restart
+    (owner ``worker_lost`` with ``draining: true``, or the client's
+    ``Gateway draining`` refusal trailer) and were released to ``ready``
+    WITHOUT counting a failure — a harness maintenance stop must never spend a
+    card's payload failure budget (2026-12-17: one raw gateway stop gave_up 5
+    cards at limit 1)."""
     skipped_locked: bool = False
     """True when another process held the board's dispatch lock: this tick did
     no DB writes; the lock holder is making progress on the same board."""
@@ -377,6 +384,9 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             counts[reason] = counts.get(reason, 0) + 1
         if res.rate_limited:
             counts["rate_limited"] = counts.get("rate_limited", 0) + len(res.rate_limited)
+        if res.harness_interrupted:
+            counts["harness_interrupted"] = counts.get(
+                "harness_interrupted", 0) + len(res.harness_interrupted)
         if res.skipped_locked:
             counts["skipped_locked"] = counts.get("skipped_locked", 0) + 1
         for _task_id, lane_name, current in res.skipped_per_profile_capped:
@@ -1393,6 +1403,15 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    harness_interrupted: bool = False
+    """The worker died because the HARNESS interrupted it — its bound gateway was
+    draining/restarting (systemd stop, update handoff, owner death) while the
+    payload was still valid. Booked like ``rate_limited``: requeued with the
+    failure budget untouched, so a maintenance restart can never spend a card's
+    retries into ``gave_up`` (2026-12-17 22:17: one raw gateway stop killed 8
+    bound workers and tripped 5 cards at limit 1). Set by the reclaim loop from
+    the owner's ``worker_lost`` drain record or the worker's refusal trailer —
+    never from a payload-level class, and payload classes win when both appear."""
 
     @property
     def run_outcome(self) -> str:
@@ -1402,6 +1421,8 @@ class _DeadWorker:
             return "rate_limited"
         if self.content_policy_blocked:
             return "content_policy_blocked"
+        if self.harness_interrupted:
+            return "harness_interrupted"
         return "crashed"
 
 
@@ -1516,6 +1537,9 @@ class _CrashSweep:
 
     crashed: list[str] = field(default_factory=list)
     rate_limited: list[str] = field(default_factory=list)
+    # Drain-killed workers: harness interruptions, booked like rate_limited —
+    # requeued with the failure budget untouched.
+    harness_interrupted: list[str] = field(default_factory=list)
     # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
     # ``_record_task_failure`` (needs its own write_txn).
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
@@ -1709,6 +1733,37 @@ def _orphan_spawn_gate(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     return None
 
 
+def _gateway_drain_kill(dead: _DeadWorker) -> bool:
+    """True when this dead worker was killed by a gateway drain/restart, not by its payload.
+
+    Two producer-side evidences qualify, both written by components that *know*
+    they are draining (no guessing from generic exit codes — EOFError and 130 are
+    ambiguous on their own):
+
+    1. The owner's own ``worker_lost`` event carrying ``draining: true`` —
+       recorded by ``gateway/session_kanban.record_worker_loss`` when the runner
+       was draining at the moment it lost the worker (the EOFError class: the
+       stdio link died under the drain).
+    2. The worker client's refusal trailer — ``Kanban owner refused: ...
+       Gateway draining: not_ready`` on stderr (the silent-owner class: the
+       admission handshake was refused mid-drain and the owner died before it
+       could record anything itself).
+
+    Anything else stays on the honest crash path; a false negative costs one
+    retry, a false positive must not be able to mask a real payload failure.
+    """
+    lost = dead.event_payload.get("worker_lost")
+    if isinstance(lost, dict) and lost.get("draining"):
+        return True
+    text = dead.error_text or ""
+    output = dead.event_payload.get("worker_output") or ""
+    haystack = f"{text}\n{output}"
+    return (
+        "Gateway draining" in haystack
+        and ("Kanban owner refused:" in haystack or "Kanban owner silent for" in haystack)
+    )
+
+
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
     """Release every host-local ``running`` task whose worker PID is dead."""
     sweep = _CrashSweep()
@@ -1744,6 +1799,16 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead)
+            # Harness-interruption class: the worker's bound gateway was draining
+            # (restart/stop/update handoff) when it died, with the payload still
+            # valid. Booked like rate_limited — requeued, failure budget untouched
+            # (2026-12-17 22:17: one raw gateway stop killed 8 bound workers and
+            # tripped 5 cards into gave_up at limit 1). Payload-level classes win
+            # when both appear; a non-drain death keeps the crash booking.
+            if not (dead.rate_limited or dead.terminal_provider
+                    or dead.content_policy_blocked) and _gateway_drain_kill(dead):
+                dead.harness_interrupted = True
+                dead.event_kind = "harness_interrupted"
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
@@ -1772,7 +1837,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if (dead.rate_limited or dead.protocol_violation
+                    or dead.harness_interrupted):
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
                 # for the board UI and the retry worker (``check_respawn_guard``
                 # judges a rate-limited run by its outcome, not this text); a
@@ -1784,6 +1850,11 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
+            elif dead.harness_interrupted:
+                # Booked like a quota wall: requeued above, failure budget
+                # untouched, breaker not charged. The run already carries the
+                # ``harness_interrupted`` outcome with the drain evidence.
+                sweep.harness_interrupted.append(row["id"])
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
@@ -1902,6 +1973,9 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     # requeues did NOT count a failure and are NOT crashes.
     detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
+    # Drain-killed workers: requeued WITHOUT counting a failure (harness-side
+    # interruption, not a payload outcome). Neither crashed nor rate_limited.
+    detect_crashed_workers._last_harness_interrupted = sweep.harness_interrupted  # type: ignore[attr-defined]
     # Fired only now, after the reclaim txn AND breaker accounting have
     # committed, so subscribers always observe fully durable board state.
     if sweep.exited_hook_payloads and _kb._kanban_observer_consumed("on_kanban_worker_exited"):
@@ -3279,6 +3353,9 @@ def _run_reclaim_phase(
     # went back to ``ready`` and the respawn guard defers them until quota clears.
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
+    result.harness_interrupted.extend(
+        getattr(detect_crashed_workers, "_last_harness_interrupted", [])
+    )
     result.timed_out = enforce_max_runtime(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 

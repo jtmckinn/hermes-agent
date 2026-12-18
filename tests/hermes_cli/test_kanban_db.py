@@ -384,6 +384,154 @@ def test_rate_limit_exit_requeues_without_counting_failure(
         assert "crashed" not in outcomes
 
 
+def test_gateway_drain_worker_loss_requeues_without_counting_failure(kanban_home, monkeypatch):
+    """A gateway drain that kills a bound worker (owner-recorded ``worker_lost`` with
+    ``draining`` set — the EOFError class of 2026-12-17 22:20) is a HARNESS interruption:
+    the card returns to ``ready`` with ``consecutive_failures`` untouched and the run books
+    as ``harness_interrupted``. The breaker must never charge a card for a gateway restart
+    that killed its worker mid-flight."""
+    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="drained eof", assignee="a")
+        claimed = kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        pid = 73001
+        conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
+        # The owner's own loss record, written while its runner was draining: the
+        # drain flag is the producer's structured evidence, not a text guess.
+        _kb._append_event(
+            conn, tid, "worker_lost",
+            {"reason": "EOFError", "pid": pid, "bound": True, "draining": True},
+            run_id=claimed.current_run_id,
+        )
+        conn.commit()
+        _kbd._record_worker_exit(pid, _exited_status(1))
+
+        crashed = kbd.detect_crashed_workers(conn)
+        assert tid not in crashed
+        assert tid in getattr(_kbd.detect_crashed_workers, "_last_harness_interrupted", []), (
+            "drain-killed workers must be reported as harness interruptions"
+        )
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0, (
+            "a gateway drain must not charge the card's failure budget"
+        )
+
+        runs = conn.execute(
+            "SELECT outcome, metadata FROM task_runs WHERE task_id=?", (tid,),
+        ).fetchall()
+        outcomes = [r["outcome"] for r in runs]
+        assert "harness_interrupted" in outcomes
+        assert "crashed" not in outcomes
+        # The interruption is RECORDED, not silently swallowed: the run metadata
+        # carries the owner's drain evidence.
+        drained = [
+            r for r in runs
+            if json.loads(r["metadata"] or "{}").get("worker_lost", {}).get("draining")
+        ]
+        assert drained, "the drain evidence must survive into the run metadata"
+        gave_up = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='gave_up'", (tid,),
+        ).fetchone()
+        assert gave_up is None
+
+
+def test_gateway_drain_silent_owner_trailer_requeues_without_counting_failure(
+    kanban_home, monkeypatch,
+):
+    """The silent-owner class of 2026-12-17 22:17: the worker client's refusal trailer
+    (``Kanban owner refused: ... Gateway draining: not_ready``, exit 130) is enough to
+    classify the death as a harness interruption even with no owner-recorded ``worker_lost``
+    event — the owner died alongside the worker and recorded nothing."""
+    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="drained silent owner", assignee="a")
+        kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        pid = 73002
+        conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
+        conn.commit()
+
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(
+        "Kanban owner refused: Kanban owner silent for 188s: Gateway draining: not_ready\n",
+        encoding="utf-8",
+    )
+
+    with kbc.connect() as conn:
+        _kbd._record_worker_exit(pid, _exited_status(130))
+
+        crashed = kbd.detect_crashed_workers(conn)
+        assert tid not in crashed
+        assert tid in getattr(_kbd.detect_crashed_workers, "_last_harness_interrupted", [])
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"
+        assert task.consecutive_failures == 0
+
+        outcomes = [
+            r["outcome"] for r in conn.execute(
+                "SELECT outcome FROM task_runs WHERE task_id=?", (tid,),
+            ).fetchall()
+        ]
+        assert "harness_interrupted" in outcomes
+        assert "crashed" not in outcomes
+
+
+def test_worker_loss_without_drain_evidence_still_counts_failure(kanban_home, monkeypatch):
+    """Negative control: a bound worker lost for any OTHER reason keeps the honest
+    crash booking — the drain carve-out must not silently absorb real payload failures."""
+    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="plain crash", assignee="a")
+        claimed = kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        pid = 73003
+        conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (pid, tid))
+        _kb._append_event(
+            conn, tid, "worker_lost",
+            {"reason": "EOFError", "pid": pid, "bound": True},
+            run_id=claimed.current_run_id,
+        )
+        conn.commit()
+        _kbd._record_worker_exit(pid, _exited_status(1))
+
+        crashed = kbd.detect_crashed_workers(conn)
+        assert tid in crashed
+
+        task = kb.get_task(conn, tid)
+        assert task.status == "ready"  # below the failure limit: requeued once
+        assert task.consecutive_failures == 1, (
+            "a non-drain loss must charge the failure budget exactly once"
+        )
+
+        outcomes = [
+            r["outcome"] for r in conn.execute(
+                "SELECT outcome FROM task_runs WHERE task_id=?", (tid,),
+            ).fetchall()
+        ]
+        assert "crashed" in outcomes
+        assert "harness_interrupted" not in outcomes
+
+
 @pytest.mark.parametrize("lane", ["ready", "review"])
 def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_home, monkeypatch, lane):
     """A worker that exits ``KANBAN_TERMINAL_PROVIDER_EXIT_CODE`` (credential revoked, model
