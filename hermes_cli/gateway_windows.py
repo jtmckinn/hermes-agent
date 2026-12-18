@@ -1725,10 +1725,41 @@ def _probe_exit_diag(diag_path: Path) -> None:
         if not last_event:
             _probe(6, False, f"exit-diag log empty: {diag_path}")
             return
+        # A gateway.state_db_integrity record is a FORENSIC record, not a fault.
+        # Its verdict is the state_db_integrity FIELD ("ok"/"absent" => PASS;
+        # "check-failed:"/"skipped:"/b-tree complaint => FAIL), never the record's
+        # presence. The deferred scan runs on every boot classified
+        # previous_unclean_exit, and the scan record is appended after
+        # gateway.start — so a presence-based predicate fails on every fresh
+        # boot by construction. Never expect the verdict in gateway.log: the
+        # gateway logs nothing there on a successful scan.
+        rec: dict = {}
+        verdict = ""
+        for line in reversed(tail):
+            if "gateway.state_db_integrity" not in line:
+                continue
+            try:
+                rec = json.loads(line)
+                verdict = str(rec.get("state_db_integrity", ""))
+            except Exception:
+                rec = {}
+                verdict = f"unparseable-record:{line[:120]}"
+            break
+        if verdict:
+            healthy = verdict in ("ok", "absent")
+            _probe(
+                6,
+                healthy,
+                f"state_db_integrity verdict={verdict!r} "
+                f"pid={rec.get('prior_pid', rec.get('pid', '?'))} ts={rec.get('ts', '?')}",
+            )
+            return
+        # No integrity record in the tail: the scan is still pending on an
+        # unclean-exit boot, or never ran on a clean-exit boot. Absent => PASS.
         try:
             event = json.loads(last_event)
             tag = event.get("tag", "?")
-            _probe(6, tag in ("gateway.start",), f"Last lifecycle event: tag={tag} pid={event.get('pid', '?')} ts={event.get('ts', '?')}")
+            _probe(6, True, f"No state_db_integrity record in tail (absent => PASS); last lifecycle event: tag={tag} pid={event.get('pid', '?')} ts={event.get('ts', '?')}")
         except Exception:
             _probe(6, False, f"Last lifecycle line not JSON: {last_event[:120]}")
     except Exception as exc:
