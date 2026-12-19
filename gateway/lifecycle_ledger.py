@@ -287,7 +287,7 @@ def detect_unclean_exit(home: Optional[Path] = None) -> Optional[dict[str, Any]]
 
 
 def _unclean_exit_evidence(sentinel: Optional[dict[str, Any]], home: Optional[Path]) -> Optional[dict[str, Any]]:
-    if not sentinel or sentinel.get("phase") != "running":
+    if not sentinel or sentinel.get("phase") not in ("running", "draining"):
         return None
     from process_identity import persistent_record_pidns_checkable
     if not persistent_record_pidns_checkable(sentinel.get("pidns")):
@@ -322,6 +322,12 @@ def _unclean_exit_evidence(sentinel: Optional[dict[str, Any]], home: Optional[Pa
             evidence["oom_kill_seen"], evidence["oom_kill_scope"] = True, scope
     except Exception:
         logger.debug("OOM-kill enrichment failed", exc_info=True)
+    if sentinel.get("phase") == "draining":
+        # Teardown began but no exit stamp was ever written: a supervisor stop whose drain
+        # outlived the stop-timeout and was killed.  Planned stop, not an unclassified crash.
+        evidence["planned_stop"] = True
+        evidence["drain_reason"] = sentinel.get("drain_reason")
+        evidence["draining_at"] = sentinel.get("draining_at")
     return evidence
 
 
@@ -392,7 +398,23 @@ def _report_unclean_exit(evidence: dict[str, Any], home: Optional[Path], *, defe
                 "missing until it is repaired. Run `hermes doctor`.",
                 verdict,
             )
-    _append_exit_diag({"ts": _now_iso(), "tag": "gateway.previous_unclean_exit", "pid": os.getpid(), **evidence}, home)
+    planned = bool(evidence.get("planned_stop"))
+    _append_exit_diag(
+        {"ts": _now_iso(),
+         "tag": "gateway.previous_planned_stop" if planned else "gateway.previous_unclean_exit",
+         "pid": os.getpid(), **evidence},
+        home,
+    )
+    if planned:
+        logger.info(
+            "Previous gateway life (pid=%s, started_at=%s) ended as a PLANNED stop whose drain "
+            "overran the supervisor's stop-timeout and was killed (drain_reason=%s draining_at=%s) "
+            "— classified planned, not a crash. last_heartbeat_at=%s",
+            evidence.get("prior_pid"), evidence.get("prior_started_at"),
+            evidence.get("drain_reason"), evidence.get("draining_at"),
+            evidence.get("last_heartbeat_at"),
+        )
+        return
     logger.warning(
         "Previous gateway life (pid=%s, started_at=%s) exited UNCLEANLY (no exit path ran — SIGKILL / OOM / "
         "VM death, or a process kill issued by the agent or one of its descendants, e.g. a pkill/taskkill of "
@@ -462,7 +484,10 @@ def record_startup(home: Optional[Path] = None, *, defer_integrity_check: bool =
         # machine-readable copy (/api/status reads it to report an OOM restart).
         # Scoped to this life — the next clean exit or boot rewrites the sentinel.
         if evidence is not None:
-            claim["prior_unclean_exit"] = True
+            if evidence.get("planned_stop"):
+                claim["prior_planned_stop"] = True
+            else:
+                claim["prior_unclean_exit"] = True
             if evidence.get("suspected_oom"):
                 claim["prior_suspected_oom"] = True
             if evidence.get("oom_kill_seen"):
@@ -535,6 +560,30 @@ def run_deferred_integrity_check(
         return "check-failed: deferred scan raised"
 
 
+def mark_draining(reason: str = "stop", home: Optional[Path] = None) -> None:
+    """Stamp the current life's sentinel as ``phase=draining`` the moment teardown begins.
+
+    A supervisor stop (SIGTERM) whose drain outlives the supervisor's stop-timeout ends in
+    SIGKILL before any exit path runs; without this stamp the sentinel still says
+    ``running`` and the next boot files the planned stop under ``unclean``, costing the
+    operator a false crash investigation (gateway-restart-vs-kanban-card audit, 2026-12-18).
+    With it, the next boot classifies the life as ``planned_stop``.  Only rewrites a
+    sentinel provably owned by this process and still ``running``.  Idempotent, never raises.
+    """
+    try:
+        sentinel = _read_json(get_lifecycle_sentinel_path(home))
+        if (sentinel is None or sentinel.get("pid") != os.getpid()
+                or sentinel.get("phase") != "running"):
+            return
+        draining = dict(sentinel)
+        draining["phase"] = "draining"
+        draining["draining_at"] = _now_iso()
+        draining["drain_reason"] = reason
+        _write_sentinel(draining, home)
+    except Exception:
+        logger.debug("Failed to mark lifecycle sentinel draining", exc_info=True)
+
+
 def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdown", home: Optional[Path] = None,
                 *, host_memory_pressure: Optional[str] = None) -> None:
     """Mark the current life as cleanly exited.  Idempotent, never raises.  ``host_memory_pressure``
@@ -563,10 +612,11 @@ def mark_exited(exit_code: Optional[int] = None, reason: str = "graceful_shutdow
 
 
 def read_prior_exit_label(profile_home: Path) -> str:
-    """``clean``/``unclean``/``unknown`` for the profile's last gateway life; annotates
-    ``container-boot.log``.  ``running`` is unclean: the old PID namespace is gone at container boot."""
+    """``clean``/``unclean``/``planned_stop``/``unknown`` for the profile's last gateway life;
+    annotates ``container-boot.log``.  ``running`` is unclean: the old PID namespace is gone at
+    container boot.  ``draining`` is a supervisor stop whose drain overran — planned, not a crash."""
     try:
         phase = (_read_json(get_lifecycle_sentinel_path(profile_home)) or {}).get("phase")
-        return {"exited": "clean", "running": "unclean"}.get(phase, "unknown")
+        return {"exited": "clean", "running": "unclean", "draining": "planned_stop"}.get(phase, "unknown")
     except Exception:
         return "unknown"

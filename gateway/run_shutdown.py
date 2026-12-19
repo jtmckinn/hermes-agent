@@ -1728,6 +1728,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         self._running = False
         self._clear_plugin_message_injector()
         self._draining = True
+        # Stamp the sentinel before the first await: if this drain overruns the supervisor's
+        # stop-timeout and systemd SIGKILLs us, the next boot classifies the life as a
+        # planned stop rather than filing it UNCLEAN (gateway restart vs card-failure audit).
+        try:
+            from gateway import lifecycle_ledger as _lifecycle_ledger
+
+            _lifecycle_ledger.mark_draining("restart" if self._restart_requested else "stop")
+        except Exception:
+            logger.debug("Failed to stamp lifecycle sentinel as draining", exc_info=True)
         from gateway.run_runtime import drain_gateway_runtime
         await drain_gateway_runtime(self)
         self._mark_api_runs_shutdown_requested()

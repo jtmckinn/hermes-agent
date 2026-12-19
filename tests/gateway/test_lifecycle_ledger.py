@@ -19,6 +19,7 @@ import pytest
 from gateway.lifecycle_ledger import (
     detect_unclean_exit,
     get_lifecycle_sentinel_path,
+    mark_draining,
     mark_exited,
     read_prior_exit_label,
     record_startup,
@@ -381,3 +382,61 @@ def test_record_startup_ignores_a_watchdog_reason_without_an_exited_phase(tmp_pa
     record_startup(home=tmp_path)
     assert "prior_exit_reason" not in _read_sentinel(tmp_path)
     assert _exit_diag_records(tmp_path) == []
+
+
+# ---------------------------------------------------------------------------
+# Planned-stop / drain-overrun classification (gateway restart must not read as a crash)
+# ---------------------------------------------------------------------------
+
+
+def test_mark_draining_stamps_a_running_own_sentinel(tmp_path: Path) -> None:
+    _write_sentinel(tmp_path, {"phase": "running", "pid": os.getpid(), "start_time": 1000.0,
+                               "started_at": "2026-12-18T04:00:00+00:00"})
+    mark_draining("stop", home=tmp_path)
+    sentinel = _read_sentinel(tmp_path)
+    assert sentinel["phase"] == "draining"
+    assert sentinel["drain_reason"] == "stop"
+    assert sentinel["draining_at"]
+    assert sentinel["pid"] == os.getpid()  # identity fields preserved for the next boot's owner check
+
+
+def test_mark_draining_leaves_foreign_or_finished_sentinels_alone(tmp_path: Path) -> None:
+    _write_sentinel(tmp_path, {"phase": "running", "pid": _DEAD_PID, "start_time": 1000.0})
+    mark_draining("stop", home=tmp_path)
+    assert _read_sentinel(tmp_path)["phase"] == "running"  # not ours — a --replace takeover, etc.
+    _write_sentinel(tmp_path, {"phase": "exited", "pid": os.getpid(), "exit_code": 0})
+    mark_draining("stop", home=tmp_path)
+    assert _read_sentinel(tmp_path)["phase"] == "exited"
+
+
+def test_draining_sentinel_from_dead_pid_reads_as_planned_stop(tmp_path: Path) -> None:
+    # Drain began (SIGTERM from a supervisor stop), the drain outlived the supervisor's
+    # stop-timeout, systemd SIGKILLed the process.  That is a PLANNED stop whose drain
+    # overran, not an unclassified crash.
+    _write_sentinel(tmp_path, {"phase": "draining", "pid": _DEAD_PID, "start_time": 1000.0,
+                               "started_at": "2026-12-18T04:00:00+00:00",
+                               "draining_at": "2026-12-18T04:10:00+00:00", "drain_reason": "stop"})
+    evidence = detect_unclean_exit(home=tmp_path)
+    assert evidence is not None
+    assert evidence["planned_stop"] is True
+    assert evidence["drain_reason"] == "stop"
+    assert evidence["prior_pid"] == _DEAD_PID
+
+
+def test_record_startup_reports_a_drain_overrun_as_planned_not_unclean(tmp_path: Path) -> None:
+    _write_sentinel(tmp_path, {"phase": "draining", "pid": _DEAD_PID, "start_time": 1000.0,
+                               "started_at": "2026-12-18T04:00:00+00:00",
+                               "draining_at": "2026-12-18T04:10:00+00:00", "drain_reason": "restart"})
+    evidence = record_startup(home=tmp_path)
+    assert evidence is not None and evidence["planned_stop"] is True
+    sentinel = _read_sentinel(tmp_path)
+    assert sentinel["prior_planned_stop"] is True
+    assert "prior_unclean_exit" not in sentinel  # a supervisor stop must not spend crash signal
+    records = _exit_diag_records(tmp_path)
+    assert [r["tag"] for r in records] == ["gateway.previous_planned_stop"]
+    assert records[0]["drain_reason"] == "restart"
+
+
+def test_read_prior_exit_label_classifies_draining_as_planned(tmp_path: Path) -> None:
+    _write_sentinel(tmp_path, {"phase": "draining", "pid": _DEAD_PID, "drain_reason": "stop"})
+    assert read_prior_exit_label(tmp_path) == "planned_stop"
