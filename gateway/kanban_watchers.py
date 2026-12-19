@@ -383,7 +383,8 @@ class GatewayKanbanWatchersMixin:
                                 logger.info(
                                     "kanban dispatcher at capacity: %s — ready work is queued "
                                     "for a free slot; every holder measured alive; urgent lane "
-                                    "admitted %d card(s) above the cap this tick.",
+                                    "%d burst slot(s) occupied above the cap (occupation, not "
+                                    "this tick's admissions).",
                                     capacity_line, burst,
                                 )
                                 last_capacity_logged = now

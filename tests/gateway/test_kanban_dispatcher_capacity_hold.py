@@ -288,13 +288,34 @@ def test_running_above_the_cap_says_how_far_over_and_why(kanban_home):
     the urgent lane admits slots ABOVE ``max_in_progress``, and a cap lowered
     after admission does the same. Spell the overage and its cause."""
     burst = kbd.UrgentBurst(burst=2, used=2, free=0, threshold=3, demand=0,
-                            suppressed_by=None, admitted=False, board_budget=None)
+                            admitted=False, board_budget=None)
     over = kbd.CapacityHold(scope="host", running=4, cap=2, holders=[],
                             urgent_lane=burst, ready_depth=0)
     assert "(4/2) [2 above cap via urgent burst]" in over.render(), over.render()
     plain = kbd.CapacityHold(scope="host", running=4, cap=2, holders=[], ready_depth=0)
     assert "(4/2) [2 above cap]" in plain.render(), plain.render()
     assert "urgent" not in plain.render(), plain.render()
+
+
+def test_overage_attribution_distinguishes_burst_from_cap_lowering(kanban_home):
+    """2026-12-18: a live 2→8→2 cap excursion left six NON-urgent workers
+    above the cap, and the measured-``used`` attribution called all of them
+    "urgent burst" residents forever. With the urgent-RUNNING count measured,
+    zero urgent holders must say the cap was lowered, and real urgent holders
+    must be counted."""
+    no_urgent = kbd.UrgentBurst(burst=4, used=6, free=0, threshold=1000,
+                                urgent_running=0)
+    hold = kbd.CapacityHold(scope="host", running=8, cap=2, holders=[],
+                            urgent_lane=no_urgent, ready_depth=0)
+    line = hold.render()
+    assert "no urgent holders; the cap was lowered after admission" in line, line
+    assert "via urgent burst" not in line, line
+    real_urgent = kbd.UrgentBurst(burst=4, used=6, free=0, threshold=1000,
+                                  urgent_running=2)
+    hold2 = kbd.CapacityHold(scope="host", running=8, cap=2, holders=[],
+                             urgent_lane=real_urgent, ready_depth=0)
+    line2 = hold2.render()
+    assert "via urgent burst (2 urgent holder(s))" in line2, line2
 
 
 def test_a_tick_with_no_cap_in_play_stays_alert_biased(kanban_home):

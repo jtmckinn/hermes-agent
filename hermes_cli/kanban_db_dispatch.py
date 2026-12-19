@@ -133,6 +133,15 @@ class UrgentBurst:
     # board declares a cap. A guard that outranks the lane: the lane buys HOST
     # room, not permission to break the board's declared concurrency contract.
     board_budget: Optional[int] = None
+    # How many RUNNING tasks actually satisfy the urgency predicate at the
+    # moment the lane was measured. Display attribution only — the admission
+    # budget stays ``used = running - cap``, because a host over its cap earns
+    # no new burst slots whoever caused it. This exists because ``used`` is
+    # positive for ANY above-cap residency, including a cap lowered after
+    # admission (2026-12-18: a live 2→8→2 cap excursion left six non-urgent
+    # workers permanently labelled "urgent burst" residents). None = the count
+    # could not be measured; callers must treat attribution as unknown, never zero.
+    urgent_running: Optional[int] = None
 
     def render(self) -> str:
         """One line naming the lane state, for the suppression summary.
@@ -242,12 +251,21 @@ class CapacityHold:
             # Running above the configured cap is not a broken counter: the
             # urgent lane admits slots ABOVE ``max_in_progress``, and a cap
             # lowered after admission also leaves the headroom negative. Say
-            # which, or "(4/2)" reads as an arithmetic bug.
-            via = (
-                " via urgent burst"
-                if self.urgent_lane is not None and self.urgent_lane.used > 0
-                else ""
-            )
+            # which, or "(4/2)" reads as an arithmetic bug. Attribution comes
+            # from the urgent-RUNNING count, never from ``used`` — ``used`` is
+            # positive for both causes, so using it here blamed every
+            # cap-lowered resident on the burst lane (2026-12-18 incident).
+            ur = self.urgent_lane.urgent_running if self.urgent_lane is not None else None
+            if ur is None:
+                via = (
+                    " via urgent burst"
+                    if self.urgent_lane is not None and self.urgent_lane.used > 0
+                    else ""
+                )
+            elif ur > 0:
+                via = f" via urgent burst ({ur} urgent holder(s))"
+            else:
+                via = " — no urgent holders; the cap was lowered after admission"
             above = f" [{self.running - self.cap} above cap{via}]"
         line = (f"{self.scope} cap reached ({self.running}/{self.cap}){above} holders: "
                 f"{named or 'none enumerable'}")
@@ -2893,11 +2911,25 @@ def _urgent_burst_state(
         return None
     used = max(0, int(running) - int(cap))
     free = max(0, ceiling - used)
+    urgent_running: Optional[int] = None
+    if used > 0:
+        # Best-effort attribution for the operator line: how much of the
+        # overage is plausibly urgent work. The same guarded predicate the
+        # queue and the worker context use. A failure here leaves None
+        # (unknown), never a false zero.
+        try:
+            urgent_running = int(conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status = 'running' AND ("
+                + urgency_sql_predicate(int(threshold)) + ")"
+            ).fetchone()[0])
+        except Exception:  # attribution only (BLE001): never sink the tick for a label
+            urgent_running = None
     state = UrgentBurst(
         burst=ceiling,
         used=used,
         free=free,
         threshold=int(threshold),
+        urgent_running=urgent_running,
         demand=_has_urgent_demand(conn, int(threshold)) if free > 0 else False,
         board_budget=None if board_budget is None else int(board_budget),
     )
