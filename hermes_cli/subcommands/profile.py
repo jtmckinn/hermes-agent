@@ -107,8 +107,10 @@ def build_profile_parser(subparsers, *, cmd_profile: Callable) -> None:
         description="Re-run the session/routing identity purge that `hermes profile delete` performs "
             "automatically. The profile directory is already gone when this is needed: state still "
             "keyed by the deleted profile name (routing keys, heartbeats, routing/delivery rows) is "
-            "deleted. Run it after restarting the gateway (which reloads the routing index from the "
-            "DB) or after stopping it. Idempotent.")
+            "deleted. Kanban rows it still assigned go unassigned — a deleted profile can never be "
+            "spawned, and an unassigned card is reassignable where a card naming a dead profile is "
+            "permanently nonspawnable. Run it after restarting the gateway (which reloads the "
+            "routing index from the DB) or after stopping it. Idempotent.")
     profile_purge.add_argument("profile_name", help="Deleted profile name")
 
     profile_migrate = profile_subparsers.add_parser(
@@ -117,9 +119,11 @@ def build_profile_parser(subparsers, *, cmd_profile: Callable) -> None:
         description="Re-run the session/routing identity migration that `hermes profile rename` "
             "performs automatically. The rename has already happened when this is needed, so pass "
             "the OLD and NEW names: state still keyed by the old profile name (session keys, "
-            "profile_name, heartbeats, routing/delivery rows) is rekeyed to the new one. Run it "
-            "after restarting the gateway (which reloads the routing index from the DB) or after "
-            "stopping it. Idempotent.")
+            "profile_name, heartbeats, routing/delivery rows) is rekeyed to the new one, and every "
+            "board's non-terminal kanban rows move to the new assignee (terminal done/archived rows "
+            "keep the name that did the work). Run it after restarting the gateway (which reloads "
+            "the routing index from the DB) or after stopping it; the kanban rekey needs no restart "
+            "and runs on every invocation. Idempotent.")
     profile_migrate.add_argument("old_name", help="Profile name before the rename")
     profile_migrate.add_argument("new_name", help="Profile name after the rename")
 

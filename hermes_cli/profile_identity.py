@@ -3,9 +3,11 @@
 ``rename_profile`` moves ``profiles/<old>/`` to ``profiles/<new>/`` so row DATA travels with the
 directory, but several identities are derived from the old name or absolute path and do not:
 ``agent:<old>:*`` session-key namespaces (routing index + the profile's own ``sessions`` rows),
-``sessions.profile_name``, ``gateway_heartbeats.profile``, ``delivery_obligations``, and checkpoint
-project refs/metadata/ledgers keyed by the absolute workdir path. Left alone, routing resolves to a
-profile that no longer exists and profile-local `/rollback` history disappears under the new path.
+``sessions.profile_name``, ``gateway_heartbeats.profile``, ``delivery_obligations``, kanban
+``tasks.assignee`` on every board, and checkpoint project refs/metadata/ledgers keyed by the
+absolute workdir path. Left alone, routing resolves to a profile that no longer exists,
+profile-local `/rollback` history disappears under the new path, and a card assigned to the old
+name stops being spawnable while still looking ready.
 
 The same identity has to be *purged* when a profile is deleted — the mirror image of the rekey,
 and ``delete_profile`` calls :func:`purge_profile_identity` for it.
@@ -24,6 +26,142 @@ from __future__ import annotations
 import contextlib
 import sys
 from pathlib import Path
+from typing import Optional
+
+
+# Statuses that are a RECORD of who did the work. Every other row still describes work an
+# agent is expected to pick up, so it must name a profile that can actually be spawned.
+_TERMINAL_KANBAN_STATUSES = ("done", "archived")
+
+
+def _iter_kanban_stores() -> tuple[list[tuple[str, Path]], list[str]]:
+    """Every kanban DB this home can dispatch from, plus the slugs that could not be resolved.
+
+    Returns ``(stores, unresolved)`` where ``stores`` is ``[(board slug, store path)]``. A slug
+    that belongs on the list but whose store path could not be resolved lands in ``unresolved``:
+    the caller must not read that board as migrated.
+
+    Enumeration and paths come from the board module's own resolvers, so a board this code
+    never heard of is still in the population. ``default`` is included because the registry
+    always reports it and its store is the root DB — the board an unscoped worker falls back
+    to. Archived boards are included: ``remove_board(archive=True)`` moves the directory, and
+    a board revived from the archive makes its rows dispatchable again, so a stranded
+    assignee there is latent rather than historical. Pin-free physical paths are deliberate:
+    ``HERMES_KANBAN_DB`` pins a *worker's* store, and a migration must reach every board, not
+    just the one the invoking shell happens to pin.
+
+    A slug whose DB does not exist yet (board dir created, never opened) is skipped: creating
+    a store here would hand out a board that is still being built.
+    """
+    from hermes_cli import kanban_db as _kb
+
+    stores: list[tuple[str, Path]] = []
+    unresolved: list[str] = []
+    seen_paths: set[Path] = set()
+
+    def _add(label: str, path: object) -> None:
+        if not isinstance(path, Path) or not path.exists():
+            return
+        try:
+            key = path.resolve()
+        except Exception:
+            key = path
+        if key in seen_paths:
+            return
+        seen_paths.add(key)
+        stores.append((label, path))
+
+    for slug in _kb._board_slugs(include_archived=True):
+        try:
+            path = _kb._raw_board_db_path(slug)
+        except Exception as exc:  # a junk board dir must not cancel the whole migration
+            print(
+                f"  ⚠ kanban: board '{slug}' path unresolved, NOT migrated: {exc}",
+                file=sys.stderr,
+            )
+            unresolved.append(slug)
+            continue
+        _add(slug, path)
+
+    # Archived boards live at ``boards/_archived/<slug>-<ts>/`` (``remove_board(archive=True)``)
+    # and are deliberately NOT reported by the registry, so the dispatcher cannot reach them —
+    # over-inclusive here on purpose: rekeying an inert store costs one UPDATE and a board
+    # restored from the archive comes back dispatchable with its rows still naming the old
+    # profile, which would re-open this exact stall after the rename looked clean.
+    try:
+        _archived_root = _kb.boards_root() / "_archived"
+        if _archived_root.is_dir():
+            for child in sorted(_archived_root.iterdir(), key=lambda p: p.name.lower()):
+                _add(f"_archived/{child.name}", child / "kanban.db")
+    except Exception as exc:
+        print(f"  ⚠ kanban: archived boards not scanned, NOT migrated: {exc}", file=sys.stderr)
+        unresolved.append("_archived/*")
+
+    return stores, unresolved
+
+
+def _migrate_kanban_assignees(
+    old_name: str, new_name: Optional[str], *, label: str = "reassigned"
+) -> bool:
+    """Repoint dispatchable kanban rows from *old_name* to *new_name* on every board.
+
+    Spawnability is a plain profile lookup (dispatcher ``_profile_exists_fn``), so a row
+    naming a profile that no longer exists is skipped on every tick into
+    ``skipped_nonspawnable`` and records the ``skipped_nonspawnable`` task event once — the
+    card sits in ``ready`` looking actionable forever, and only the dispatcher-liveness
+    monitor's nonspawnable census surfaces it. ``claim_task`` re-checks the profile, so a
+    rekeyed row is spawnable on the next tick with no dispatcher restart.
+
+    Terminal rows keep the name they were written with: ``done``/``archived`` rows are the
+    record of who did the work, and rewriting them would credit a bot that did not do it.
+
+    *new_name* ``None`` unassigns instead (profile deleted): the rows move to the
+    ``skipped_unassigned`` bucket, which is operator-actionable by assigning a live profile,
+    instead of a stall nobody can fix.
+
+    Returns False if any store could not be migrated, so the retry verb
+    (``hermes profile migrate-identity``) can be re-run after the store is fixed. A board
+    whose DB cannot be opened must never read as a clean migration.
+    """
+    from hermes_cli import kanban_db_connect as _kbc
+
+    ok = True
+    moved_total = 0
+    stores, unresolved = _iter_kanban_stores()
+    if unresolved:
+        ok = False
+    for board_label, store in stores:
+        conn = None
+        try:
+            conn = _kbc.connect(store)
+            placeholders = ",".join("?" for _ in _TERMINAL_KANBAN_STATUSES)
+            cur = conn.execute(
+                f"UPDATE tasks SET assignee = ? "
+                f"WHERE assignee = ? AND status NOT IN ({placeholders})",
+                (new_name, old_name, *_TERMINAL_KANBAN_STATUSES),
+            )
+            moved = cur.rowcount or 0
+            conn.commit()
+        except Exception as exc:  # sqlite3.Error plus anything the store layer raises
+            # ``connect()`` opens read-only for a fenced/delegated process, so a write here can
+            # legitimately fail; that must read as a failed migration, never as "nothing to do".
+            print(
+                f"  ⚠ kanban: board '{board_label}' assignees NOT migrated ({store}): {exc}",
+                file=sys.stderr,
+            )
+            ok = False
+            continue
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        if moved:
+            target = new_name or "unassigned"
+            print(f"  kanban board '{board_label}': {label} {moved} task(s) → {target}")
+            moved_total += moved
+    if not moved_total:
+        print("  kanban: no dispatchable rows named the old profile")
+    return ok
 
 
 def migrate_profile_identity(old_name: str, new_name: str) -> bool:
@@ -91,7 +229,14 @@ def _purge_profile_identity(canon: str, live_mux: bool) -> bool:
     Returns True when the identity was purged — by the gateway's control verb, or by this process's
     durable delete when no gateway holds the store — and False when a live gateway did not accept
     it. Never fatal to the delete, which has already happened by this point.
+
+    Kanban rows are unassigned first, on every path: a deleted profile makes its non-terminal
+    rows permanently nonspawnable (``skipped_nonspawnable``, see
+    ``_migrate_kanban_assignees``), and clearing the assignee is the operator-actionable state
+    — the dispatcher reports them as unassigned and a human or orchestrator can reassign them.
     """
+    kanban_ok = _migrate_kanban_assignees(canon, None, label="unassigned")
+
     if live_mux:
         from hermes_constants import get_default_hermes_root
         root = get_default_hermes_root()
@@ -102,7 +247,7 @@ def _purge_profile_identity(canon: str, live_mux: bool) -> bool:
             reason = f"{type(exc).__name__}: {exc}"
         else:
             if isinstance(answer, dict) and answer.get("ok") is True:
-                return True
+                return kanban_ok
             reason = _control_answer_failure(answer)
             if answer is None and _gateway_accepts_profile_identity_verb(root):
                 reason += (" — the gateway is running but does not implement "
@@ -136,7 +281,7 @@ def _purge_profile_identity(canon: str, live_mux: bool) -> bool:
             if store is not None:
                 with contextlib.suppress(Exception):
                     store.close()
-    return purged
+    return purged and kanban_ok
 
 
 def _store_error_text(exc: Exception) -> str:
@@ -199,6 +344,13 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
     project identity is always durable-only. Never fatal to the rename, which has already happened
     by this point.
     """
+    # Kanban assignees have no live in-memory owner — the dispatcher re-reads each board DB on
+    # every tick — so they migrate here whatever owns the routing index. The call is hoisted above
+    # the gateway branch because that branch RETURNS: a rename run while a gateway is live (the
+    # normal case) would otherwise migrate routing and exit, leaving every dispatchable row on the
+    # dead slug and permanently ``skipped_nonspawnable``.
+    kanban_migrated = _migrate_kanban_assignees(old_canon, new_canon)
+
     checkpoint_migrated = _migrate_checkpoint_identity(old_canon, new_canon)
 
     if live_mux:
@@ -211,7 +363,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
             reason = f"{type(exc).__name__}: {exc}"
         else:
             if isinstance(answer, dict) and answer.get("ok") is True:
-                return checkpoint_migrated
+                return checkpoint_migrated and kanban_migrated
             reason = _control_answer_failure(answer)
             if answer is None and _gateway_accepts_profile_identity_verb(root):
                 reason += (" — the gateway is running but does not implement "
@@ -245,7 +397,7 @@ def _migrate_profile_identity(old_canon: str, new_canon: str, live_mux: bool) ->
             if store is not None:
                 with contextlib.suppress(Exception):
                     store.close()
-    return migrated
+    return migrated and kanban_migrated
 
 
 def _record_profile_rename(new_dir: Path, old_canon: str) -> None:
