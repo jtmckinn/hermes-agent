@@ -96,7 +96,12 @@ async def resolve_image_source(
         return _finalize(data, "", "file", s, permitted)
     if _is_local_terminal_backend():
         # Any path was host-readable, so a miss means the file doesn't exist.
-        raise SourceNotFound(f"media file not found: '{p}'", src=s, origin="file")
+        # Name the ABSOLUTE path searched: a bare/relative name resolves against the
+        # process cwd, while the caller may hold the file elsewhere entirely (a
+        # playwright-headed MCP screenshot lands in the browser SERVER's output dir),
+        # so echoing only its spelling contradicts a file it can see and leaves the
+        # retry a guess. Fleet case 2026-12-19 21:34, tool-error watch.
+        raise SourceNotFound(f"media file not found: '{p.resolve()}'", src=s, origin="file")
     return await _resolve_container_fallback(p, ctx, s, permitted)
 
 
