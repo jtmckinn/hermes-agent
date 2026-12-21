@@ -42,6 +42,41 @@ def _stored_bytes(owner, admission_id):
                             (admission_result_key(admission_id),)).fetchone()[0]
 
 
+def test_ended_target_receipt_is_definitive_failure_without_retry(owner):
+    from gateway.session_bot import _delivery_result, _failure, _retry_eligible, peer_wait_admission
+    seed_session(owner.persistence, 'ended', 'api_server')
+    row, _ = owner.persistence.admissions.admit(epoch=owner.epoch, principal_id='bot',
+        session_id='ended', request_id='bot:ended', payload={'text': 'retained'})
+    owner.persistence.sessions.end('ended', 'session_reset')
+    owner.persistence.admissions.recover(epoch=owner.epoch)
+    record = {'admission_id': row.admission_id, 'session_id': 'ended', 'delivery_id': 'e' * 32,
+              'profile_home': str(owner.persistence.scope.profile_dir), 'message': 'retained',
+              'principal_id': 'bot'}
+    assert _admission_outcome(owner, row.admission_id) == ('failed', '')
+    assert not _retry_eligible(owner, record)
+    assert 'session ended' in _failure(owner, row.admission_id)[0].lower()
+    receipt = _delivery_result(owner, record)
+    assert receipt['status'] == 'failed' and receipt['reply'] == ''
+    assert 'session ended' in receipt['error'].lower()
+    assert receipt['message'] == 'retained'
+    assert peer_wait_admission(owner, record) == (None, False)
+    # Exercise the startup receipt writer, not only its projected response.
+    import asyncio
+    from gateway.session_bot import recover_bot_deliveries
+    from gateway.session_bot_mailbox import read_receipt, write_receipt
+
+    async def recover_receipt():
+        home = owner.persistence.scope.profile_dir
+        await write_receipt(home, {**record, 'status': 'queued', 'reply': ''})
+        await recover_bot_deliveries(owner)
+        return (await read_receipt(home, record['delivery_id']))[1]
+
+    written = asyncio.run(recover_receipt())
+    assert written['status'] == 'failed' and written['reply'] == ''
+    assert 'session ended' in written['error'].lower()
+    assert written['admission_id'] == row.admission_id and written['message'] == 'retained'
+
+
 def test_per_turn_result_bytes_are_about_one_reply_not_two(owner):
     seed_session(owner.persistence, 'live', 'api_server')
     history, sizes = [], []

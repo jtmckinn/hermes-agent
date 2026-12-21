@@ -436,7 +436,8 @@ def _admission_outcome(authority, admission_id, fallback=None):
     # input never ran (cancelled) or was refused/failed; ambiguous is reserved for the
     # durable unknown state and for missing evidence (completed/interrupted without result).
     status = {'queued': 'queued', 'started': 'claimed', 'unknown': 'ambiguous',
-              'terminal': {'cancelled': 'cancelled', 'rejected': 'failed', 'failed': 'failed'}.get(row.outcome, 'ambiguous')}[row.status]
+              'terminal': {'cancelled': 'cancelled', 'rejected': 'failed', 'failed': 'failed',
+                           'session_ended': 'failed'}.get(row.outcome, 'ambiguous')}[row.status]
     reply = (fallback or {}).get('reply', '')
     if saved is not None:
         reply = saved['result'].get('final_response', '')
@@ -530,7 +531,11 @@ def _failure(authority, admission_id):
     ran (no result) has no provider text: ``unknown``."""
     from gateway.session_results import admission_result
     from bots.failure_reasons import classify_agent_error, turn_failure_text
-    saved = (admission_result(authority_persistence(authority), admission_id) or {}).get('result') or {}
+    store = authority_persistence(authority)
+    row = store.admissions.get(admission_id=admission_id)
+    if row is not None and row.status == 'terminal' and row.outcome == 'session_ended':
+        return 'Bot Chat delivery lost: target session ended before intake', UNKNOWN
+    saved = (admission_result(store, admission_id) or {}).get('result') or {}
     from gateway.session_bot_outcome import OWNER_STOPPED_ERROR, owner_stopped
     if owner_stopped(saved):
         return OWNER_STOPPED_ERROR, UNKNOWN  # never a retryable class: its steps may already have run

@@ -380,6 +380,19 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
     """Never replay started work. Live worker adoption is a separate explicit operation."""
     def write(conn):
         _epoch(conn, epoch)
+        # A queued input never ran and cannot run after its target has ended.
+        # Keep its payload and retry identity, exposing the loss rather than
+        # replaying it into a replacement session or leaving a permanent ghost.
+        ended_targets = conn.execute(
+            "SELECT DISTINCT a.target_session_id FROM session_admissions a "
+            "JOIN sessions s ON s.id=a.target_session_id "
+            "WHERE a.status='queued' AND s.ended_at IS NOT NULL").fetchall()
+        for target in ended_targets:
+            # Compression ends a physical segment, not its logical FIFO.
+            leaf = _canonical_chain(conn, target[0])[-1]
+            if _session(conn, leaf)['ended_at'] is not None:
+                conn.execute("UPDATE session_admissions SET status='terminal',outcome='session_ended' "
+                             "WHERE status='queued' AND target_session_id=?", (target[0],))
         from ..workers._runtime_workers import retire_stale_children
         retire_stale_children(conn, epoch)
         conn.execute("UPDATE worker_executions SET status='unknown' WHERE status IN ('registered','running') AND owner_epoch!=?", (epoch,))
