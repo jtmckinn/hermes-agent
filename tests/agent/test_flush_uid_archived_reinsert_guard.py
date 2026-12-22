@@ -35,7 +35,7 @@ from unittest.mock import patch
 import pytest
 
 from agent.context_compressor import _DB_PERSISTED_MARKER
-from persistence.conversation.messages import ConversationRequest, TranscriptRead, TranscriptView
+from persistence.conversation.messages import ConversationRequest, NewMessage, TranscriptRead, TranscriptView
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_read import conversation, transcript_rows
 
@@ -133,3 +133,29 @@ def test_archived_row_replay_that_changed_still_inserts(store, tmp_path):
 
     assert _row_count(store, sid) == before + 1, "an edited replay must still be stored"
     assert "edited after archiving" in [m["content"] for m in conversation(store, sid)]
+
+
+def test_append_batch_reports_an_archived_replay_without_inserting(store, tmp_path):
+    """The public contract leg: ``append_batch`` must answer a skipped archived replay with one
+    outcome per row (never an exception over a row state it never wrote) and insert nothing.
+
+    ``_append_chunk`` resolves an unwritten restored dict to the newest ACTIVE row of its uid; with the
+    row archived there is none, so the outcome must still be well-formed.
+    """
+    agent = _make_agent(store, tmp_path)
+    sid = agent.session_id
+    agent._flush_messages_to_session_db([{"role": "user", "content": "durable once", "timestamp": 4000.0}])
+    stored = conversation(store, sid, ConversationRequest(view=TranscriptView.ALL))[-1]
+    uid = stored["message_uid"]
+    assert isinstance(uid, str) and uid
+
+    _archive_all_rows(store, sid)
+    before = _row_count(store, sid)
+
+    replay = NewMessage.from_live({**{k: v for k, v in stored.items() if not k.startswith("_")},
+                                   "_restored_from_store": True})
+    result = store.messages.append_batch(sid, [replay])
+
+    assert len(result.outcomes) == 1, "one outcome per row"
+    assert result.outcomes[0].message_uid == uid
+    assert _row_count(store, sid) == before, "the archived replay inserted a second physical copy"
