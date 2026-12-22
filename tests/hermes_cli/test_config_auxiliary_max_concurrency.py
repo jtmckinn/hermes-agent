@@ -15,7 +15,9 @@ _REPORT_KEYS = {"env_added", "config_added", "warnings"}
 
 
 def _migrate_and_load(home, config):
-    from hermes_cli.config_migrations import run_migrations
+    # Upstream made run_migrations pure (config=/effects= keyword-only); tests drive the
+    # disk-backed path through the shared adapter, as upstream's own migration tests do.
+    from tests.migration_helpers import run_migrations
 
     home.mkdir(parents=True, exist_ok=True)
     (home / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")

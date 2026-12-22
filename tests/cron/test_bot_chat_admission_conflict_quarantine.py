@@ -96,8 +96,11 @@ def home(tmp_path, monkeypatch):
             if state["admitted"] is not None:
                 setattr(exc, "admitted", state["admitted"])
             raise exc
+        # A real admission carries its admission_id; an execution-bound record without one is
+        # booked failed (upstream e8ebcd0fb75), so the fake must return the real receipt shape.
         receipt = {"status": "queued", "message": message, "delivery_id": delivery_id,
-                   "notification_category": notification_category}
+                   "notification_category": notification_category,
+                   "admission_id": "admitted-" + delivery_id}
         admissions[delivery_id] = receipt
         calls.append((delivery_id, "admitted", notification_category))
         return dict(receipt)

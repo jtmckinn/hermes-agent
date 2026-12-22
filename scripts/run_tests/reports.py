@@ -2,6 +2,10 @@
 
 The runner owns the path through pytest's supported -o configuration. Nothing
 is inferred from progress dots, printed test output, or missing terminal summaries.
+
+PYTEST_DONT_REWRITE: the fork server imports this module before each child's ``-p`` load,
+and it has no asserts to rewrite; without the marker ``-W error`` runs die on the
+already-imported PytestAssertRewriteWarning.
 """
 import json
 from pathlib import Path

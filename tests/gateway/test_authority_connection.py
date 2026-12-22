@@ -203,9 +203,11 @@ async def test_a_sqlite_failure_keeps_the_wire_error_and_logs_its_cause(tmp_path
         with caplog.at_level('WARNING', logger='gateway.session_controls'):
             reply = await connection.dispatch({'id': 10, 'method': 'session.storage_full', 'params': {
                 'session_id': 'session-10'}})
-        # Everything else stays the generic retryable storage failure.
+        # Everything else stays the generic retryable storage failure; a full disk also names its
+        # cause (upstream contract) so the client can say so instead of blaming the model connection.
         assert reply['error'] == {
-            'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_unavailable'}}
+            'code': 5001, 'message': 'storage_unavailable',
+            'data': {'reason': 'storage_unavailable', 'cause': 'disk_full'}}
         assert any('session.storage_probe storage failure for profile=test session_id=' in record.getMessage()
                    and 'database is locked' in record.getMessage() for record in caplog.records)
         assert 'sqlite3.OperationalError: database is locked' in caplog.text
