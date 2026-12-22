@@ -1,0 +1,135 @@
+"""Regression: a replay of an ARCHIVED row must not be re-INSERTed either.
+
+Card t_8517f4ef census (2026-12-21, all 22 profile ``state.db`` files on this
+host): every duplicate ``(session_id, timestamp)`` group of delivered
+``[Cronjob ...`` user messages sits on ``active = 0`` rows — the live
+(``active = 1``) transcript holds ZERO duplicate groups in any profile.  The
+same ``(session_id, message_uid)`` duplication is far larger than the Bot Chat
+slice and is not specific to deliveries: fleet-wide excess copies are
+``tool`` 155 302, ``assistant`` 109 970, ``user`` 8 557 — all ``active = 0``.
+Every copy carries the SAME ``message_uid`` and timestamp as its first copy at a
+distinct AUTOINCREMENT id, interleaved with other rows: repeated re-inserts of
+ONE logical message, not N deliveries of it.
+
+``tests/agent/test_flush_uid_reinsert_guard.py`` fixed the re-insert defect for a
+replayed message whose uid names an ACTIVE durable row.  ``_active_uid_dedupe``
+probes ``active = 1`` only, so once compaction / ``/retry`` replace / a session
+reset has archived that row (``active = 0``), the same replay — a warm agent
+whose persistence markers were cleared by a marker-stripping recovery
+(``agent.session_persistence._db_flush_failed`` "healed" full replay, or
+``_db_flush_adopt_compression_tip``, both of which reset the markers) — passes
+the guard and lands ANOTHER physical copy.  Under context-pressure saturation
+this repeats: pve's owner Bot Chat session carries 23 copies of one delivered
+cron payload (ids 71280..71486, one ``message_uid``), 11 168 excess archived
+copies in that one session.
+
+This file reproduces the archived-row half of the class end-to-end.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from unittest.mock import patch
+
+import pytest
+
+from agent.context_compressor import _DB_PERSISTED_MARKER
+from persistence.conversation.messages import ConversationRequest, TranscriptRead, TranscriptView
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import conversation, transcript_rows
+
+
+@pytest.fixture()
+def store(tmp_path):
+    handle = open_persistence(profile_scope(home=tmp_path))
+    yield handle
+    handle.close()
+
+
+def _make_agent(store, tmp_path):
+    with patch.dict(os.environ, {"OPENROUTER_API_KEY": "test-key"}):
+        from run_agent import AIAgent
+
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            model="test/model",
+            quiet_mode=True,
+            session_db=store,
+            persistence=store,
+            session_id="archived-reinsert-001",
+            skip_context_files=True,
+            skip_memory=True,
+            cwd=str(tmp_path),
+        )
+    agent._ensure_db_session()
+    return agent
+
+
+def _row_count(store, session_id):
+    return len(transcript_rows(store, session_id, TranscriptRead(view=TranscriptView.ALL)))
+
+
+def _archive_all_rows(store, session_id):
+    """The durable state compaction / ``/retry`` replace leaves behind: every row of the
+    session archived (``active = 0``), so no uid names an ACTIVE row any more."""
+    con = sqlite3.connect(store.scope.profile_dir / "state.db")
+    try:
+        con.execute("UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ?", (session_id,))
+        con.commit()
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("role", ["user", "assistant"])
+def test_archived_row_replay_is_not_reinserted(store, tmp_path, role):
+    """The production signature: flush a turn, have its rows archived, then let a
+    marker-stripping recovery replay the same in-memory dicts. Zero new rows may land."""
+    agent = _make_agent(store, tmp_path)
+    sid = agent.session_id
+
+    turn = [
+        {"role": "user", "content": "[Cronjob \"watch\" output — scheduled job, not the user.]", "timestamp": 2000.0},
+        {"role": "assistant", "content": "reviewed, no action", "timestamp": 2001.0},
+    ]
+    agent._flush_messages_to_session_db(turn)
+    assert _row_count(store, sid) == 2, "one row per message, before archiving"
+
+    _archive_all_rows(store, sid)
+
+    # The warm agent replays the dicts it still holds. A marker-stripping recovery clears
+    # `_db_persisted` (and the underscore identity the wire strip removes), leaving the durable
+    # uid as the only identity — exactly the shape `_active_uid_dedupe` was built to catch.
+    replay = [{k: v for k, v in m.items() if not k.startswith("_")} for m in conversation(store, sid,
+            ConversationRequest(view=TranscriptView.ALL, repair_alternation=True))]
+    replay = [m for m in replay if m.get("role") == role]
+    assert replay, "the archived row must still read back as the tested role"
+    assert all(not m.get(_DB_PERSISTED_MARKER) for m in replay)
+
+    before = _row_count(store, sid)
+    agent._flush_messages_to_session_db(turn + replay)
+
+    assert _row_count(store, sid) == before, (
+        f"replaying an archived {role} row re-INSERTed a physical copy: {before} -> "
+        f"{_row_count(store, sid)}"
+    )
+
+
+def test_archived_row_replay_that_changed_still_inserts(store, tmp_path):
+    """The fix must stay append-only for real new content: an edited copy of an archived
+    message is a different payload and lands."""
+    agent = _make_agent(store, tmp_path)
+    sid = agent.session_id
+    turn = [{"role": "user", "content": "original", "timestamp": 3000.0}]
+    agent._flush_messages_to_session_db(turn)
+    _archive_all_rows(store, sid)
+
+    edited = {k: v for k, v in conversation(store, sid, ConversationRequest(view=TranscriptView.ALL))[-1].items()
+              if not k.startswith("_")}
+    edited["content"] = "edited after archiving"
+    before = _row_count(store, sid)
+    agent._flush_messages_to_session_db([edited])
+
+    assert _row_count(store, sid) == before + 1, "an edited replay must still be stored"
+    assert "edited after archiving" in [m["content"] for m in conversation(store, sid)]

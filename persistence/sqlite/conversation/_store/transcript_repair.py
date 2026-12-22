@@ -102,7 +102,7 @@ def _active_logical_message_row(
 def _active_uid_dedupe(
     conn: sqlite3.Connection, session_id: str, messages: list[dict[str, Any]]
 ) -> dict[str, list[sqlite3.Row]]:
-    """ACTIVE durable rows by uid among *messages*' restored, no-snapshot, no-``_row_id`` rows — the re-insert guard.
+    """Durable rows by uid among *messages*' restored, no-snapshot, no-``_row_id`` rows — the re-insert guard.
 
     Only a row the agent flush marked ``RESTORED_FROM_STORE`` (it saw that uid durable in this session) is a
     candidate: a copied uid alone is never proof, so a fresh identical message always inserts. A dict rebuilt
@@ -114,6 +114,20 @@ def _active_uid_dedupe(
     must reach the row, never be skipped here. Runs INSIDE the caller's write transaction (the same
     guarantee the repair path relies on: the active set cannot change between this read and the
     INSERT). A probe error fails the write like any other statement in it.
+
+    The probe covers ARCHIVED rows too, not only ``active = 1``. Archiving (compaction, an
+    ``ARCHIVE_DROPPED`` replacement, a session reset) moves a logical message out of the live set without
+    retiring its uid, and a marker-stripping recovery replay (``_db_flush_failed``'s "healed" full replay,
+    ``_db_flush_adopt_compression_tip`` — both reset the markers) re-hands the very same dicts afterwards.
+    Restricted to active rows, that replay passed the guard and INSERTed another physical copy of a message
+    that was already durable: measured 2026-12-21 across every profile on this host, 273 829 excess archived
+    copies sharing an existing (session, ``message_uid``) — tool 155 302, assistant 109 970, user 8 557 — with
+    ZERO duplicate groups among ``active = 1`` rows, so no live turn ever gained a second copy (pve's owner Bot
+    Chat alone carried 23 copies of one delivered cron payload, ids 71280..71486, one uid). Skipping is safe
+    for the intentional re-writes: ``_same_as_stored`` still requires a byte-identical replay, a genuine
+    re-send mints a fresh uid in ``_stage_turn_user_message``, and the ``/retry``/undo rewrite goes through
+    ``replace_messages_in_transaction``, which never consults this guard. Rows come back active-first, newest
+    first, so a session holding both generations keeps matching the live one.
     """
     candidate_uids = sorted({
         uid
@@ -127,7 +141,8 @@ def _active_uid_dedupe(
     durable: dict[str, list[sqlite3.Row]] = {}
     for chunk in _id_chunks(candidate_uids):
         for row in conn.execute(
-            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND message_uid IN ({_placeholders(chunk)})",
+            f"SELECT * FROM messages WHERE session_id = ? AND message_uid IN ({_placeholders(chunk)})"
+            " ORDER BY active DESC, id DESC",
             (session_id, *chunk),
         ).fetchall():
             durable.setdefault(row["message_uid"], []).append(row)
