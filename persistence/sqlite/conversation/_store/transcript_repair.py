@@ -117,35 +117,48 @@ def _active_uid_dedupe(
 
     The probe covers ARCHIVED rows too, not only ``active = 1``. Archiving (compaction, an
     ``ARCHIVE_DROPPED`` replacement, a session reset) moves a logical message out of the live set without
-    retiring its uid, and a marker-stripping recovery replay (``_db_flush_failed``'s "healed" full replay,
-    ``_db_flush_adopt_compression_tip`` — both reset the markers) re-hands the very same dicts afterwards.
-    Restricted to active rows, that replay passed the guard and INSERTed another physical copy of a message
-    that was already durable: measured 2026-12-21 across every profile on this host, 273 829 excess archived
-    copies sharing an existing (session, ``message_uid``) — tool 155 302, assistant 109 970, user 8 557 — with
-    ZERO duplicate groups among ``active = 1`` rows, so no live turn ever gained a second copy (pve's owner Bot
-    Chat alone carried 23 copies of one delivered cron payload, ids 71280..71486, one uid). Skipping is safe
-    for the intentional re-writes: ``_same_as_stored`` still requires a byte-identical replay, a genuine
-    re-send mints a fresh uid in ``_stage_turn_user_message``, and the ``/retry``/undo rewrite goes through
-    ``replace_messages_in_transaction``, which never consults this guard. Rows come back active-first, newest
-    first, so a session holding both generations keeps matching the live one.
+    retiring its uid, and a marker-stripping replay (a compaction handoff that rebuilds the in-memory
+    transcript, ``_db_flush_failed``'s "healed" full replay, ``_db_flush_adopt_compression_tip``) re-hands
+    the very same dicts afterwards. Restricted to active rows, that replay passed the guard and INSERTed
+    another physical copy of a message that was already durable: measured 2026-12-21 across every profile on
+    this host, 273 829 excess archived copies sharing an existing (session, ``message_uid``) — tool 155 302,
+    assistant 109 970, user 8 557 — with ZERO duplicate groups among ``active = 1`` rows, so no live turn
+    ever gained a second copy (pve's owner Bot Chat alone carried 23 copies of one delivered cron payload,
+    ids 71280..71486, one uid). Skipping is safe for the intentional re-writes: ``_same_as_stored`` still
+    requires a byte-identical replay, a genuine re-send mints a fresh uid in ``_stage_turn_user_message``,
+    and the ``/retry``/undo rewrite goes through ``replace_messages_in_transaction``, which never consults
+    this guard. Active rows are read newest-first so a session holding both generations matches the live one
+    first; archived rows carry no uid index, so they are found through the ``(session_id, active,
+    timestamp)`` index by the timestamp every copy of a re-handed message preserves — the same lookup shape
+    ``._stored_reads`` uses for archived handoff copies, and an indexed probe, never a session scan.
     """
-    candidate_uids = sorted({
-        uid
+    candidates = [
+        msg
         for msg in messages
         if isinstance(msg, dict)
         and msg.get(RESTORED_FROM_STORE) is True
         and not isinstance(msg.get("_row_id"), int)
         and not isinstance(msg.get(DB_ROW_SNAPSHOT), str)
-        and (uid := message_uid_or_none(msg))
-    })
+        and message_uid_or_none(msg)
+    ]
+    candidate_uids = sorted({message_uid_or_none(msg) for msg in candidates})
+    uid_set = set(candidate_uids)
     durable: dict[str, list[sqlite3.Row]] = {}
     for chunk in _id_chunks(candidate_uids):
         for row in conn.execute(
-            f"SELECT * FROM messages WHERE session_id = ? AND message_uid IN ({_placeholders(chunk)})"
-            " ORDER BY active DESC, id DESC",
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND message_uid IN ({_placeholders(chunk)})"
+            " ORDER BY id DESC",
             (session_id, *chunk),
         ).fetchall():
             durable.setdefault(row["message_uid"], []).append(row)
+    stamps = sorted({float(msg["timestamp"]) for msg in candidates if isinstance(msg.get("timestamp"), (int, float))})
+    for chunk in _id_chunks(stamps):
+        for row in conn.execute(
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 0 AND timestamp IN ({_placeholders(chunk)})",
+            (session_id, *chunk),
+        ).fetchall():
+            if row["message_uid"] in uid_set:
+                durable.setdefault(row["message_uid"], []).append(row)
     return durable
 
 
