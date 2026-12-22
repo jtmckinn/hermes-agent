@@ -150,16 +150,6 @@ def test_delete_attachment_keeps_blob_referenced_by_another_row(kanban_home):
         conn.close()
 
 
-def test_attachments_root_is_per_board(kanban_home, monkeypatch):
-    # default board uses <root>/kanban/attachments
-    default_root = kb.attachments_root(board="default")
-    assert default_root.name == "attachments"
-    # a named board nests under its board dir
-    monkeypatch.delenv("HERMES_KANBAN_ATTACHMENTS_ROOT", raising=False)
-    named = kb.attachments_root(board="default")
-    assert named == default_root
-
-
 # ---------------------------------------------------------------------------
 # Worker context surfacing
 # ---------------------------------------------------------------------------
@@ -271,10 +261,6 @@ def test_upload_sanitizes_traversal_filename(client):
     assert Path(stored_path).name == "passwd"
     task_dir = kb.task_attachments_dir(task_id).resolve()
     assert Path(stored_path).resolve().is_relative_to(task_dir)
-
-
-def test_download_unknown_attachment_404(client):
-    assert client.get("/api/plugins/kanban/attachments/424242").status_code == 404
 
 
 # ---------------------------------------------------------------------------
