@@ -333,7 +333,9 @@ def _pins_the_resolved_bot_chat(authority, holder, pinned):
         return False
     current = store.sessions.get(holder.session_id)
     title = str((current.title if current is not None else None) or '')
-    return title == 'Bot Chat' or title.startswith('Bot Chat (')
+    # The producer now follows the bound reset successor. Accept only the title
+    # this door displaced, never a stale canonical pin from before a reset.
+    return title.startswith('Bot Chat (')
 
 
 def _displace_bot_chat(store, sid):

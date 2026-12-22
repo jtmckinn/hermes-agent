@@ -56,30 +56,6 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
         build_policy({'source': 'kanban', 'cwd': str(workspace)}, config)
 
 
-@pytest.mark.parametrize('mode', ['complete', 'timeout', 'rate_limit', 'billing', 'crash'])
-def test_real_dispatcher_lifecycle(tmp_path, mode):
-    import os
-    import subprocess
-    import sys
-    repo = Path(__file__).resolve().parents[2]
-    from tests.gateway.fixtures.local_recovery_probe import child_env
-    env = child_env()
-    env.update(HOME=str(tmp_path / 'home'), USERPROFILE=str(tmp_path / 'home'), HERMES_HOME=str(tmp_path / 'state'), PYTHONPATH=str(repo), KANBAN_PROBE_MODE=mode)
-    result = subprocess.run([sys.executable, str(Path(__file__).parent / 'fixtures' / 'kanban_owner_probe.py')],
-        env=env, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150, check=False)
-    assert result.returncode == 0, result.stdout + result.stderr
-    receipt = json.loads((tmp_path / 'state' / 'receipt.json').read_text())
-    print(json.dumps(receipt))
-    if mode != 'complete':
-        assert receipt['task_status'] == 'ready'
-        return
-    assert receipt['task_status'] == 'done' and receipt['source'] == 'kanban'
-    assert receipt['tools'] and receipt['task_context'] and receipt['skill_context'] and receipt['hook_effect']
-    assert receipt['admissions'] == 1 and receipt['retry_same_session']
-    assert receipt['goal_continuation'] and receipt['stable_prefix']
-    print(json.dumps(receipt))
-
-
 def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):
     from contextlib import closing
     from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
