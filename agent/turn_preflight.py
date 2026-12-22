@@ -190,9 +190,18 @@ def run_preflight_compression(
                 v._compression_timeout_exhausted = True
                 v._turn_exit_reason = "context_compression_timeout"
                 return _done("break")
-            if _send_uncompressed or (v.messages is _pre_api_input and (
+            if _send_uncompressed:
+                # Timed out on a request that fits: send it unchanged, but keep the attempt
+                # consumed and the pressure baseline armed. Refunding both (as the lock/cooldown
+                # defer below does) lets every later tool iteration of this turn re-enter the same
+                # stalled summariser and pay its full timeout again; the armed baseline lets the
+                # no-progress blocker stand compression down instead (host incident 2026-12-18:
+                # 25 failed cron deliveries behind one degraded auxiliary route).
+                if v.pending_moa_prepared_request is moa_prepared_request:
+                    v.pending_moa_prepared_request = None
+            elif v.messages is _pre_api_input and (
                 compression_skipped_due_to_lock(agent) or compression_blocked_transiently(agent)
-            )):
+            ):
                 # No summary committed (timed out on a fitting request, lock held, cooldown):
                 # refund the attempt and leave the progress blocker unarmed.
                 v.compression_attempts -= 1

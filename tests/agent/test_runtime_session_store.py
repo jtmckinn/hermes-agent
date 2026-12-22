@@ -274,8 +274,9 @@ def test_the_wire_contention_reason_raises_the_retryable_contention_type(tmp_pat
             pass
 
     contention = WorkerRPC(tmp_path)
+    # attachment=None: no control-channel snapshot is bound, which is what WorkerRPC stamps then.
     contention.link = _OwnerLink(_Ws({'jsonrpc': '2.0', 'id': 1, 'error': {
-        'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_contention'}}}))
+        'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_contention'}}}), None)
     try:
         with pytest.raises(WorkerStoreContention, match='storage_unavailable') as raised:
             contention('worker.persist', operation='turn.renew', payload={})
@@ -286,7 +287,7 @@ def test_the_wire_contention_reason_raises_the_retryable_contention_type(tmp_pat
 
     generic = WorkerRPC(tmp_path)
     generic.link = _OwnerLink(_Ws({'jsonrpc': '2.0', 'id': 1, 'error': {
-        'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_unavailable'}}}))
+        'code': 5001, 'message': 'storage_unavailable', 'data': {'reason': 'storage_unavailable'}}}), None)
     try:
         with pytest.raises(WorkerPersistenceError, match='storage_unavailable') as raised:
             generic('worker.persist', operation='turn.renew', payload={})
@@ -297,7 +298,7 @@ def test_the_wire_contention_reason_raises_the_retryable_contention_type(tmp_pat
     # A pre-split gateway frame without data.reason keeps the legacy plain failure.
     legacy = WorkerRPC(tmp_path)
     legacy.link = _OwnerLink(_Ws({'jsonrpc': '2.0', 'id': 1, 'error': {
-        'code': 5001, 'message': 'storage_unavailable'}}))
+        'code': 5001, 'message': 'storage_unavailable'}}), None)
     try:
         with pytest.raises(WorkerPersistenceError, match='storage_unavailable') as raised:
             legacy('worker.persist', operation='turn.renew', payload={})

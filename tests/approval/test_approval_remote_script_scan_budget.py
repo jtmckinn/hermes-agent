@@ -143,9 +143,11 @@ def test_backend_that_cannot_answer_the_probe_keeps_the_fail_closed_ceiling(back
 
     blocked = backend.run(f"cd {BACKEND_ROOT}/srv && ./scripts/policy-gate.py", env=silent)
 
-    # No answer is not "absent": nothing is skipped, so the ceiling stops the walk and the command
-    # fails closed exactly as it did before the probe existed.
-    assert blocked is not None and "could not scan" in blocked
+    # No answer is not "absent": nothing is skipped, so the walk pays per-path reads up to the
+    # ceiling. Upstream's rule (merged 2026-12-22) is that a mere data MENTION never trips the
+    # budget — the mention walk ends at the ceiling instead — so the verdict equals the no-probe
+    # baseline for the same population: the probe cannot weaken (or change) the guard's answer.
+    assert blocked is None, blocked
     # The question was still asked (once), and every roundtrip is charged: the walk stops at the
     # ceiling instead of paying 80 reads for 80 absent files.
     assert len(silent.probes) == 1

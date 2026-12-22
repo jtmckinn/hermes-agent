@@ -119,10 +119,16 @@ def _reanchor(agent: Any, messages: list[Any], user_message: Any) -> int:
     api_content stamp, injection site and persist-override row hit the same dict."""
     from agent.turn_context import reanchor_current_turn_user_idx
 
-    # Prefer staged UID; retain delivery identity only for legacy unstaged callers.
+    # Prefer staged UID; retain delivery identity only for legacy unstaged callers. Only a Bot Chat
+    # delivery id (``bot:<delivery_id>``) may stand in for the UID: an ordinary platform message id
+    # (e.g. Telegram ``12345``) is not a message UID, and passing it would fail the turn closed (-1)
+    # instead of running the text rule an unstaged human turn has always used.
+    from session_rules.turns import is_inbound_bot_delivery_id
+
+    _platform_id = getattr(agent, "_persist_user_message_platform_id", None)
     idx = reanchor_current_turn_user_idx(
         messages, user_message, getattr(agent, "_current_turn_message_uid", None)
-        or getattr(agent, "_persist_user_message_platform_id", None),
+        or (_platform_id if is_inbound_bot_delivery_id(_platform_id) else None),
     )
     agent._persist_user_message_idx = idx
     return idx

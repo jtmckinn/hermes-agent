@@ -277,4 +277,9 @@ def test_non_delivery_turns_keep_the_existing_contract(platform_message_id):
     with executing_inbound_request_marked(agent, msgs):
         assert ACTIVE_INBOUND_REQUEST_KEY not in wake
         assert ContextCompressor._is_actionable_user_turn(wake) is False
-    assert reanchor_current_turn_user_idx(msgs, "deploy the fix", platform_message_id) == 0
+    # Through the production seam: upstream's third parameter is the staged message UID, so an
+    # unstaged turn's ordinary platform id must reach the text rule, never the UID lookup.
+    from agent.turn_context_compaction import _reanchor
+
+    assert _reanchor(agent, msgs, "deploy the fix") == 0
+    assert agent._persist_user_message_idx == 0
