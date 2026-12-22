@@ -16,6 +16,29 @@ import { portalComposerCopy } from './portal-composer-copy'
 import { simplifiedAgentsCopy } from './simplified-agents'
 
 export const arOverrides = {
+  githubPrLink: {
+    stateMerged: 'مدموج',
+    stateOpen: 'مفتوح',
+    stateDraft: 'مسودة',
+    stateClosed: 'مغلق',
+    branch: 'الفرع',
+    privateRepo: 'مستودع خاص'
+  },
+  linearIssueLink: {
+    stateTriage: 'الفرز',
+    stateBacklog: 'قائمة الانتظار',
+    stateUnstarted: 'للتنفيذ',
+    stateStarted: 'قيد التنفيذ',
+    stateCompleted: 'مكتمل',
+    stateCanceled: 'ملغى',
+    priorityUrgent: 'عاجل',
+    priorityHigh: 'عالية',
+    priorityMedium: 'متوسطة',
+    priorityLow: 'منخفضة',
+    priority: 'الأولوية',
+    assignee: 'المكلّف',
+    labels: 'التصنيفات'
+  },
   simplifiedAgents: simplifiedAgentsCopy['ar'],
   gatewayGroupOpen: {
     opening: 'جارٍ فتح محادثة المجموعة…',
@@ -23,7 +46,16 @@ export const arOverrides = {
     missing: 'لم تعد محادثة المجموعة هذه موجودة.'
   },
 
+  chatAgentChip: {
+    hideAgentName: 'إخفاء اسم الوكيل',
+    showAgentName: 'إظهار اسم الوكيل'
+  },
+
   catalog: {
+    searchCategories: 'البحث في الفئات',
+    noCategoryMatches: (query: string) => `لا توجد فئات تطابق «${query}».`,
+    clearSearch: 'مسح البحث',
+    showAllCategories: (count: number) => `عرض الكل (${count})`,
     add: 'إضافة',
     added: 'تمت الإضافة',
     discover: 'اكتشف',
@@ -34,6 +66,7 @@ export const arOverrides = {
     newest: 'الأحدث',
     recentlyUpdated: 'المحدثة مؤخرًا',
     mostUsed: 'الأكثر استخدامًا',
+    relevance: 'الصلة',
     updateAvailable: 'تحديث',
     updatesAvailable: (count: number) => `التحديثات · ${count}`,
     alphabetical: 'الاسم',
@@ -132,6 +165,15 @@ export const arOverrides = {
     ...arChat.composer,
     redirect: 'إعادة توجيه التشغيل الحالي',
     queueLostNote: 'فُقد الدور أثناء إعادة التشغيل',
+    workerChecking: 'جارٍ التحقق من التشغيل السابق',
+    workerPaused: 'تم إيقاف المحادثة مؤقتًا. قد يكون التشغيل السابق مستمرًا.',
+    workerStillPaused: 'لا تزال المحادثة متوقفة مؤقتًا. قد يكون التشغيل السابق مستمرًا.',
+    workerCheckAgain: 'التحقق مجددًا',
+    workerInspect: 'عرض التقدم',
+    workerLeavePaused: 'الإبقاء على الإيقاف المؤقت',
+    workerCheckFailed: 'تعذر التحقق من التشغيل السابق. لا تزال المحادثة متوقفة مؤقتًا.',
+    workerNoProgress: 'لم يتم حفظ أي تقدم بعد.',
+    workerReadFailed: 'تعذرت قراءة التقدم المحفوظ.',
     restoreImageDraft: 'استعادة مسودة الصورة',
     queueCancelFailed: 'تعذّر إزالة الدور المنتظر',
     queueLostDiscard: 'تجاهل',

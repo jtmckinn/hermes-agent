@@ -142,8 +142,18 @@ def main():
                         assert receipt['pid_preserved'] and receipt['managed_dead'], receipt
                     elif peer.mode == 'crash':
                         import signal
+                        bound = conn.execute(
+                            "SELECT payload FROM task_events WHERE task_id=? AND run_id=? "
+                            "AND kind='worker_bound' ORDER BY id DESC LIMIT 1",
+                            (tid, params['run_id'])).fetchone()
+                        assert bound, 'blocked model must belong to a bound managed worker'
+                        receipt['managed_pid'] = json.loads(bound[0])['pid']
                         # Windows has no SIGKILL; os.kill there is TerminateProcess for any signal.
                         os.kill(active.worker_pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
+                        # Keep inference blocked until the submitter watcher observes the death.
+                        # Releasing immediately races its 1 s tick and can complete the card first.
+                        wait_for(lambda: not kb._pid_alive(receipt['managed_pid']))
+                        receipt['managed_dead'] = True
                     peer.release.set()
                     if peer.mode != 'timeout':
                         wait_for(lambda: not kb._pid_alive(active.worker_pid))

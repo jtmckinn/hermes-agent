@@ -80,7 +80,9 @@ def test_queue_full_parks_and_is_admitted_once_when_the_fifo_clears(home, monkey
 
     def deliver(home_, owner, message, *, delivery_id, notification_category="result"):
         admitted.append((delivery_id, message, notification_category))
-        return {"status": "queued", "message": message, "delivery_id": delivery_id}
+        # Occurrence-aware parks require a committed admission, not just a status word.
+        return {"status": "queued", "message": message, "delivery_id": delivery_id,
+                "admission_id": "admitted-" + delivery_id}
 
     monkeypatch.setattr(mailbox, "deliver_to_live_owner", deliver)
     drain_legacy_pending()

@@ -272,26 +272,46 @@ def test_drain_walks_profile_homes_not_just_the_root(tmp_path, monkeypatch):
     assert "no longer exists" in root_rec["error"]
 
 
-def test_legacy_pending_drain_walks_profile_homes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("available_store", [True, False])
+def test_legacy_pending_drain_walks_profile_homes(tmp_path, monkeypatch, available_store):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    # Walk coverage must reach transport; an inaccessible store is discovery uncertainty.
+    target = tmp_path / "available-target"
+    target.mkdir()
+    if available_store:
+        (target / "state.db").write_text("")
     parked_dir = tmp_path / "profiles" / "1up" / "cron" / "bot_chat_pending"
     parked_dir.mkdir(parents=True)
     parked = parked_dir / "p1.json"
     atomic_json_write(parked, {
         "id": "p1", "status": "queued", "content": "body",
-        "home": str(tmp_path / "vanished-target"), "job": dict(JOB),
+        "home": str(target), "job": dict(JOB),
         "parked_at": time.time_ns(), "sequence": 1, "attempts": 0,
         "for_failure": False,
     })
 
+    calls = []
+
     def boom(*a, **k):
+        calls.append(k)
+        # Post-dial uncertainty is resendable only through the exact idempotent door.
         raise RuntimeError("transport died")
 
     monkeypatch.setattr(mailbox, "find_canonical_live_owner",
                         lambda profile_home: {"session_id": "bot"})
     monkeypatch.setattr(mailbox, "deliver_to_live_owner", boom)
     legacy.drain_legacy_pending()
-    assert _read(parked)["status"] == "ambiguous"  # dispositioned, not skipped
+    record = _read(parked)
+    assert record["status"] == "queued"
+    assert len(calls) == int(available_store)
+    if available_store:
+        assert record["outcome_unconfirmed"] is True
+        assert record["last_error"] == "RuntimeError: transport died"
+        assert record["id"] == "p1"  # Retry keeps the same idempotent delivery identity.
+        assert record["delay"] == 30
+        assert record["attempts"] == 1
+    else:
+        assert record["attempts"] == 0  # Discovery uncertainty spends no attempt.
 
 
 def test_quarantine_never_overwrites_and_rows_carry_paths(home):

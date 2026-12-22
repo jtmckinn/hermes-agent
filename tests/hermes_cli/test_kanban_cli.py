@@ -322,4 +322,3 @@ def test_schedule_bogus_until_exits_nonzero(kanban_home, capsys):
     with kbc.connect() as conn:
         assert kb.get_task(conn, tid).status == "ready"
 
-
