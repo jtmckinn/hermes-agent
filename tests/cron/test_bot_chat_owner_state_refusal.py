@@ -140,7 +140,9 @@ async def test_a_parked_report_sent_through_the_delivery_queue_settles_only_afte
         return
     assert len(_admissions(wired)) == 1
     assert [r['status'] for r in _pending(wired)] == ['transferred']
-    assert settled_outcome('run-q') == 'delivered'
+    # Fleet contract: admission is not consumption. The run settles when the Bot Chat turn does
+    # (``bot_chat_occurrences.reconcile``), so a transferred park is still in flight here.
+    assert settled_outcome('run-q') is None
 
 
 @pytest.mark.asyncio

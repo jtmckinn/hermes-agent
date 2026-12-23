@@ -81,12 +81,13 @@ def _terminal(execution_id: str) -> Optional[tuple[str, Optional[str]]]:
     if not row or row["status"] not in _LEDGER_OUTCOME:
         return None
     if row["status"] == "delivered":
+        from cron.bot_chat_legacy import parked_outcome
         from cron.bot_chat_occurrences import pending_delivery
+        # A final refusal of the parked hand-off is an outcome; its occurrence stays unsettled.
+        if parked := parked_outcome(str(execution_id)):
+            return None if parked[0] == "queued" else parked
         if pending_delivery(execution_id):
             return None  # transport hand-off is not a completed Bot Chat turn
-    from cron.bot_chat_legacy import parked_outcome
-    if row["status"] == "delivered" and (parked := parked_outcome(str(execution_id))):
-        return None if parked[0] == "queued" else parked
     delivery_error = None
     if row["status"] in ("failed", "unknown"):
         delivery_error = str(row.get("error") or f"delivery {row['status']}")

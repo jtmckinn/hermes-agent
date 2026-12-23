@@ -197,8 +197,17 @@ def _observe(home, row):
             return 'held', winner, str(chain.get('error') or chain.get('reason') or 'redrive exhausted')[:1000]
         return 'pending', winner, None
     park = home / 'cron' / 'bot_chat_pending' / (key + '.json')
-    if park.is_file():
-        return 'pending', None, None  # the existing same-id park owns admission
+    try:
+        parked = json.loads(park.read_text(encoding='utf-8-sig'))
+    except FileNotFoundError:
+        parked = None
+    if parked is not None:
+        # The same-id park owns admission until it ends without one: refused for good, uncertain,
+        # or expired with no redrive chain. Reading that as pending hid the lost report forever.
+        status = parked.get('status')
+        if status in ('failed', 'ambiguous', 'expired'):
+            return 'held', None, str(parked.get('error') or f'parked delivery {status}')[:1000]
+        return ('suppressed' if status == 'suppressed' else 'pending'), None, None
     if (decision.get('status') == 'quarantined' and decision.get('replay') is True
             and decision.get('reason') in legacy.QUARANTINE_REPLAY_REFUSALS
             and not row['attempts_spent']):

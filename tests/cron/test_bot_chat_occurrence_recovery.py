@@ -521,3 +521,26 @@ def test_pending_delivery_of_pruned_execution_stays_observed(lane, monkeypatch):
     monkeypatch.setattr(tracker, 'ORPHAN_CLOSE_AFTER_NS', 0)
     tracker.reconcile()
     assert rows(home)[0]['writeback_done'] == 0, 'an unresolved delivery keeps being observed'
+
+
+@pytest.mark.parametrize('status, state', [('failed', 'held'), ('ambiguous', 'held'), ('expired', 'held'),
+                                           ('suppressed', 'suppressed'), ('queued', 'pending')])
+def test_a_park_that_ended_without_admission_is_not_in_flight(lane, status, state):
+    """A refused park kept its file, and the file alone read as pending: the run showed "delivery in
+    progress" forever and its loss was never booked."""
+    home, lane_state = lane
+    lane_state['refuse'] = 'queue_full'
+    job = jobs.create_job(prompt='p', schedule='every 1d', deliver='bot-chat')
+    scheduler.run_one_job(job)
+    scheduler.drain_delivery_queue({}, None)
+    [path] = (home / 'cron' / 'bot_chat_pending').glob('*.json')
+    record = json.loads(path.read_text(encoding='utf-8'))
+    path.write_text(json.dumps(dict(record, status=status, error='refused for good')), encoding='utf-8')
+    from cron.bot_chat_occurrences import reconcile
+    reconcile()
+    assert rows(home)[0]['state'] == state
+    saved = jobs.get_job(job['id'])
+    expected = {'held': 'delivery_failed', 'suppressed': 'ok', 'pending': 'delivery_queued'}[state]
+    assert saved['last_status'] == expected
+    if state == 'held':
+        assert 'refused for good' in saved['last_delivery_error']
