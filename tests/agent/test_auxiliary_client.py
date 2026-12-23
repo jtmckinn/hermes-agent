@@ -327,8 +327,10 @@ class TestMoaAggregatorSharedResolution:
         assert client is mock_client
         assert model == "anthropic/claude-opus-4.8"
         assert label == "main-agent(openrouter)"
-        assert mock_resolve.call_args.kwargs["provider"] == "openrouter"
-        assert mock_resolve.call_args.kwargs["model"] == "anthropic/claude-opus-4.8"
+        # Compression routes through the shared step-1 helper (positional); other tasks use kwargs.
+        args, kwargs = mock_resolve.call_args
+        assert (args[0] if args else kwargs["provider"]) == "openrouter"
+        assert (args[1] if len(args) > 1 else kwargs["model"]) == "anthropic/claude-opus-4.8"
 
 
 class TestBuildCallKwargsMaxTokens:

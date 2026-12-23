@@ -133,7 +133,7 @@ from agent.credential_pool_model_cooldowns import pool_failure_reason
 from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row
 from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, pool_for_aux_provider, runtime_header_name
 from agent.message_metadata import data_use_requirement, without_data_use
-from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
+from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length, is_local_endpoint
 from tools.connectors.data_use import bind_session_data_use, session_data_use
 from hermes_cli.config import get_hermes_home
 from hermes_cli.auth import has_usable_secret
@@ -4039,7 +4039,7 @@ def _try_main_agent_model_fallback(
     """Last-resort fallback to the main agent provider + model after the configured chain is exhausted.
     ``failed_model`` scoping per ``_failed_backend_skip``; same-URL custom endpoints serve many models,
     so a hung aux model says nothing about the main model's health. Returns (client, model, label) or (None, None, "")."""
-    if task == "compression":
+    if task == "compression" and _compression_capacity_equivalence_applies():
         # A switched session's working endpoint/auth is authoritative, not the profile default.
         target = _main_route_target(_normalize_main_runtime(None), task)
         provider, model, base_url, _, _ = target
@@ -4103,10 +4103,21 @@ def _try_main_agent_model_fallback(
 # ``get_model_context_length`` are passed through (we cannot prove a model is too small, so we do not block
 # it). This preserves the existing fallback surface for unrecognised/custom models while closing the gap on
 # the well-known ones.
+def _compression_capacity_equivalence_applies() -> bool:
+    """Served-capacity equivalence screening is a local-route fix: a summarizer must match a local
+    main's served window (llama.cpp/vLLM slots are deployment-sized, not catalog-sized). Cloud mains keep
+    the upstream catalog floor — demanding a 1M-capable summarizer for a 1M cloud main refuses every
+    real summarizer and silently degrades compression to the deterministic fallback."""
+    base_url = str(_normalize_main_runtime(None).get("base_url") or "")
+    return bool(base_url) and is_local_endpoint(base_url)
+
+
 def _task_minimum_context_length(task: Optional[str]) -> Optional[int]:
     """Minimum context length for an auxiliary task; None = no floor (only ``compression`` has one)."""
     if task != "compression":
         return None
+    if not _compression_capacity_equivalence_applies():
+        return MINIMUM_CONTEXT_LENGTH
     runtime = _normalize_main_runtime(None)
     if runtime.get("context_length"):
         return max(MINIMUM_CONTEXT_LENGTH, runtime["context_length"])
@@ -4131,7 +4142,8 @@ def _context_too_small(
     task: Optional[str], label: str, name_model: bool = False,
 ) -> Optional[str]:
     """Screen one fallback candidate by context window; returns the ``tried`` note when it is too small."""
-    if task == "compression":
+    local_compression = task == "compression" and _compression_capacity_equivalence_applies()
+    if local_compression:
         runtime = _normalize_main_runtime(None)
         main_provider, main_model, main_url, main_key, main_mode = _main_route_target(runtime, task)
         # Staying on the exact current route needs no capacity equivalence claim.
@@ -4149,7 +4161,7 @@ def _context_too_small(
             return None
         fb_ctx = _candidate_context_window(
             provider, model, base_url=str(entry.get("base_url") or ""), api_key=_fallback_entry_api_key(entry) or "")
-    if task == "compression" and fb_ctx is None:
+    if local_compression and fb_ctx is None:
         logger.warning("Auxiliary compression: skipping %s (context capacity unknown)", label)
         return f"{label} (context capacity unknown)"
     if fb_ctx is None or fb_ctx >= min_ctx:
