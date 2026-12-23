@@ -996,6 +996,65 @@ def heartbeat_worker(
     return True
 
 
+def note_loop_suspect(
+    conn: sqlite3.Connection, task_id: str, *, run_id: int, tool_name: str,
+    target_digest: str, args_preview: str, streak: int,
+) -> bool:
+    """Record a ``loop_suspect`` event for a worker repeating one call target.
+
+    t_6529b244 Gap 2: heartbeats prove a worker is BUSY; this names what it is busy
+    with when the same (tool, args) target runs tens of times ACROSS turns — activity
+    that is not progress (run1754 re-scanned the same announce outputs for 4 h while
+    every liveness check passed and the per-turn guardrail stayed silent because its
+    counters reset every turn). Board-visible evidence the dispatcher, gate reviewers,
+    and leg-watch lanes can consume; the notifier treats unknown kinds as silent, so
+    this never pages anyone by itself.
+
+    Deduped by a per-(run, target) ladder: the first note lands, further notes only at
+    >= 4x the previously recorded streak — a four-hour loop costs a handful of rows,
+    not one per repeat. Returns False when the run is no longer current or the note
+    deduped.
+    """
+    with _kb.write_txn(conn):
+        task_row = conn.execute(
+            "SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if task_row is None or task_row[0] != "running" or (task_row[1] or 0) != int(run_id):
+            return False
+        last_streak = 0
+        for ev_row in conn.execute(
+            "SELECT payload FROM task_events "
+            "WHERE task_id = ? AND kind = 'loop_suspect' AND run_id = ?",
+            (task_id, int(run_id)),
+        ):
+            payload = ev_row[0]
+            if not payload:
+                continue
+            try:
+                data = json.loads(payload)
+            except Exception:
+                continue
+            if not isinstance(data, dict) or data.get("target_digest") != target_digest:
+                continue
+            try:
+                last_streak = max(last_streak, int(data.get("streak") or 0))
+            except Exception:
+                continue
+        if last_streak and int(streak) < last_streak * 4:
+            return False
+        _kb._append_event(
+            conn, task_id, "loop_suspect",
+            {
+                "tool": tool_name,
+                "target": args_preview,
+                "target_digest": target_digest,
+                "streak": int(streak),
+            },
+            run_id=int(run_id),
+        )
+    return True
+
+
 def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str]:
     """Terminate workers whose per-task ``max_runtime_seconds`` has elapsed.
 

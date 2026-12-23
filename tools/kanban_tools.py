@@ -746,6 +746,36 @@ _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
 
 
+def note_worker_loop_suspect_from_env(
+    tool_name: str, args_preview: str, streak: int, target_digest: str
+) -> bool:
+    """Record a ``loop_suspect`` note for the current dispatcher-spawned worker; True iff
+    the event landed. Best-effort, never raises into the agent loop.
+
+    Scoped exactly like the auto-heartbeat: only the dispatcher's own worker process may
+    write (delegate children and in-process cron fires are not the worker's liveness —
+    a loop inside them is theirs to see, not the board's to claim). ``HERMES_KANBAN_RUN_ID``
+    pins the run row so a reclaimed run never gets another worker's note.
+    """
+    tid = os.environ.get("HERMES_KANBAN_TASK")
+    if not tid or _is_delegated_child_context() or not _is_dispatcher_owned_worker():
+        return False
+    run_id = _worker_run_id(tid)
+    if run_id is None:
+        return False
+    try:
+        from hermes_cli import kanban_db_dispatch as kbd
+
+        with _board(None, quiet_close=True) as (_kb, conn):
+            return bool(kbd.note_loop_suspect(
+                conn, tid, run_id=run_id, tool_name=tool_name,
+                target_digest=target_digest, args_preview=args_preview, streak=streak,
+            ))
+    except Exception:
+        logger.debug("loop-suspect note for %s failed", tid, exc_info=True)
+        return False
+
+
 def inject_new_comments_from_env(agent: Any) -> bool:
     """Steer new operator comments on the worker's task into ``agent``; True iff a
     steer was injected; never raises. Own comments (``_persisted_identity``) are skipped."""
