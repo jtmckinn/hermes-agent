@@ -592,7 +592,9 @@ _pm_repair = command_argv(sys.argv[1:])[:2] == ["pm", "repair"]
 # bootstrap from a linked worktree must not discover update/install state: that follows the
 # worktree's .git pointer and probes payload candidates beside the checkout, which may be the
 # operator's real Hermes home rather than test-owned state.
-_pytest_live_checkout = _pytest_owns_live_checkout(_root)
+# Only pytest's own process: a launcher a test starts inherits PYTEST_CURRENT_TEST too, and its
+# copied install's root equals its own __file__ root, but it must still activate its dependencies.
+_pytest_live_checkout = "pytest" in sys.modules and _pytest_owns_live_checkout(_root)
 if not _pm_repair and not _pytest_live_checkout:
     from hermes_cli.venv_sync import prepare_launch, relaunch_command
 
