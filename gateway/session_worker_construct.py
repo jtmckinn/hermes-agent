@@ -24,11 +24,12 @@ def construct_inputs(authority, policy, chat_id, source=None):
 def _fallback_chain(authority, policy):
     """The chain ``_build_fresh_agent`` gives an in-process turn. Ordinary sessions keep the
     profile refresh semantics (re-read per turn, last-known-good per home); a config-only session
-    takes its frozen explicit snapshot (never the profile); safe mode carries none, nor does a
-    Kanban card marked ``no_fallback`` (its pinned route or a failed run)."""
+    takes its frozen explicit snapshot (never the profile); a following session takes the turn's one
+    profile read, whose ``providers`` its entries name; safe mode carries none, nor does a Kanban
+    card marked ``no_fallback`` (its pinned route or a failed run)."""
     if policy.safe_mode or json.loads(getattr(policy, 'kanban_json', None) or '{}').get('no_fallback'):
         return None
-    if policy.ignore_user_config:
+    if policy.ignore_user_config or policy.followed_sections:
         from hermes_cli.fallback_config import get_fallback_chain
         return get_fallback_chain(policy.config(authority)) or None
     refresh = getattr(authority.runner, '_refresh_fallback_model', None)

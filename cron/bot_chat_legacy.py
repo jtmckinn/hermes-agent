@@ -185,6 +185,14 @@ def _malformed(record: dict) -> str:
     return ""
 
 
+def _sender_fields(record: dict) -> dict:
+    """Cron output paints as a background notice. A parked A2A message is its sender's words, and
+    the owner refuses a notice that names an author."""
+    if isinstance(record.get("author"), dict):
+        return {"author": record["author"]}
+    return {} if record.get("raw") else {"presentation": "notice"}
+
+
 def _dispose(path: Path, record: dict) -> bool:
     """Decide one queued record in place; False leaves it queued for a later tick."""
     from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM, bot_chat_message
@@ -247,7 +255,7 @@ def _dispose(path: Path, record: dict) -> bool:
             receipt = deliver_to_live_owner(
                 home, owner, message,
                 delivery_id=record["id"],
-                **({"author": record["author"]} if isinstance(record.get("author"), dict) else {}),
+                **_sender_fields(record),
                 notification_category="diagnostic" if for_failure else "result")
         except Exception as exc:
             # The door is idempotent per id (a replay returns the existing receipt), so the
@@ -544,7 +552,7 @@ def _dispose_quarantine(path: Path, record: dict) -> bool:
             receipt = deliver_to_live_owner(
                 home, owner, message,
                 delivery_id=rid,
-                **({"author": record["author"]} if isinstance(record.get("author"), dict) else {}),
+                **_sender_fields(record),
                 notification_category="diagnostic" if for_failure else "result")
         except Exception as exc:
             record["last_error"] = f"{type(exc).__name__}: {exc}"[:300]
