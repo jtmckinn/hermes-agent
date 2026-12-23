@@ -547,13 +547,14 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
     """Never replay started work. Spare only the declared surviving worker for the same turn."""
     def write(conn):
         _epoch(conn, epoch)
-        # A queued input never ran and cannot run after its target has ended.
-        # Keep its payload and retry identity, exposing the loss rather than
-        # replaying it into a replacement session or leaving a permanent ghost.
+        # A queued Bot Chat delivery is for the bot's current chat, so it must not run in one
+        # that has ended. Keep its payload and retry identity: its receipt then reports the loss.
+        # Any other input (an app prompt, a goal or kanban continuation) has no receipt to report
+        # it, and boot recovery runs or settles it on the ended session: leave it queued.
         ended_targets = conn.execute(
             "SELECT DISTINCT a.target_session_id FROM session_admissions a "
             "JOIN sessions s ON s.id=a.target_session_id "
-            "WHERE a.status='queued' AND s.ended_at IS NOT NULL").fetchall()
+            "WHERE a.status='queued' AND a.request_id LIKE 'bot:%' AND s.ended_at IS NOT NULL").fetchall()
         for target in ended_targets:
             # Compression ends a physical segment, not its logical FIFO; nor does a local
             # conversation's canonical reset: its FIFO stays on the creation id while the
@@ -561,7 +562,7 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
             leaf = _canonical_chain(conn, _local_entry(conn, target[0]))[-1]
             if _session(conn, leaf)['ended_at'] is not None:
                 conn.execute("UPDATE session_admissions SET status='terminal',outcome='session_ended' "
-                             "WHERE status='queued' AND target_session_id=?", (target[0],))
+                             "WHERE status='queued' AND request_id LIKE 'bot:%' AND target_session_id=?", (target[0],))
         from ..workers._runtime_workers import retire_stale_children, transfer_detached_workers
         transfer_detached_workers(conn, epoch)
         retire_stale_children(conn, epoch)
