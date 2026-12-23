@@ -787,12 +787,29 @@ def bot_chat_message(job: dict, content: str) -> str:
     # The authority coalesces byte-identical envelopes inside its pin-grace
     # window. Distinct report occurrences must remain distinct even when an
     # older identical report settled late. Parks retain this execution stamp.
-    occurrence = (f" (execution {job['execution_id']})" if job.get("execution_id") else "")
+    # The run time lets a reader (and ``gateway.late_report``) tell a queued copy from a live one.
+    ran_at = f", run at {job['_report_ran_at']}" if job.get("_report_ran_at") else ""
+    occurrence = (f" (execution {job['execution_id']}){ran_at}" if job.get("execution_id") else "")
     return (
         f'[Cronjob "{job_name}" output{occurrence} — '
         f"scheduled job, not the user. Review it, act on anything that needs action, and "
         f"summarize for the chat.]\n\n{content}"
     )
+
+
+def _report_ran_at(job: dict) -> Optional[str]:
+    """When this output's run was claimed, from its ledger row: the same value on every hand-off of
+    one execution, so it never changes the message (and so the delivery id). None when unknown."""
+    if not job.get("execution_id"):
+        return None
+    from datetime import datetime
+    try:
+        from cron.executions import get_execution
+        row = get_execution(str(job["execution_id"]))
+        return datetime.fromisoformat(row["claimed_at"]).isoformat(timespec="seconds") if row else None
+    except Exception:  # a missing stamp must never cost the report itself
+        logger.warning("Job '%s': run time unavailable for its Bot Chat report", job.get("id", "?"), exc_info=True)
+        return None
 
 
 def _owner_state_refusals() -> frozenset:
@@ -869,6 +886,12 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     # Every durable recovery copy must contain the same scrubbed body as the
     # admitted envelope, not a second unredacted copy of script/model output.
     content = _redact_cron_payload(content, "bot-chat recovery payload")
+    # Recovery copies keep this stamp with the job; a copy stored without one renders as it was sent.
+    ran_at = _report_ran_at(job)
+    if ran_at:
+        job["_report_ran_at"] = ran_at  # in place: callers read the receipts back from this dict
+    else:
+        job.pop("_report_ran_at", None)
     message = bot_chat_message(job, content)
     # Bound before the try: the transient-refusal handler below parks under the SAME id it was
     # refused with, and an exception raised earlier must not invent an unbound one.

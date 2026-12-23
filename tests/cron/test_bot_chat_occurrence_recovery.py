@@ -331,6 +331,69 @@ def test_identical_report_text_from_distinct_occurrences_is_not_the_same_envelop
     assert bot_chat_message(first, 'unchanged') != bot_chat_message(second, 'unchanged')
 
 
+def test_every_hand_off_of_one_run_carries_the_same_run_time(lane):
+    """The stamp is in the message, so in the delivery id: a replay must not re-date the report."""
+    from datetime import datetime
+    home, state = lane
+    job = jobs.create_job(prompt='p', schedule='every 1d', deliver='bot-chat')
+    scheduler.run_one_job(job)
+    scheduler.drain_delivery_queue({}, None)
+    row = rows(home)[0]
+    claimed = datetime.fromisoformat(executions.get_execution(row['execution_id'])['claimed_at'])
+    stamp = claimed.isoformat(timespec='seconds')
+    assert json.loads(row['job_json'])['_report_ran_at'] == stamp
+    state['refuse'] = None
+    from cron.bot_chat_legacy import drain_quarantined
+    from cron.bot_chat_occurrences import reconcile
+    drain_quarantined()
+    (receipt,) = state['receipts'].values()
+    assert f"(execution {row['execution_id']}), run at {stamp} — " in receipt['message']
+    receipt['status'] = 'settled'
+    reconcile()
+    assert rows(home)[0]['state'] == 'settled'  # its digest still matches the original intent
+
+    from cron.scheduler_delivery import _deliver_to_bot_chat
+    fired = {'id': job['id'], 'name': job['name'], 'execution_id': row['execution_id']}
+    sent = []
+    for _ in range(2):
+        before = len(state['sends'])
+        _deliver_to_bot_chat(dict(fired), 'same run', '')
+        sent += state['sends'][before:]
+    assert len(set(sent)) == 1
+
+
+@pytest.mark.parametrize('withdrawn, outcome', [(True, 'suppressed'), (None, 'failed')])
+def test_a_withdrawn_report_is_a_choice_but_a_stopped_turn_is_not(lane, withdrawn, outcome):
+    """Clearing a stale copy from the queue must not raise a fresh delivery-failure alert."""
+    home, state = lane
+    state['refuse'] = None
+    job = jobs.create_job(prompt='p', schedule='every 1d', deliver='bot-chat')
+    scheduler.run_one_job(job)
+    scheduler.drain_delivery_queue({}, None)
+    (receipt,) = state['receipts'].values()
+    receipt.update(status='cancelled', admission_id='a', **({'withdrawn': True} if withdrawn else {}))
+    from cron.bot_chat_occurrences import reconcile
+    reconcile()
+    row = rows(home)[0]
+    assert row['state'] == ('suppressed' if withdrawn else 'held')
+    assert executions.get_execution(row['execution_id'])['delivery_outcome'] == outcome
+    assert bool(jobs.get_job(job['id']).get('last_delivery_error')) is not bool(withdrawn)
+
+
+def test_a_missing_run_time_never_costs_the_report(lane, monkeypatch):
+    _home, state = lane
+    state['refuse'] = None
+    from cron.scheduler_delivery import _deliver_to_bot_chat
+
+    def broken(execution_id):
+        raise sqlite3.OperationalError('locked')
+
+    monkeypatch.setattr(executions, 'get_execution', broken)
+    _deliver_to_bot_chat({'id': 'j', 'name': 'audit', 'execution_id': 'exec'}, 'notice', '')
+    (receipt,) = state['receipts'].values()
+    assert '(execution exec) — ' in receipt['message'] and receipt['message'].endswith('notice')
+
+
 def test_closed_unadmitted_twin_follows_only_its_declared_winner(lane):
     home, state = lane
     job = jobs.create_job(prompt='p', schedule='every 1d', deliver='bot-chat')

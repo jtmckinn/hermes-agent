@@ -57,6 +57,8 @@ async def _cancel(connection, params):
             status = 'stopping'  # a running turn was told to stop; its receipt reports how it ended
             if answer['status'] == 'terminal':
                 status = 'cancelled' if answer.get('outcome') == 'cancelled' else 'finished'
+                if withdrawn and status == 'cancelled' and not answer.get('execution_generation'):
+                    record['withdrawn'] = True  # it never started: cron books this as a choice, not a lost report
             elif answer['status'] == 'started' and _returned(authority, ref, answer['execution_generation']):
                 status = 'finished'  # its turn already returned: the Stop had nothing left to stop
         elif withdrawn:
