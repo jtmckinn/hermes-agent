@@ -155,8 +155,11 @@ def _active_uid_dedupe(
     this guard. ``compacted = 1`` is part of the probe, not an optimization: a REWOUND row
     (``active = 0, compacted = 0``) means the user took that turn back, and a restored copy of it MUST insert
     again — pinned by ``tests/contracts/conversation/test_restored_from_store_contract.py::test_a_restored_copy_of_a_rewound_row_is_inserted``.
-    Active rows come back newest-first so a session holding both generations matches the live one first;
-    archived rows carry no uid index, so they are found through the ``(session_id, active, timestamp)`` index
+    The NEWEST inactive copy decides which of the two a message is: compaction also marks the superseded original
+    of a carried tail row ``compacted = 0``, and a message archived once can be rewound in a later copy.
+    Neither probe orders its rows (``_same_as_stored`` accepts any match): ``ORDER BY id`` moves the active probe
+    from the uid index onto a walk of the whole session, inside the write lock (0.2 -> 104 ms at 77k rows).
+    Archived rows carry no uid index, so they are found through the ``(session_id, active, timestamp)`` index
     by the timestamp every copy of a re-handed message preserves — the same lookup shape
     ``._stored_reads`` uses for archived handoff copies, and an indexed probe, never a session scan.
     """
@@ -174,20 +177,22 @@ def _active_uid_dedupe(
     durable: dict[str, list[sqlite3.Row]] = {}
     for chunk in _id_chunks(candidate_uids):
         for row in conn.execute(
-            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND message_uid IN ({_placeholders(chunk)})"
-            " ORDER BY id DESC",
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND message_uid IN ({_placeholders(chunk)})",
             (session_id, *chunk),
         ).fetchall():
             durable.setdefault(row["message_uid"], []).append(row)
     stamps = sorted({float(msg["timestamp"]) for msg in candidates if isinstance(msg.get("timestamp"), (int, float))})
+    archived: dict[str, list[sqlite3.Row]] = {}
     for chunk in _id_chunks(stamps):
         for row in conn.execute(
-            f"SELECT * FROM messages WHERE session_id = ? AND active = 0 AND compacted = 1"
-            f" AND timestamp IN ({_placeholders(chunk)})",
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 0 AND timestamp IN ({_placeholders(chunk)})",
             (session_id, *chunk),
         ).fetchall():
             if row["message_uid"] in uid_set:
-                durable.setdefault(row["message_uid"], []).append(row)
+                archived.setdefault(row["message_uid"], []).append(row)
+    for uid, rows in archived.items():
+        if max(rows, key=lambda row: int(row["id"]))["compacted"]:
+            durable.setdefault(uid, []).extend(row for row in rows if row["compacted"])
     return durable
 
 
