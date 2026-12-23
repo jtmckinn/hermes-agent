@@ -1259,6 +1259,14 @@ def _apply_agent_section(agent, _agent_cfg):
         agent._auto_recovery_cycles = max(int(_agent_section.get("auto_recovery_cycles", 5)), 0)
     except (TypeError, ValueError):
         agent._auto_recovery_cycles = 5
+    # Wall-clock bound on the same ladder. The cycle count alone only covers ~8 min, which is
+    # shorter than a self-hosted engine restart, so longer outage = discarded worker session.
+    from agent.turn_recovery_autorecover import DEFAULT_RECOVERY_BUDGET_S
+    try:
+        agent._auto_recovery_seconds = max(float(_agent_section.get("auto_recovery_seconds",
+                                                                   DEFAULT_RECOVERY_BUDGET_S)), 0.0)
+    except (TypeError, ValueError):
+        agent._auto_recovery_seconds = DEFAULT_RECOVERY_BUDGET_S
 
 
 def _positive_int(raw: Any, *, reject: tuple = ()) -> Optional[int]:

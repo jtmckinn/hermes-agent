@@ -126,6 +126,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # visible "retrying automatically" countdown instead of ending the turn. Esc/interrupt stops
         # the wait; auth/format/billing/policy errors never enter. 0 disables.
         "auto_recovery_cycles": 5,
+        # Wall-clock budget (seconds) for that same ladder. The cycle count alone covers ~8 min
+        # (5 cycles x ~40 s of attempts + waits), which is shorter than a self-hosted engine
+        # restart, so every longer outage ended live worker sessions mid-task: on the QFN route
+        # 74 of 84 rate_limited exits fell inside an engine down-window (0.1-31 min per restart).
+        # Past `auto_recovery_cycles` the wait grows 60/120/240/300 s (capped), so this budget
+        # costs ~14 wakes. 0 restores the count-only bound (give up after `auto_recovery_cycles`).
+        "auto_recovery_seconds": 2400,
         # Seconds the Codex/Responses stream may keep reading after its terminal frame so the relay
         # finalizer can run. Relays that never close the SSE socket after response.completed would
         # otherwise wedge the turn until the idle watchdog discards the already-billed response

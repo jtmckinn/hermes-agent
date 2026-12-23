@@ -1342,6 +1342,13 @@ agent:
   # Set 0 to disable (default 5).
   # auto_recovery_cycles: 5
 
+  # Wall-clock budget (seconds) for that same ladder. The cycle count alone covers roughly
+  # 8 minutes (5 cycles x ~40s of attempts plus their waits), which is shorter than a
+  # self-hosted engine restart: on a route that stays down longer, every live session died
+  # mid-task anyway. Past auto_recovery_cycles the wait grows 60/120/240/300s (capped), so
+  # the whole budget costs about 14 wakes. Set 0 for the old count-only bound (default 2400).
+  # auto_recovery_seconds: 2400
+
   # After the agent edits code without fresh passing verification, nudge it to
   # verify before finishing. Off by default (false). Set true to force it on
   # everywhere, or "auto" for the surface-aware mode: on for interactive
