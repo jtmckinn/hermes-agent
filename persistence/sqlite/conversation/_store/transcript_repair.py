@@ -99,10 +99,35 @@ def _active_logical_message_row(
     ).fetchone()
 
 
+def _archived_logical_message_row(
+    conn: sqlite3.Connection, session_id: str, role: str, message_uid: str | None, timestamp: Any,
+) -> Mapping[str, Any] | None:
+    """Newest row ARCHIVED BY COMPACTION for one durable logical message, or None.
+
+    The companion of ``_active_logical_message_row`` for a dict the re-insert guard skipped because its uid is
+    durable ONLY as a compaction archive: the caller must still resolve the write to a real row, or the batch
+    outcome has no row to report. Found through the ``(session_id, active, timestamp)`` index — archived rows
+    carry no uid index (``idx_messages_session_uid`` is partial on ``active = 1``), and every physical copy of a
+    logical message preserves the durable ``timestamp``, so that triple is the indexed key; role and uid are then
+    matched exactly. Same-timestamp rows in one session are few (that is what the copies share), so the scan is
+    bounded.
+    """
+    if message_uid is None or timestamp is None:
+        return None
+    best = None
+    for row in conn.execute(
+        "SELECT * FROM messages WHERE session_id = ? AND active = 0 AND compacted = 1 AND timestamp = ?",
+        (session_id, float(timestamp)),
+    ):
+        if row["role"] == role and row["message_uid"] == message_uid and (best is None or int(row["id"]) > int(best["id"])):
+            best = row
+    return best
+
+
 def _active_uid_dedupe(
     conn: sqlite3.Connection, session_id: str, messages: list[dict[str, Any]]
 ) -> dict[str, list[sqlite3.Row]]:
-    """ACTIVE durable rows by uid among *messages*' restored, no-snapshot, no-``_row_id`` rows — the re-insert guard.
+    """Durable rows by uid among *messages*' restored, no-snapshot, no-``_row_id`` rows — the re-insert guard.
 
     Only a row the agent flush marked ``RESTORED_FROM_STORE`` (it saw that uid durable in this session) is a
     candidate: a copied uid alone is never proof, so a fresh identical message always inserts. A dict rebuilt
@@ -114,23 +139,55 @@ def _active_uid_dedupe(
     must reach the row, never be skipped here. Runs INSIDE the caller's write transaction (the same
     guarantee the repair path relies on: the active set cannot change between this read and the
     INSERT). A probe error fails the write like any other statement in it.
+
+    The probe covers rows ARCHIVED BY COMPACTION too, not only ``active = 1``. Compaction (and an
+    ``ARCHIVE_DROPPED`` replacement) moves a logical message out of the live set without retiring its uid,
+    and a marker-stripping replay (a compaction handoff that rebuilds the in-memory transcript,
+    ``_db_flush_failed``'s "healed" full replay, ``_db_flush_adopt_compression_tip``) re-hands the very same
+    dicts afterwards. Restricted to active rows, that replay passed the guard and INSERTed another physical
+    copy of a message that was already durable: measured 2026-12-21 across every profile on this host,
+    273 829 excess archived copies sharing an existing (session, ``message_uid``) — tool 155 302, assistant
+    109 970, user 8 557 — with ZERO duplicate groups among ``active = 1`` rows, so no live turn ever gained a
+    second copy (pve's owner Bot Chat alone carried 23 copies of one delivered cron payload, ids
+    71280..71486, one uid). Skipping is safe for the intentional re-writes: ``_same_as_stored`` still
+    requires a byte-identical replay, a genuine re-send mints a fresh uid in ``_stage_turn_user_message``,
+    and the ``/retry``/undo rewrite goes through ``replace_messages_in_transaction``, which never consults
+    this guard. ``compacted = 1`` is part of the probe, not an optimization: a REWOUND row
+    (``active = 0, compacted = 0``) means the user took that turn back, and a restored copy of it MUST insert
+    again — pinned by ``tests/contracts/conversation/test_restored_from_store_contract.py::test_a_restored_copy_of_a_rewound_row_is_inserted``.
+    Active rows come back newest-first so a session holding both generations matches the live one first;
+    archived rows carry no uid index, so they are found through the ``(session_id, active, timestamp)`` index
+    by the timestamp every copy of a re-handed message preserves — the same lookup shape
+    ``._stored_reads`` uses for archived handoff copies, and an indexed probe, never a session scan.
     """
-    candidate_uids = sorted({
-        uid
+    candidates = [
+        msg
         for msg in messages
         if isinstance(msg, dict)
         and msg.get(RESTORED_FROM_STORE) is True
         and not isinstance(msg.get("_row_id"), int)
         and not isinstance(msg.get(DB_ROW_SNAPSHOT), str)
-        and (uid := message_uid_or_none(msg))
-    })
+        and message_uid_or_none(msg)
+    ]
+    candidate_uids = sorted({uid for msg in candidates if (uid := message_uid_or_none(msg))})
+    uid_set = set(candidate_uids)
     durable: dict[str, list[sqlite3.Row]] = {}
     for chunk in _id_chunks(candidate_uids):
         for row in conn.execute(
-            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND message_uid IN ({_placeholders(chunk)})",
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND message_uid IN ({_placeholders(chunk)})"
+            " ORDER BY id DESC",
             (session_id, *chunk),
         ).fetchall():
             durable.setdefault(row["message_uid"], []).append(row)
+    stamps = sorted({float(msg["timestamp"]) for msg in candidates if isinstance(msg.get("timestamp"), (int, float))})
+    for chunk in _id_chunks(stamps):
+        for row in conn.execute(
+            f"SELECT * FROM messages WHERE session_id = ? AND active = 0 AND compacted = 1"
+            f" AND timestamp IN ({_placeholders(chunk)})",
+            (session_id, *chunk),
+        ).fetchall():
+            if row["message_uid"] in uid_set:
+                durable.setdefault(row["message_uid"], []).append(row)
     return durable
 
 
