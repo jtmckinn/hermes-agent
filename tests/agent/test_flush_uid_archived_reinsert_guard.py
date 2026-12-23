@@ -135,6 +135,33 @@ def test_archived_row_replay_that_changed_still_inserts(store, tmp_path):
     assert "edited after archiving" in [m["content"] for m in conversation(store, sid)]
 
 
+def test_no_delivery_is_lost_under_the_replay_saturation_loop(store, tmp_path):
+    """Card Do.2 non-loss leg: run the defect's own saturation loop — archived rows, a markerless
+    replay of everything already durable, plus one genuinely new delivery — five times.
+
+    Every distinct delivery must land exactly once. Before the fix the loop grows the store by the
+    replayed rows too; after it, only the new deliveries appear. Neither outcome may lose one.
+    """
+    agent = _make_agent(store, tmp_path)
+    sid = agent.session_id
+    delivered = []
+    for i in range(5):
+        batch = [{"role": "user", "content": f"[Cronjob daily] alert {i}", "timestamp": 5000.0 + i}]
+        if delivered:
+            # the saturated replay: everything already durable, handed over again without markers
+            batch = [
+                {k: v for k, v in row.items() if not k.startswith("_")}
+                for row in conversation(store, sid, ConversationRequest(view=TranscriptView.ALL))
+            ] + batch
+        agent._flush_messages_to_session_db(batch)
+        _archive_all_rows(store, sid)
+        delivered.append(f"[Cronjob daily] alert {i}")
+
+    stored = [m["content"] for m in conversation(store, sid, ConversationRequest(view=TranscriptView.ALL))]
+    for text in delivered:
+        assert stored.count(text) == 1, f"delivery lost or duplicated: {text!r} x{stored.count(text)}"
+
+
 def test_append_batch_reports_an_archived_replay_without_inserting(store, tmp_path):
     """The public contract leg: ``append_batch`` must answer a skipped archived replay with one
     outcome per row (never an exception over a row state it never wrote) and insert nothing.
