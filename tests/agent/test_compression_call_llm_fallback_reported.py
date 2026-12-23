@@ -122,3 +122,24 @@ def test_only_a_main_model_recovery_names_the_broken_compression_model(label, wa
 
     assert telemetry["fallback_used"] is True
     assert (compressor._last_aux_model_failure_model == "dead") is warns
+
+
+def test_declared_too_small_initial_route_hands_the_summary_to_the_main_model(tmp_path, monkeypatch, main_model_endpoint):
+    """Local main: an explicit summarizer DECLARING a window below the served main window is skipped
+    for the main route (no capacity claim needed) — never a hard abort onto the deterministic fallback."""
+    main_url, seen = main_model_endpoint
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    _write_config(tmp_path, {
+        "model": {"provider": "custom", "base_url": main_url, "api_key": "dummy", "default": "main-fake",
+                  "context_length": 64000},
+        "auxiliary": {"compression": {"provider": "custom", "base_url": _closed_port_url(), "api_key": "dummy",
+                                      "model": "small-summarizer", "context_length": 8192, "timeout": 20}},
+    })
+    compressor = ContextCompressor(model="main-fake", provider="custom", base_url=main_url, api_key="dummy",
+                                   config_context_length=64000, quiet_mode=True)
+
+    compressed = compressor.compress(_history(), force=True)
+
+    assert len(compressed) < 60 and seen == ["main-fake"]
+    assert compressor._last_compression_telemetry["fallback_used"] is True

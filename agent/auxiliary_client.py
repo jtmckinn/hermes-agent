@@ -4214,7 +4214,7 @@ def _try_configured_fallback_chain(
         if fb_client is not None and _fallback_lane(fb_client, resolved_model or fb_model, label) not in skip_lanes:
             too_small = _context_too_small(
                 entry, fb_provider, resolved_model or fb_model or "", min_ctx, task=task, label=label, name_model=True,
-            ) if resolved_model or task == "compression" else None
+            ) if resolved_model or (task == "compression" and _compression_capacity_equivalence_applies()) else None
             if too_small:
                 tried.append(too_small)
                 continue
@@ -4268,9 +4268,9 @@ def _try_main_fallback_chain(
     """Top-level main-agent fallback chain for a ``provider: auto`` auxiliary call: auto tasks honour the
     user's main fallback policy before the built-in discovery chain; read via ``get_fallback_chain`` so
     ``fallback_providers`` and legacy ``fallback_model`` keep the main agent's order."""
-    if task == "compression":
-        # Main-turn failover does not authorize moving a large summary to another endpoint.
-        # Compression can use its explicitly configured task chain, never inherit this chain.
+    if task == "compression" and _compression_capacity_equivalence_applies():
+        # Local mains only: main-turn failover does not authorize moving a slot-sized summary to
+        # another endpoint; local compression uses its explicitly configured task chain.
         return None, None, ""
     try:
         from hermes_cli.config import load_config_readonly
@@ -4422,7 +4422,7 @@ def _discovery_chain_allowed(main_provider: str, task: Optional[str] = None) -> 
     ``auxiliary.<task>``, ``fallback_providers``); guessing "whatever else is logged in" bills an
     account they never pointed this session at (xAI OAuth session with a dead token → every
     compression silently charged to a Nous Portal balance)."""
-    if task == "compression":
+    if task == "compression" and _compression_capacity_equivalence_applies():
         return False
     if (main_provider or "").strip().lower() in {"", "auto"}:
         return True
@@ -7338,27 +7338,56 @@ def _prepare_aux_request(
         task, provider, model, base_url, api_key)
     if api_mode:
         resolved_api_mode = api_mode
-    if task == "compression" and resolved_provider != "auto":
+    substitute = None
+    if task == "compression" and resolved_provider != "auto" and _compression_capacity_equivalence_applies():
         config = _get_auxiliary_task_config(task)
         candidates = [config] + list(config.get("fallback_chain") or [])
         entry = next((item for item in candidates if isinstance(item, dict)
                       and str(item.get("provider") or "") == resolved_provider
                       and str(item.get("model") or "") == str(resolved_model or "")
                       and str(item.get("base_url") or "").rstrip("/") == str(resolved_base_url or "").rstrip("/")), {})
-        rejected = _context_too_small(
-            dict(entry, base_url=resolved_base_url), resolved_provider, resolved_model or "",
-            _task_minimum_context_length(task), task=task, label="initial compression route")
+        # The explicitly configured route is the user's own choice: unknown capacity is honoured
+        # (a failure still walks the normal ladder); only a DECLARED window below the served main
+        # window is skipped, onto the task chain and then the current main route — never a hard
+        # abort that parks compression on the deterministic fallback.
+        min_ctx = _task_minimum_context_length(task)
+        declared = entry.get("context_length")
+        rejected = None
+        if (min_ctx is not None and isinstance(declared, int) and not isinstance(declared, bool)
+                and 0 < declared < min_ctx):
+            rejected = _context_too_small(
+                dict(entry, base_url=resolved_base_url), resolved_provider, resolved_model or "",
+                min_ctx, task=task, label="initial compression route")
         if rejected:
-            raise AuxiliaryClientUnavailable(rejected)
+            walk = dict(reason="initial route too small", failed_model=resolved_model,
+                        failed_base_url=resolved_base_url or "")
+            substitute = _try_configured_fallback_chain(task, resolved_provider, **walk)
+            if substitute[0] is None:
+                substitute = _try_main_agent_model_fallback(resolved_provider, task, **walk)
+            if substitute[0] is None:
+                raise AuxiliaryClientUnavailable(rejected)
+            logger.warning("Auxiliary compression: %s; using %s instead", rejected, substitute[2])
+            if route_info is not None:  # the caller's telemetry: its own route was not used
+                route_info.update(failed_model=resolved_model or "", failure=rejected,
+                                  fallback_label=substitute[2])
     task_extra_body = _get_task_extra_body(task)
     effective_extra_body = dict(task_extra_body)
     effective_extra_body.update(extra_body or {})
-    client, final_model, resolved_provider, effective_provider = _resolve_call_client(
-        task, provider=provider, model=model, base_url=base_url, api_key=api_key,
-        resolved_provider=resolved_provider, resolved_model=resolved_model,
-        resolved_base_url=resolved_base_url, resolved_api_key=resolved_api_key,
-        resolved_api_mode=resolved_api_mode, main_runtime=main_runtime, async_mode=async_mode,
-    )
+    if substitute is not None:
+        client, final_model, fb_label = substitute
+        if async_mode:
+            client, final_model = _to_async_client(client, final_model or "", is_vision=False)
+        resolved_provider = effective_provider = _fallback_provider_from_label(fb_label) or resolved_provider
+        resolved_model = final_model
+        resolved_base_url = str(getattr(client, "base_url", "") or "") or None
+        resolved_api_key = None
+    else:
+        client, final_model, resolved_provider, effective_provider = _resolve_call_client(
+            task, provider=provider, model=model, base_url=base_url, api_key=api_key,
+            resolved_provider=resolved_provider, resolved_model=resolved_model,
+            resolved_base_url=resolved_base_url, resolved_api_key=resolved_api_key,
+            resolved_api_mode=resolved_api_mode, main_runtime=main_runtime, async_mode=async_mode,
+        )
     effective_timeout = _effective_aux_timeout(task, timeout)
     # Codex-Responses-only: real SDK clients reject an unrecognized ``no_progress_timeout``
     # kwarg, so only resolve/forward it when the route is actually a Codex stream (#108104).
