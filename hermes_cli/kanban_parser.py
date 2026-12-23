@@ -204,6 +204,9 @@ _SPECS = [
         _arg("--provider", dest="provider_override",
              help="Provider the --model belongs to (passed as --provider <name> to "
                   "the worker). Requires --model."),
+        _arg("--no-fallback", action="store_true", dest="no_fallback",
+             help="Run on the pinned --model route or fail: the worker never uses the "
+                  "profile's fallback_providers. Requires --model."),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",
@@ -257,6 +260,11 @@ _SPECS = [
         _arg("--provider",
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
+        _arg("--no-fallback", action="store_true", default=None, dest="no_fallback",
+             help="Pinned route only: this card never uses the profile's fallback_providers. "
+                  "Omit both flags to keep the card's setting; cleared together with the model."),
+        _arg("--allow-fallback", action="store_false", default=None, dest="no_fallback",
+             help="Undo --no-fallback: the profile's fallback_providers apply again."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
     _cmd("reassign", [

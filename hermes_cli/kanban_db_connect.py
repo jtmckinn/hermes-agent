@@ -915,6 +915,8 @@ _LATER_TASK_COLUMNS = (
     # (t_4600783e). Additive with a constant default: an older build reading a
     # board written by this build is unaffected (mixed-code restart window).
     ("urgent", "urgent INTEGER NOT NULL DEFAULT 0"),
+    # Pinned route only: the worker gets no fallback chain. 0 = the profile chain, as before.
+    ("no_fallback", "no_fallback INTEGER NOT NULL DEFAULT 0"),
     # Wake deadline (epoch) of a ``scheduled`` park; NULL = woken only by unblock.
     ("scheduled_until", "scheduled_until INTEGER"),
 )

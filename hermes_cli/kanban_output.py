@@ -18,7 +18,7 @@ _TASK_DICT_FIELDS = (
     "urgent",
     "workspace_kind", "workspace_path", "branch_name", "project_id",
     "created_by", "created_at", "started_at", "completed_at", "result",
-    "skills", "max_runtime_seconds", "max_retries", "model_override", "provider_override",
+    "skills", "max_runtime_seconds", "max_retries", "model_override", "provider_override", "no_fallback",
     "session_id", "workflow_template_id", "current_step_key", "completion_contract", "last_failure_error",
     "scheduled_until",
 )
