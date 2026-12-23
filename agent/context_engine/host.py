@@ -82,6 +82,7 @@ def build_stock_compressor(
         config_context_length=context_length, provider=agent.provider, api_mode=agent.api_mode,
         abort_on_summary_failure=cs.abort_on_summary_failure, max_tokens=max_tokens(agent),
         model_thresholds=cs.model_thresholds, threshold_tokens_cap=cs.threshold_tokens,
+        threshold_tokens_scope=getattr(cs, "threshold_tokens_scope", "all"),
         proactive_prune_tokens=cs.proactive_prune_tokens,
         proactive_prune_min_result_chars=cs.proactive_prune_min_chars,
         proactive_prune_min_reclaim_tokens=cs.proactive_prune_min_reclaim,

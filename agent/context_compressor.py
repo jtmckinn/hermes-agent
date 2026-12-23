@@ -1829,6 +1829,26 @@ def _model_threshold_key_rank(key: str, model: str, provider: str) -> tuple[int,
     return (len(substr), 1) if scope.strip().lower() == provider and substr in model else None
 
 
+THRESHOLD_TOKENS_SCOPES = ("all", "local")
+
+
+def normalize_threshold_tokens_scope(value: Any) -> str:
+    """``compression.threshold_tokens_scope``: "local" (cap binds local/LAN inference servers only) or
+    "all" (upstream: every route). Anything else reads as "all" so a typo never drops a cap."""
+    text = str(value or "").strip().lower()
+    return text if text in THRESHOLD_TOKENS_SCOPES else "all"
+
+
+def route_is_local_server(base_url: Any, provider: Any) -> bool:
+    """A local/LAN inference server (one shared slot pool), never a DirectSDK/ACP ``process://`` provider."""
+    try:
+        from agent.process_transport import is_local_server
+        return bool(is_local_server(base_url, provider))
+    except Exception:
+        logger.debug("local-route classification failed", exc_info=True)
+        return False
+
+
 def resolve_model_threshold(
     model: str, model_thresholds: dict[str, float] | None, default: float, provider: str = "",
 ) -> float:
@@ -2403,7 +2423,9 @@ class ContextCompressor(
             logger.debug("compression cancellation check failed", exc_info=True)
             return False
 
-    def _derive_trigger(self, model: str, context_length: int, provider: str) -> tuple[float, float, int]:
+    def _derive_trigger(
+        self, model: str, context_length: int, provider: str, base_url: str | None = None,
+    ) -> tuple[float, float, int]:
         """``(base_percent, effective_percent, threshold_tokens)`` for a model/window, from the raw config
         value so a switch away from an overridden model falls back correctly. Pure: the one place the
         trigger math lives, shared by ``update_model`` and the switch guard's preview so the number the
@@ -2412,19 +2434,36 @@ class ContextCompressor(
         base_percent = resolve_model_threshold(model, self.model_thresholds, self._config_threshold_percent, provider)
         effective_percent = self._effective_threshold_percent(context_length, base_percent)
         threshold = self._compute_threshold_tokens(context_length, effective_percent, self.max_tokens)
-        cap = self._effective_threshold_cap(context_length)
+        # A preview for another provider without its base_url cannot reuse this runtime's URL.
+        if base_url is None:
+            base_url = self.base_url if provider in ("", self.provider) else ""
+        cap = self._effective_threshold_cap(context_length, base_url=base_url, provider=provider or self.provider)
         if cap is not None:
             threshold = min(threshold, cap)
         return base_percent, effective_percent, threshold
 
-    def _effective_threshold_cap(self, context_length: int) -> int | None:
-        """The configured ``threshold_tokens`` cap clamped to the window; None when no cap is configured."""
+    def _threshold_cap_applies(self, base_url: str | None = None, provider: str | None = None) -> bool:
+        """``threshold_tokens_scope: local`` binds the cap only on a local/LAN inference server route."""
+        if getattr(self, "threshold_tokens_scope", "all") != "local":
+            return True
+        return route_is_local_server(
+            self.base_url if base_url is None else base_url, self.provider if provider is None else provider)
+
+    def _effective_threshold_cap(
+        self, context_length: int, base_url: str | None = None, provider: str | None = None,
+    ) -> int | None:
+        """The configured ``threshold_tokens`` cap clamped to the window; None when no cap is configured
+        or ``threshold_tokens_scope`` excludes the (current, or previewed) route."""
+        if not self._threshold_cap_applies(base_url, provider):
+            return None
         cap = self.threshold_tokens_cap
         return min(cap, context_length) if cap is not None and cap > 0 else None
 
-    def preview_threshold_tokens(self, model: str, context_length: int, provider: str = "") -> int:
+    def preview_threshold_tokens(
+        self, model: str, context_length: int, provider: str = "", base_url: str | None = None,
+    ) -> int:
         """The trigger ``update_model`` would install, without mutating state."""
-        return self._derive_trigger(model, context_length, provider)[2]
+        return self._derive_trigger(model, context_length, provider, base_url)[2]
 
     def update_model(
         self, model: str, context_length: int, base_url: str = "", api_key: Any = "", provider: str = "",
@@ -2561,6 +2600,7 @@ class ContextCompressor(
         base_url: str = "", api_key: str = "", config_context_length: int | None = None, provider: str = "",
         api_mode: str = "", abort_on_summary_failure: bool = False, max_tokens: int | None = None,
         model_thresholds: dict[str, float] | None = None, threshold_tokens_cap: Any = None,
+        threshold_tokens_scope: str = "all",
         proactive_prune_tokens: int = 0, proactive_prune_min_result_chars: int = 8000,
         proactive_prune_min_reclaim_tokens: int = 4096, min_tail_user_messages: int = 1, tail_mode: str = "lean",
         custom_providers: list | None = None,
@@ -2579,6 +2619,7 @@ class ContextCompressor(
         self.threshold_percent = self._base_threshold_percent
         # Effective trigger = min(ratio threshold, cap); re-applied in update_model().
         self.threshold_tokens_cap = self._coerce_threshold_tokens_cap(threshold_tokens_cap)
+        self.threshold_tokens_scope = normalize_threshold_tokens_scope(threshold_tokens_scope)
         # Aux summariser window installed by the feasibility probe; None until it runs.
         self._aux_context_ceiling: int | None = None
         self.protect_first_n, self.protect_last_n = protect_first_n, protect_last_n
