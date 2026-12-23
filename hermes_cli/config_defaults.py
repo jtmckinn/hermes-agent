@@ -1885,6 +1885,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
         # pool while leaving other profiles idle. See #21582.
         "max_in_progress_per_profile": None,
+        # Per-profile exceptions to the cap above, e.g. {hermes-worker: 1}. A listed profile is counted across
+        # every board on this host. Same key as upstream PR #121098.
+        "max_in_progress_per_profile_overrides": {},
         # Bounded urgent admission lane (t_4600783e): when the host cap above is
         # full, cards explicitly marked urgent may start up to this many slots
         # OVER kanban.max_in_progress. 0 = lane closed; ceiling 4 (clamped, never

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import signal
+import logging
 import sqlite3
 import subprocess
 import sys
@@ -3043,9 +3044,71 @@ def _urgent_lane_rows(
         return []
 
 
+def per_profile_cap_overrides() -> dict[str, int]:
+    """``kanban.max_in_progress_per_profile_overrides`` as ``{profile: cap}``; bad entries are skipped with a warning.
+
+    Same key and meaning as upstream PR #121098: a named profile uses its own cap, everyone else keeps
+    ``max_in_progress_per_profile``. Read here, not in each caller, so the gateway, ``kanban daemon`` and the
+    dashboard's dispatch all enforce it. Drop this once upstream ships the key.
+    """
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = ((load_config_readonly() or {}).get("kanban") or {}).get("max_in_progress_per_profile_overrides")
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    caps = {}
+    for name, cap in raw.items():
+        if type(cap) is int and cap >= 1:
+            caps[str(name)] = cap
+        else:
+            logging.getLogger(__name__).warning(
+                "kanban.max_in_progress_per_profile_overrides.%s=%r ignored: need an integer >= 1", name, cap)
+    return caps
+
+
+class ProfileCaps(dict):
+    """Per-profile caps for one tick; ``default`` is the uniform cap or ``None``."""
+
+    default: Optional[int] = None
+
+    def at_cap(self, assignee: str, running: dict[str, int]) -> bool:
+        cap = self.get(assignee, self.default)
+        return cap is not None and running.get(assignee, 0) >= cap
+
+
+def _running_on_other_boards(assignees: set[str], board: Optional[str]) -> dict[str, int]:
+    """Running tasks per assignee on every board except ``board``, so an override holds across the host."""
+    counts: dict[str, int] = {}
+    try:
+        current = str(_kb.kanban_db_path(board=board).expanduser().resolve())
+        boards = _kb.list_boards(include_archived=False)
+    except Exception:
+        return counts
+    seen = {current}
+    for meta in boards:
+        try:
+            path = _kb.kanban_db_path(board=meta.get("slug") or _kb.DEFAULT_BOARD).expanduser().resolve()
+            if str(path) in seen or not path.exists():
+                continue
+            seen.add(str(path))
+            other = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2)
+            try:
+                for name, n in other.execute(
+                    "SELECT assignee, COUNT(*) FROM tasks WHERE status = 'running' GROUP BY assignee"):
+                    if name in assignees:
+                        counts[name] = counts.get(name, 0) + int(n)
+            finally:
+                other.close()
+        except Exception:
+            continue
+    return counts
+
+
 def _per_profile_admission_state(
-    conn: sqlite3.Connection, max_in_progress_per_profile: Optional[int],
-) -> tuple[Optional[int], dict[str, int]]:
+    conn: sqlite3.Connection, max_in_progress_per_profile: Optional[int], board: Optional[str] = None,
+) -> tuple[Optional[ProfileCaps], dict[str, int]]:
     """``(per_profile_cap, running per assignee)`` for this tick.
 
     Per-profile concurrency cap (#21582): when set, track how many workers each
@@ -3055,11 +3118,10 @@ def _per_profile_admission_state(
     normal loop and the urgent burst lane so the cap cannot be enforced
     differently on the two admission paths.
     """
-    per_profile_cap = (
-        max_in_progress_per_profile
-        if isinstance(max_in_progress_per_profile, int) and max_in_progress_per_profile > 0
-        else None
-    )
+    caps = ProfileCaps(per_profile_cap_overrides())
+    if isinstance(max_in_progress_per_profile, int) and max_in_progress_per_profile > 0:
+        caps.default = max_in_progress_per_profile
+    per_profile_cap = caps if caps or caps.default is not None else None
     per_profile_running: dict[str, int] = {}
     if per_profile_cap is not None:
         for prow in conn.execute(
@@ -3067,6 +3129,8 @@ def _per_profile_admission_state(
             "WHERE status = 'running' AND assignee IS NOT NULL GROUP BY assignee"
         ):
             per_profile_running[prow["assignee"]] = int(prow["n"])
+        for name, n in (_running_on_other_boards(set(caps), board) if caps else {}).items():
+            per_profile_running[name] = per_profile_running.get(name, 0) + n
     return per_profile_cap, per_profile_running
 
 
@@ -3080,7 +3144,7 @@ def _urgent_burst_admissions(
     board: Optional[str],
     failure_limit: int,
     spawn_fn,
-    per_profile_cap: Optional[int],
+    per_profile_cap: Optional[ProfileCaps],
     per_profile_running: dict[str, int],
     default_assignee: Optional[str],
     max_in_progress: Optional[int],
@@ -3303,7 +3367,7 @@ def _dispatch_lane_task(
     board: Optional[str],
     failure_limit: int,
     spawn_fn,
-    per_profile_cap: Optional[int],
+    per_profile_cap: Optional[ProfileCaps],
     per_profile_running: dict[str, int],
     urgent_lane: Optional[dict] = None,
 ) -> bool:
@@ -3343,7 +3407,7 @@ def _dispatch_lane_task(
     # must not be overwhelmed by a fan-out even with global headroom.
     if per_profile_cap is not None:
         current = per_profile_running.get(assignee, 0)
-        if current >= per_profile_cap:
+        if per_profile_cap.at_cap(assignee, per_profile_running):
             result.skipped_per_profile_capped.append((task_id, assignee, current))
             return False
     guard_reason = check_respawn_guard(conn, task_id, lane=lane)
@@ -3584,7 +3648,7 @@ def _any_spawnable_review(
     conn: sqlite3.Connection,
     review_rows: list[sqlite3.Row],
     *,
-    per_profile_cap: Optional[int] = None,
+    per_profile_cap: Optional[ProfileCaps] = None,
     per_profile_running: Optional[dict[str, int]] = None,
 ) -> bool:
     """Mirror review dispatch gates before reserving ready-lane capacity.
@@ -3605,7 +3669,7 @@ def _any_spawnable_review(
             continue
         if profile_exists is not None and not profile_exists(assignee):
             continue
-        if per_profile_cap is not None and running.get(assignee, 0) >= per_profile_cap:
+        if per_profile_cap is not None and per_profile_cap.at_cap(assignee, running):
             continue
         if check_respawn_guard(conn, row["id"], lane="review") is None:
             return True
@@ -3676,7 +3740,7 @@ def _dispatch_once_locked(
         result.urgent_lane = lane
         if lane is not None and lane.free > 0:
             per_profile_cap, per_profile_running = _per_profile_admission_state(
-                conn, max_in_progress_per_profile,
+                conn, max_in_progress_per_profile, board,
             )
             admitted = _urgent_burst_admissions(
                 conn, result, lane,
@@ -3759,7 +3823,8 @@ def _dispatch_once_locked(
         result.capacity_hold = CapacityHold(
             scope="lane",
             running=max(int(n) for (_tid, _lane, n) in result.skipped_per_profile_capped),
-            cap=int(per_profile_cap),
+            cap=max(per_profile_cap.get(who, per_profile_cap.default) or 0
+                    for (_tid, who, _n) in result.skipped_per_profile_capped),
             holders=[h for h in running_slot_holders(conn, board) if h.assignee in capped_lanes],
             ready_depth=depth, ready_oldest_age_s=oldest,
         )
