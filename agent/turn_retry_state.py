@@ -50,6 +50,9 @@ class TurnRetryState:
     auth_failover_attempted: bool = False
     # Post-exhaustion auto-recovery cycles spent on this API call (agent.auto_recovery_cycles caps it).
     auto_recovery_cycles_used: int = 0
+    # monotonic() stamp of the first recovery cycle, so agent.auto_recovery_seconds can bound the
+    # same ladder in wall-clock terms (a self-hosted restart outlives the counted cycles).
+    auto_recovery_started_at: float | None = None
 
     # Restart signals (read by the outer loop after the attempt)
     restart_with_compressed_messages: bool = False

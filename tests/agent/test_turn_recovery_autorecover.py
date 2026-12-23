@@ -1,5 +1,6 @@
 """Bounded post-exhaustion auto-recovery ladder (#85426, #107307): fallback first, transient
 outages only, visible on every surface, interrupt cancels."""
+import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -29,6 +30,7 @@ class _Agent:
     platform = "cli"
     _credential_pool = None
     _current_streamed_assistant_text = ""
+    _auto_recovery_seconds = 0.0
     _interrupt_requested = False
     sleep_outcome = None  # what the (patched) interruptible wait returns
 
@@ -157,3 +159,84 @@ def test_interrupt_during_ladder_wait_returns_interrupted_result():
     verdict, retry = _settle(agent, _Err(503, "down"))
     assert verdict.action == "return" and verdict.result["interrupted"] is True
     assert retry.auto_recovery_cycles_used == 1
+
+
+# ── Wall-clock bound (t_5251b040) ─────────────────────────────────────────────────────────────
+# The counted cycles alone are not a survivable outage bound: one cycle costs its 5 attempts plus
+# its wait, so 5 cycles cover ~8 min, while the fleet's own self-hosted engine restarted for
+# 0.1-31 min per event. 74 of 84 rate_limited worker exits fell inside one of those windows
+# (19.8/h during outages vs 0.18/h otherwise) and discarded sessions aged 1.5-19.5 h.
+
+
+def _budgeted_agent(**kwargs):
+    agent = _Agent(**kwargs)
+    agent._auto_recovery_seconds = 2400.0
+    return agent
+
+
+def test_ladder_keeps_parking_past_the_counted_cycles_while_budget_remains():
+    """RED on base: a route still down after cycle 5 ended the turn (worker exit 75, session lost)."""
+    agent = _budgeted_agent()
+    spent = TurnRetryState(primary_recovery_attempted=True, auto_recovery_cycles_used=5,
+                           auto_recovery_started_at=time.monotonic() - 600)
+    verdict, retry = _settle(agent, _Err(503, "down"), retry=spent)
+    assert verdict.action == "continue"
+    assert retry.auto_recovery_cycles_used == 6
+    assert "provider-recovery budget left" in agent.statuses[0]
+    assert not any("gave up" in s for s in agent.statuses)
+
+
+def test_ladder_gives_up_once_the_wall_clock_budget_is_spent():
+    """Parking must stay bounded: a genuinely dead provider cannot hold a worker forever."""
+    agent = _budgeted_agent()
+    spent = TurnRetryState(primary_recovery_attempted=True, auto_recovery_cycles_used=40,
+                           auto_recovery_started_at=time.monotonic() - 2500)
+    verdict, retry = _settle(agent, _Err(503, "down"), retry=spent)
+    assert verdict.action == "return" and verdict.result == {"failed": True}
+    assert retry.auto_recovery_cycles_used == 40
+    assert any("gave up after 5 cycles" in s and "of waiting" in s for s in agent.statuses)
+
+
+def test_zero_budget_restores_the_count_only_bound():
+    """`auto_recovery_seconds: 0` is the documented opt-out, so the old behaviour must be intact."""
+    agent = _budgeted_agent()
+    agent._auto_recovery_seconds = 0.0
+    spent = TurnRetryState(primary_recovery_attempted=True, auto_recovery_cycles_used=5,
+                           auto_recovery_started_at=time.monotonic() - 900)
+    verdict, _ = _settle(agent, _Err(503, "down"), retry=spent)
+    assert verdict.action == "return"
+    assert any(s == "⏳ Automatic recovery gave up after 5 cycles — the provider is still unavailable."
+               for s in agent.statuses)
+
+
+def test_first_cycle_stamps_the_recovery_clock():
+    agent = _budgeted_agent()
+    verdict, retry = _settle(agent, _Err(503, "down"))
+    assert verdict.action == "continue"
+    assert isinstance(retry.auto_recovery_started_at, float)
+
+
+def test_tail_schedule_grows_past_the_counted_cycles_and_stays_capped(monkeypatch):
+    """~14 wakes cover the whole budget instead of one provider hammering every 60 s, and the
+    counted cycles keep their documented 15/30/60/60/60 schedule untouched. (tests/agent/conftest
+    zeroes jittered_backoff for speed, so this lane restates the schedule jitter-free.)"""
+    from agent import retry_utils
+
+    def _jitterfree(attempt, *, base_delay, max_delay, jitter_ratio):
+        return min(base_delay * (2 ** (attempt - 1)), max_delay)
+    monkeypatch.setattr(retry_utils, "jittered_backoff", _jitterfree)
+
+    plain = _Err(503, "down")
+    assert [ladder_wait_seconds(c, plain) for c in (1, 2, 3, 4, 5)] == [15, 30, 60, 60, 60]
+    # 60 -> 120 -> 240 -> capped at 300 s.
+    assert [ladder_wait_seconds(c, plain) for c in (6, 7, 8, 9, 12)] == [60, 120, 240, 300, 300]
+
+
+def test_shipped_budget_covers_the_measured_engine_restart_population():
+    """The bound is evidenced, not guessed: the fleet's longest measured connection-refused engine
+    window was 30.9 min, so the shipped default must exceed it and agree with config_defaults."""
+    from agent.turn_recovery_autorecover import DEFAULT_RECOVERY_BUDGET_S
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    assert DEFAULT_RECOVERY_BUDGET_S >= 31 * 60
+    assert DEFAULT_CONFIG["agent"]["auto_recovery_seconds"] == DEFAULT_RECOVERY_BUDGET_S
