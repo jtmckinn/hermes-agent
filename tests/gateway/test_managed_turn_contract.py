@@ -11,6 +11,14 @@ import pytest
 from tests.fixtures.worker_identity import own_identity
 
 
+@pytest.fixture(autouse=True)
+def _release_the_fence_a_worker_run_in_process_binds():
+    """The worker normally exits after its turn; run in-process, its fence would outlive the test's home."""
+    yield
+    from tools import worker_terminal_fence
+    worker_terminal_fence.release_worker_fence()
+
+
 def assignment(tmp_path, monkeypatch, *, finite=True, unattended=False, yolo=False):
     from gateway.session_local import _bypass_policy
     from gateway.session_managed_worker import _bootstrap
