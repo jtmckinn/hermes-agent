@@ -542,10 +542,10 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "to a different one. Requires 'model'."
         )),
         "no_fallback": _prop("boolean", (
-                "Run on the pinned 'model' route or fail. The worker gets no "
-                "fallback chain, so a refused or exhausted route ends the run "
-                "instead of continuing on another provider. Set this when the "
-                "card forbids fallback; saying so in the body does not enforce "
+                "Run on the pinned 'model' route only. The worker gets no "
+                "fallback chain, so a refused or exhausted route blocks the "
+                "card with the provider's error instead of continuing on "
+                "another provider. Set this when the card forbids fallback; saying so in the body does not enforce "
                 "it. Requires 'model'."
         )),
     },
