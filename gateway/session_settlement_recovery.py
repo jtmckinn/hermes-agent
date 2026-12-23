@@ -66,6 +66,17 @@ def _local_viewer_streamed_final(response, captured_result):
     return None if is_intentional_silence_agent_result(captured_result, final) else final
 
 
+async def _settle_own_unattended(authority, ref):
+    """``settle_unattended_unknown`` for the turn this drain just fenced, waiting out storage as the
+    fence above does: the outage that failed the settlement may still be on."""
+    from gateway.session_unattended_unknown import settle_unattended_unknown
+    while True:
+        try:
+            return await settle_unattended_unknown(authority, ref)
+        except (OSError, *STORE_FAILURES):
+            await asyncio.sleep(1)
+
+
 def completion_payload(row, settled, response, captured):
     # ``status`` is the message.complete contract's TurnStatus: the Desktop
     # extends a Stopped bubble to the persisted partial only on 'interrupted'.
@@ -389,6 +400,12 @@ async def settle_and_deliver(authority, live, ref, row, response, outcome):
                 from gateway.session_authority import admission_row
                 current = admission_row(authority_persistence(authority).admissions.get(admission_id=admission_id))
                 status = current['status']
+                if status == 'unknown' and await _settle_own_unattended(authority, ref):
+                    # Nobody can resolve an automation turn: it settles here with its captured
+                    # answer, and this drain publishes it below and runs the followers. At the
+                    # queue cap no later admission is accepted, so no other wake would come.
+                    current = admission_row(authority_persistence(authority).admissions.get(admission_id=admission_id))
+                    status = current['status']
                 if status == 'unknown':
                     from gateway.session_ingress import retain_unsettled_delivery
                     retain_unsettled_delivery(authority, admission_id)
