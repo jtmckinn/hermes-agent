@@ -897,7 +897,12 @@ def _retry_compression_on_fallback_chain(
     hard_cancel = getattr(telemetry_agent, "_hard_interrupt_requested", None)
     if callable(getattr(hard_cancel, "is_set", None)) and hard_cancel.is_set():
         return None
-    for route in _stall_retry_routes(escalate_deterministic):
+    from agent.auxiliary_client import _normalize_main_runtime, scoped_runtime_main
+    # The turn's runtime snapshot has no window, and an unknown one screens out every chain entry.
+    window = getattr(getattr(telemetry_agent, "context_compressor", None), "context_length", None)
+    with scoped_runtime_main({"context_length": window, **_normalize_main_runtime(None)}):
+        routes = _stall_retry_routes(escalate_deterministic)
+    for route in routes:
         recovered = _run_pinned_compression_retry(
             route, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
             idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,

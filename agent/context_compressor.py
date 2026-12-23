@@ -140,13 +140,6 @@ def take_deterministic_summary_pin() -> bool:
 def _pinned_summary_call_kwargs() -> dict[str, Any]:
     """Consume the pinned route as explicit ``call_llm`` keyword arguments."""
     route = take_pinned_summary_route() or {}
-    if route:
-        from agent.auxiliary_client import _context_too_small, _task_minimum_context_length, AuxiliaryClientUnavailable
-        rejected = _context_too_small(
-            route, route.get("provider", ""), route.get("model", ""),
-            _task_minimum_context_length("compression"), task="compression", label="pinned summary")
-        if rejected:
-            raise AuxiliaryClientUnavailable(rejected)
     return {field: route[field] for field in _PINNED_ROUTE_FIELDS if route.get(field) not in (None, "")}
 
 

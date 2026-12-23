@@ -7349,7 +7349,12 @@ def _prepare_aux_request(
             dict(entry, base_url=resolved_base_url), resolved_provider, resolved_model or "",
             _task_minimum_context_length(task), task=task, label="initial compression route")
         if rejected:
-            raise AuxiliaryClientUnavailable(rejected)
+            # The screen decides where a summary may go, never whether there is one: raising here
+            # dropped the turns for a placeholder. The session's own route always holds them.
+            logger.warning("Auxiliary compression: %s; summarizing on the session's main route instead", rejected)
+            provider = model = base_url = api_key = None
+            resolved_provider = "auto"
+            resolved_model = resolved_base_url = resolved_api_key = resolved_api_mode = None
     task_extra_body = _get_task_extra_body(task)
     effective_extra_body = dict(task_extra_body)
     effective_extra_body.update(extra_body or {})

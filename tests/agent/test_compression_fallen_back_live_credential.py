@@ -167,7 +167,7 @@ def test_access_error_on_the_pinned_main_route_hands_back_to_auxiliary_compressi
     """A dead main route must not stay pinned: the next attempt uses the configured auxiliary.compression."""
     Path(os.environ["HERMES_HOME"], "config.yaml").write_text(
         f"auxiliary:\n  compression:\n    provider: custom\n    base_url: {wire.root}/v1\n"
-        f"    api_key: aux-test-key\n    model: aux-fixed-model\n", encoding="utf-8")
+        f"    api_key: aux-test-key\n    model: aux-fixed-model\n    context_length: 1000000\n", encoding="utf-8")
     compressor = _latched_compressor(wire.root + "/anthropic")
 
     assert compressor._generate_summary(TURNS) is None  # pinned main route: OLD is revoked
