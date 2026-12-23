@@ -964,8 +964,13 @@ def heartbeat_worker(
     *,
     note: Optional[str] = None,
     expected_run_id: Optional[int] = None,
+    progress: Optional[dict] = None,
 ) -> bool:
     """Record a ``heartbeat`` event + touch ``last_heartbeat_at``.
+
+    ``progress`` (``api_calls`` completed, current ``activity``) separates "alive" from
+    "getting somewhere": a worker queued on a saturated model beats every minute with
+    ``api_calls`` standing still. Evidence only; no reclaim path acts on it.
 
     Liveness signal orthogonal to the PID check: a worker whose forked child
     (train loop, crawl) is stuck can still have a live Python process.
@@ -990,10 +995,22 @@ def heartbeat_worker(
             conn.execute("UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?", (now, run_id))
         _kb._append_event(
             conn, task_id, "heartbeat",
-            {"note": note} if note else None,
+            {**({"note": note} if note else {}), **({"progress": progress} if progress else {})} or None,
             run_id=run_id,
         )
     return True
+
+
+def _last_run_progress(conn: sqlite3.Connection, task_id: str) -> Optional[dict]:
+    """The newest heartbeat ``progress`` of the task's CURRENT run, or None."""
+    row = conn.execute(
+        "SELECT e.payload FROM task_events e JOIN tasks t ON t.current_run_id = e.run_id "
+        "WHERE t.id = ? AND e.task_id = t.id AND e.kind = 'heartbeat' "
+        "AND e.payload LIKE '%\"progress\"%' ORDER BY e.id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    progress = _kb._json_dict(row["payload"]).get("progress") if row else None
+    return progress if isinstance(progress, dict) else None
 
 
 def note_loop_suspect(
@@ -1130,8 +1147,11 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         error = f"elapsed {int(elapsed)}s > limit {limit}s"
         with _kb.write_txn(conn):
             # Again under the write lock, after the kill wait: an interpreter that bound
-            # meanwhile is invisible to the pid/claim CAS below. Host-local by the filter above.
-            if owner_reclaim_blocked_after_kill(conn, tid, signalled=killed or session_owner):
+            # meanwhile is invisible to the pid/claim CAS below. ``signalled=True`` for every row
+            # here: they are host-local by the filter above, so the bound pid is ours to judge.
+            # Not ``killed``: that is SIGKILL only, and a worker that dies on SIGTERM (the normal
+            # case) then reads as an owner in flight and is misbooked ``crashed`` next tick.
+            if owner_reclaim_blocked_after_kill(conn, tid, signalled=True):
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             cur = conn.execute(
@@ -1150,6 +1170,9 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                     "sigkill": killed,
                     "retry_status": retry_status,
                 }
+                progress = _last_run_progress(conn, tid)
+                if progress:
+                    payload["last_progress"] = progress
                 run_id = _kb._end_run(
                     conn, tid, outcome="timed_out", status="timed_out",
                     error=error, metadata=payload,

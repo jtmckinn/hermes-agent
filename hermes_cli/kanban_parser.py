@@ -312,6 +312,11 @@ _SPECS = [
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=int, help="Replace the task priority"),
+        _arg("--max-runtime", metavar="DURATION",
+             help="Replace the per-run runtime cap (30s, 5m, 2h, 1d or seconds) for later runs; "
+                  "refused while the task is running"),
+        _arg("--max-retries", type=int, metavar="N",
+             help="Replace the per-task failure limit (>= 1) for later runs; refused while running"),
         _arg("--urgent", action="store_true",
              help="Mark for the bounded urgent admission lane (kanban.urgent_burst) — "
                   "the only default trigger while kanban.urgent_priority is 0"),

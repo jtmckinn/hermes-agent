@@ -3558,8 +3558,15 @@ def edit_task(
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
     metadata: Optional[dict] = None, board: Optional[str] = None,
+    max_runtime_seconds: Optional[int] = None, max_retries: Optional[int] = None,
 ) -> bool:
-    """Edit task fields, optionally backfilling a completed task's result."""
+    """Edit task fields, optionally backfilling a completed task's result.
+
+    ``max_runtime_seconds`` / ``max_retries`` re-budget a card without recreating it. They are
+    refused while it runs: the enforcer reads the cap live, so a worker could lift its own.
+    """
+    limits = {k: int(v) for k, v in (
+        ("max_runtime_seconds", max_runtime_seconds), ("max_retries", max_retries)) if v is not None}
     changed_fields = [
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
@@ -3568,8 +3575,11 @@ def edit_task(
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
-        assignments = []
-        params = []
+        if limits and (status == "running" or min(limits.values()) < 1):
+            return False
+        assignments = [f"{field} = ?" for field in limits]
+        params: list = list(limits.values())
+        changed_fields.extend(limits)
         for field, value in (("title", title), ("body", body), ("priority", priority)):
             if value is not None:
                 assignments.append(f"{field} = ?")
@@ -3589,7 +3599,7 @@ def edit_task(
         if result is None:
             non_priority_fields = [field for field in changed_fields if field != "priority"]
             if non_priority_fields:
-                _append_event(conn, task_id, "edited", {"fields": non_priority_fields})
+                _append_event(conn, task_id, "edited", {"fields": non_priority_fields, **limits})
         else:
             handoff_summary = summary if summary is not None else result
             changed_fields.append("summary")

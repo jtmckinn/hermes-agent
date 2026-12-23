@@ -653,9 +653,11 @@ def register_current_worker_from_env() -> bool:
         return True
 
 
-def heartbeat_current_worker_from_env() -> bool:
+def heartbeat_current_worker_from_env(
+    *, api_calls: Optional[int] = None, activity: Optional[str] = None,
+) -> bool:
     """Claim extension + board heartbeat for the current worker; True iff both writes
-    succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
+    succeed. ``api_calls``/``activity`` land on the event as ``progress``. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
     heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers)."""
     global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
     tid = os.environ.get("HERMES_KANBAN_TASK")
@@ -671,12 +673,16 @@ def heartbeat_current_worker_from_env() -> bool:
         # A cron run fired in-process from the worker is not the worker's liveness either.
         return False
     _auto_heartbeat_last_attempt = now
+    progress = {
+        **({"api_calls": int(api_calls)} if api_calls is not None else {}),
+        **({"activity": _redact(activity)} if activity else {}),
+    } or None
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
             ops: tuple[tuple[str, Callable[[], Any]], ...] = (
                 ("heartbeat_claim", lambda: kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))),
-                ("heartbeat_worker", lambda: kbd.heartbeat_worker(conn, tid, note=None, expected_run_id=_worker_run_id(tid))),
+                ("heartbeat_worker", lambda: kbd.heartbeat_worker(conn, tid, note=None, expected_run_id=_worker_run_id(tid), progress=progress)),
             )
             succeeded = True
             for op, call_op in ops:
