@@ -84,7 +84,7 @@ def prepare(key, job, content, target_home, message, *, for_failure=False):
         return
     digest = hashlib.sha256(message.encode('utf-8')).hexdigest()
     category = 'diagnostic' if for_failure else 'result'
-    snapshot = {k: job[k] for k in ('id', 'name', 'execution_id', '_scheduled_instant') if k in job}
+    snapshot = {k: job[k] for k in ('id', 'name', 'execution_id', '_scheduled_instant', '_report_ran_at') if k in job}
     if 'name' in snapshot:
         from cron.scheduler_delivery import _redact_cron_payload
         snapshot['name'] = _redact_cron_payload(snapshot['name'], 'job name')
@@ -155,6 +155,8 @@ def _observe(home, row):
             return 'settled', key, None
         if receipt['status'] in ('queued', 'claimed'):
             return 'pending', None, None
+        if receipt['status'] == 'cancelled' and receipt.get('withdrawn') is True:
+            return 'suppressed', None, None  # its sender withdrew it before any turn started
         # A failed/cancelled/unbound turn may have acted. Keep polling it for
         # authoritative correction; never create a fresh wake from its reply.
         if (receipt.get('admission_id') or not (
