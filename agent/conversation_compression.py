@@ -820,7 +820,10 @@ def resolve_compression_fallback_route() -> Optional[dict]:
         except Exception:
             logger.debug("compression fallback_chain[%d] api key resolution failed", index, exc_info=True)
             api_key = None
-        from agent.auxiliary_client import _coerce_positive_timeout
+        from agent.auxiliary_client import _coerce_positive_timeout, _context_too_small, _task_minimum_context_length
+        if _context_too_small(entry, provider, model, _task_minimum_context_length("compression"),
+                              task="compression", label=f"fallback_chain[{index}]"):
+            continue
         timeout = _coerce_positive_timeout(entry.get("timeout"))
         return {
             "label": f"fallback_chain[{index}]({provider})",
@@ -830,6 +833,7 @@ def resolve_compression_fallback_route() -> Optional[dict]:
             "api_key": api_key or None,
             "api_mode": str(entry.get("api_mode") or entry.get("transport") or "").strip() or None,
             "timeout": timeout,
+            "context_length": entry.get("context_length"),
         }
     return None
 
