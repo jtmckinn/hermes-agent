@@ -120,3 +120,26 @@ def test_cli_and_tool_surfaces_carry_the_mark(board, capsys):
     assert "no fallback" in capsys.readouterr().out
     assert kb.get_task(conn, tid).no_fallback is True
     assert "no_fallback" in KANBAN_CREATE_SCHEMA["parameters"]["properties"]
+
+
+@pytest.mark.parametrize("reason, strict_code, ordinary_code", [
+    ("billing", 78, 75), ("rate_limit", 78, 75), ("upstream_rate_limit", 78, 75),
+    ("overloaded", 75, 75), ("timeout", 75, 75), ("server_error", 75, 75),  # an outage is not a refusal
+    ("auth", 78, 78), (None, 1, 1),
+])
+def test_only_a_refusal_parks_a_strict_card(reason, strict_code, ordinary_code):
+    from gateway.session_kanban import _card_exit_code
+    result = {"failed": True, "failure_reason": reason}
+    assert _card_exit_code({"no_fallback": True}, result) == strict_code
+    assert _card_exit_code({"no_fallback": False}, result) == ordinary_code
+    assert _card_exit_code({}, result) == ordinary_code  # policy frozen before the field existed
+
+
+def test_quota_refusal_during_credential_resolution_parks_a_strict_card(monkeypatch):
+    from gateway.session_kanban import _card_exit_code
+    from hermes_cli.auth import AuthError
+    monkeypatch.setattr("hermes_cli.auth.is_rate_limited_auth_error", lambda exc: True)
+    exc = AuthError("quota exhausted")
+    assert _card_exit_code({"no_fallback": True}, exc=exc) == 78
+    assert _card_exit_code({}, exc=exc) == 75
+    assert _card_exit_code({"no_fallback": True}, exc=ValueError("bug")) == 1

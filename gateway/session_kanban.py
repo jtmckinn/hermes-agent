@@ -357,6 +357,26 @@ def _worker_workspace(frame):
         clear_session_vars(tokens)
 
 
+# The provider turned the request away on quota or credit. An outage is not a refusal and still requeues.
+_ROUTE_REFUSED_REASONS = frozenset({'billing', 'rate_limit', 'upstream_rate_limit'})
+
+
+def _card_exit_code(context, result=None, exc=None):
+    """``turn_exit_code`` for one card attempt. A ``no_fallback`` card has nowhere else to go, so a refusal
+    of its route is terminal: the dispatcher blocks it on this run with the provider's error, where a
+    quota wall would requeue it on a cooldown indefinitely and never surface."""
+    from hermes_cli.turn_exit import (
+        TERMINAL_PROVIDER_REASONS, TRANSIENT_PROVIDER_REASONS, credential_failure_flags, turn_exit_code)
+    flags = credential_failure_flags(exc) if exc is not None else {}
+    if not context.get('no_fallback'):
+        return turn_exit_code(result, kanban_worker=True, **flags)
+    if flags.pop('credentials_rate_limited', False):
+        flags['credentials_terminal'] = True
+    return turn_exit_code(result, kanban_worker=True, **flags,
+                          transient_reasons=TRANSIENT_PROVIDER_REASONS - _ROUTE_REFUSED_REASONS,
+                          terminal_reasons=TERMINAL_PROVIDER_REASONS | _ROUTE_REFUSED_REASONS)
+
+
 def _run_worker_turns(agent, frame, history):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
@@ -366,11 +386,10 @@ def _run_worker_turns(agent, frame, history):
             return agent.run_conversation(frame['text'], conversation_history=history, **worker_display_kwargs(),
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output = 1, ''
     try:
         result = _run_task_turns(agent, frame, history, context)
-        code = turn_exit_code(result, kanban_worker=True)
+        code = _card_exit_code(context, result)
         if isinstance(result, dict):
             # Redact before the tail cut: a cut through a PEM header or a token prefix
             # leaves a body the redactor no longer recognises.
@@ -378,7 +397,7 @@ def _run_worker_turns(agent, frame, history):
             last_output = kb.redact_review_value(str(result.get('final_response') or ''))[-500:]
         return result
     except Exception as exc:
-        code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+        code = _card_exit_code(context, exc=exc)
         raise
     finally:
         _record_worker_result(context, code, last_output)
@@ -390,8 +409,7 @@ def record_start_failure(frame, exc):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         return
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
-    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
+    _record_worker_result(context, _card_exit_code(context, exc=exc), '')
 
 
 def _record_worker_result(context, code, last_output):

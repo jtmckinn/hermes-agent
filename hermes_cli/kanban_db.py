@@ -847,7 +847,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- profile's configured provider. NULL = profile provider.
     provider_override    TEXT,
     -- 1 = the pinned route or nothing: the worker gets no fallback chain, so a
-    -- refused route fails the run instead of moving to the profile's
+    -- refused route blocks the card instead of moving to the profile's
     -- ``fallback_providers``. Requires model_override; 0 = profile chain applies.
     no_fallback          INTEGER NOT NULL DEFAULT 0,
     -- Per-task reasoning effort for the worker (minimal|low|medium|high|

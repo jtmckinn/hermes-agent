@@ -166,10 +166,14 @@ def main():
                         run_metadata=kb._json_dict(run['metadata']), rate_limited=swept.rate_limited,
                         cooldown=dispatch.check_respawn_guard(conn, tid))
                     receipt['models'] = sorted({r.get('model') for r in peer.requests})
-                    if peer.mode in {'rate_limit', 'billing', 'pinned_no_fallback'}:
+                    if peer.mode in {'rate_limit', 'billing'}:
                         assert task.status == 'ready' and task.consecutive_failures == 0 and run['outcome'] == 'rate_limited', receipt
                         assert receipt['client_exit'] == ('rate_limited', kb.KANBAN_RATE_LIMIT_EXIT_CODE), receipt
                         assert receipt['cooldown'] == 'rate_limit_cooldown', receipt
+                    elif peer.mode == 'pinned_no_fallback':
+                        # A refused strict pin parks on the first run, with the provider's own words on the card.
+                        assert task.status == 'blocked' and run['outcome'] == 'crashed', receipt
+                        assert 'Insufficient quota' in (task.last_failure_error or ''), task.last_failure_error
                     elif peer.mode == 'crash':
                         # Killing the spawned worker ends the attempt: one crash, re-queued, as before the owner.
                         assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'crashed', receipt

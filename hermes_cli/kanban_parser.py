@@ -207,8 +207,8 @@ _SPECS = [
              help="Provider the --model belongs to (passed as --provider <name> to "
                   "the worker). Requires --model."),
         _arg("--no-fallback", action="store_true", dest="no_fallback",
-             help="Run on the pinned --model route or fail: the worker never uses the "
-                  "profile's fallback_providers. Requires --model."),
+             help="Run on the pinned --model route only: the worker never uses the profile's "
+                  "fallback_providers, and a refused route blocks the card. Requires --model."),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",
