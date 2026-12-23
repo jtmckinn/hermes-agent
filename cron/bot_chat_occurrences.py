@@ -215,9 +215,25 @@ def _observe(home, row):
     return 'held', None, 'admission outcome unconfirmed; occurrence retained without a fresh wake'
 
 
+# (home, execution_id, held detail) whose failed-report settlement already landed in this process.
+# Both settlement writes are idempotent for identical inputs, so re-issuing them on every tick only
+# re-opens two ledgers per held run; a changed observation changes the detail and settles again,
+# and a restart re-settles once. The value is when that full check ran: it is redone after
+# ORPHAN_CLOSE_AFTER_NS so a held run whose execution was since pruned still gets closed.
+_HELD_SETTLED: dict = {}
+ORPHAN_CLOSE_AFTER_NS = 3600 * 10**9
+
+
+def _held_detail(group):
+    return '; '.join(f"Bot Chat {r['delivery_id']}: {r['error']}" for r in group if r['state'] == 'held')
+
+
 def _writeback(home, execution_id, group):
     if (not group
             or any(r['target_count'] != len(group) for r in group)):
+        return
+    held_key = (str(home), execution_id, _held_detail(group))
+    if held_key[2] and time.monotonic_ns() - _HELD_SETTLED.get(held_key, -ORPHAN_CLOSE_AFTER_NS - 1) < ORPHAN_CLOSE_AFTER_NS:
         return
     # Scope all existing ledger/job helpers without mutating HERMES_HOME or
     # process-global database overrides. This is the scheduler's native scope.
@@ -226,23 +242,36 @@ def _writeback(home, execution_id, group):
     from cron.delivery_outcome import _settle_job_record
     with _profile_cron_scope(home):
         execution = get_execution(execution_id)
-        if (not execution or execution['job_id'] != group[0]['job_id']
+        pruned = execution is None and all(r['state'] != 'pending' for r in group) and (
+            max(r['updated_at'] for r in group) < time.time_ns() - ORPHAN_CLOSE_AFTER_NS)
+        if pruned:
+            # The execution row is created before dispatch, so absence after a stable hour means the
+            # ledger pruned it (MAX_TERMINAL_EXECUTIONS). Nothing can be written back any more (the run's
+            # receipt is gone and the job mirror only accepts its latest run); polling it forever made
+            # open occurrences grow without bound and stalled every profile's cron tick. Keep the row
+            # and its last observed state for readers; stop re-polling it. A still-pending delivery
+            # keeps being observed until it resolves.
+            logger.info('Bot Chat occurrence writeback closed for pruned execution %s (%d row(s), state=%s)',
+                        execution_id, len(group), ','.join(sorted({r['state'] for r in group})))
+        elif (not execution or execution['job_id'] != group[0]['job_id']
                 or execution['status'] not in ('completed', 'failed', 'unknown')):
             return  # run not booked yet; next housekeeping pass finishes it
-        held = [r for r in group if r['state'] == 'held']
+        held = [] if pruned else [r for r in group if r['state'] == 'held']
         if held:
-            detail = '; '.join(f"Bot Chat {r['delivery_id']}: {r['error']}" for r in held)
+            detail = held_key[2]
             settle_report_delivery_outcome(execution_id, group[0]['job_id'], outcome='failed')
             _settle_job_record(group[0]['job_id'], execution_id, detail, recovered_report=True)
+            _HELD_SETTLED[held_key] = time.monotonic_ns()
             return  # retain observation: no terminal-replay permission was granted
-        if any(r['state'] not in ('settled', 'suppressed') for r in group):
-            return
-        if not all(r['bot_only'] or r['others_confirmed'] for r in group):
-            return  # other transport's failure/unverified result is NOT ours to clear
-        outcome = 'suppressed' if all(r['state'] == 'suppressed' for r in group) else 'delivered'
-        if not settle_report_delivery_outcome(execution_id, group[0]['job_id'], outcome=outcome):
-            return
-        _settle_job_record(group[0]['job_id'], execution_id, None, recovered_report=True)
+        if not pruned:
+            if any(r['state'] not in ('settled', 'suppressed') for r in group):
+                return
+            if not all(r['bot_only'] or r['others_confirmed'] for r in group):
+                return  # other transport's failure/unverified result is NOT ours to clear
+            outcome = 'suppressed' if all(r['state'] == 'suppressed' for r in group) else 'delivered'
+            if not settle_report_delivery_outcome(execution_id, group[0]['job_id'], outcome=outcome):
+                return
+            _settle_job_record(group[0]['job_id'], execution_id, None, recovered_report=True)
     with _db(home) as db:
         db.execute('UPDATE bot_chat_occurrences SET writeback_done=1 WHERE execution_id=?', (execution_id,))
 
@@ -265,6 +294,11 @@ def reconcile():
             try:
                 if row['state'] not in ('settled', 'suppressed'):
                     state, winner, error = _observe(home, row)
+                    if (state, error) == (row['state'], row['error']) and winner in (None, row['winner_id']):
+                        # Unchanged observation (the steady state of a held occurrence): the UPDATE
+                        # would rewrite identical values with a full fsync on every tick of every profile.
+                        group_map.setdefault(row['execution_id'], []).append(row)
+                        continue
                     with _db(home) as db:
                         cur = db.execute('''UPDATE bot_chat_occurrences SET state=?, winner_id=COALESCE(?,winner_id), error=?,
                             updated_at=?, content=CASE WHEN ? IN ('settled','suppressed') THEN '' ELSE content END

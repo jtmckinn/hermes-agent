@@ -447,3 +447,77 @@ def test_housekeeping_query_excludes_closed_history(lane, monkeypatch):
     tracker.reconcile()
     reads = [q for q in statements if q.startswith('SELECT * FROM bot_chat_occurrences')]
     assert reads and all('WHERE writeback_done=0' in q for q in reads), 'history growth must not grow each housekeeping scan'
+
+
+def _held_run(lane):
+    """One report whose admitted receiving turn failed: the steady 'held' occurrence."""
+    home, state = lane
+    state['refuse'] = None
+    job = jobs.create_job(prompt='p', schedule='every 1d', deliver='bot-chat')
+    scheduler.run_one_job(job)
+    scheduler.drain_delivery_queue({}, None)
+    for receipt in state['receipts'].values():
+        receipt.update(status='failed', error='turn never completed')
+    import cron.bot_chat_occurrences as tracker
+    tracker.reconcile()
+    assert rows(home)[0]['state'] == 'held'
+    return job, tracker
+
+
+def test_steady_held_occurrence_costs_no_writes_per_tick(lane, monkeypatch):
+    home, _ = lane
+    job, tracker = _held_run(lane)
+    before = rows(home)[0]
+    assert jobs.get_job(job['id'])['last_status'] == 'delivery_failed'
+    settles = []
+    real_settle = executions.settle_report_delivery_outcome
+    monkeypatch.setattr(executions, 'settle_report_delivery_outcome',
+                        lambda *a, **k: settles.append(a) or real_settle(*a, **k))
+    for _ in range(3):
+        tracker.reconcile()
+    assert rows(home)[0]['updated_at'] == before['updated_at'], 'unchanged observation must not be rewritten'
+    assert settles == [], 'an identical held settlement already landed; re-issuing it every tick is pure load'
+    assert rows(home)[0]['writeback_done'] == 0, 'held observation stays open for authoritative correction'
+
+
+def test_changed_held_observation_settles_again(lane):
+    home, state = lane
+    job, tracker = _held_run(lane)
+    for receipt in state['receipts'].values():
+        receipt.update(error='a different authoritative failure')
+    tracker.reconcile()
+    assert 'a different authoritative failure' in jobs.get_job(job['id'])['last_delivery_error']
+
+
+def test_pruned_execution_closes_writeback_once_stable(lane, monkeypatch):
+    home, _ = lane
+    job, tracker = _held_run(lane)
+    with sqlite3.connect(home / 'cron' / 'executions.db') as db:
+        db.execute('DELETE FROM executions')  # the ledger's MAX_TERMINAL_EXECUTIONS pruning
+    tracker.reconcile()
+    assert rows(home)[0]['writeback_done'] == 0, 'a fresh observation is never closed on absence alone'
+    monkeypatch.setattr(tracker, 'ORPHAN_CLOSE_AFTER_NS', 0)
+    tracker.reconcile()
+    closed = rows(home)[0]
+    assert (closed['writeback_done'], closed['state']) == (1, 'held'), 'closed for polling, state kept for readers'
+    reads = []
+    real_records = tracker.records
+    monkeypatch.setattr(tracker, 'records', lambda *a, **k: reads.extend(real_records(*a, **k)) or reads)
+    tracker.reconcile()
+    assert reads == [], 'a closed orphan is no longer scanned each tick'
+
+
+def test_pending_delivery_of_pruned_execution_stays_observed(lane, monkeypatch):
+    home, state = lane
+    state['refuse'] = None
+    job = jobs.create_job(prompt='p', schedule='every 1d', deliver='bot-chat')
+    scheduler.run_one_job(job)
+    scheduler.drain_delivery_queue({}, None)
+    import cron.bot_chat_occurrences as tracker
+    tracker.reconcile()
+    assert rows(home)[0]['state'] == 'pending'
+    with sqlite3.connect(home / 'cron' / 'executions.db') as db:
+        db.execute('DELETE FROM executions')
+    monkeypatch.setattr(tracker, 'ORPHAN_CLOSE_AFTER_NS', 0)
+    tracker.reconcile()
+    assert rows(home)[0]['writeback_done'] == 0, 'an unresolved delivery keeps being observed'
