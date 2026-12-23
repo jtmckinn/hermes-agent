@@ -158,4 +158,12 @@ def test_append_batch_reports_an_archived_replay_without_inserting(store, tmp_pa
 
     assert len(result.outcomes) == 1, "one outcome per row"
     assert result.outcomes[0].message_uid == uid
+    con = sqlite3.connect(store.scope.profile_dir / "state.db")
+    try:
+        archived_ids = {int(r[0]) for r in con.execute(
+            "SELECT id FROM messages WHERE session_id = ? AND active = 0 AND compacted = 1", (sid,))}
+    finally:
+        con.close()
+    assert int(result.outcomes[0].id) in archived_ids, (
+        "the skipped replay resolves to the real archived row it was skipped against")
     assert _row_count(store, sid) == before, "the archived replay inserted a second physical copy"

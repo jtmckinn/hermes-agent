@@ -99,6 +99,31 @@ def _active_logical_message_row(
     ).fetchone()
 
 
+def _archived_logical_message_row(
+    conn: sqlite3.Connection, session_id: str, role: str, message_uid: str | None, timestamp: Any,
+) -> Mapping[str, Any] | None:
+    """Newest row ARCHIVED BY COMPACTION for one durable logical message, or None.
+
+    The companion of ``_active_logical_message_row`` for a dict the re-insert guard skipped because its uid is
+    durable ONLY as a compaction archive: the caller must still resolve the write to a real row, or the batch
+    outcome has no row to report. Found through the ``(session_id, active, timestamp)`` index — archived rows
+    carry no uid index (``idx_messages_session_uid`` is partial on ``active = 1``), and every physical copy of a
+    logical message preserves the durable ``timestamp``, so that triple is the indexed key; role and uid are then
+    matched exactly. Same-timestamp rows in one session are few (that is what the copies share), so the scan is
+    bounded.
+    """
+    if message_uid is None or timestamp is None:
+        return None
+    best = None
+    for row in conn.execute(
+        "SELECT * FROM messages WHERE session_id = ? AND active = 0 AND compacted = 1 AND timestamp = ?",
+        (session_id, float(timestamp)),
+    ):
+        if row["role"] == role and row["message_uid"] == message_uid and (best is None or int(row["id"]) > int(best["id"])):
+            best = row
+    return best
+
+
 def _active_uid_dedupe(
     conn: sqlite3.Connection, session_id: str, messages: list[dict[str, Any]]
 ) -> dict[str, list[sqlite3.Row]]:

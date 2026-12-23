@@ -3035,6 +3035,9 @@ def _normalize_main_runtime(main_runtime: Optional[dict[str, Any]]) -> dict[str,
     if not isinstance(main_runtime, dict):
         return {}
     normalized: dict[str, Any] = {}
+    context_length = main_runtime.get("context_length")
+    if isinstance(context_length, int) and not isinstance(context_length, bool) and context_length > 0:
+        normalized["context_length"] = context_length
     for field in _MAIN_RUNTIME_CONTEXT_FIELDS:
         value = main_runtime.get(field)
         if field == "api_key" and callable(value) and not isinstance(value, str):
@@ -4036,6 +4039,18 @@ def _try_main_agent_model_fallback(
     """Last-resort fallback to the main agent provider + model after the configured chain is exhausted.
     ``failed_model`` scoping per ``_failed_backend_skip``; same-URL custom endpoints serve many models,
     so a hung aux model says nothing about the main model's health. Returns (client, model, label) or (None, None, "")."""
+    if task == "compression":
+        # A switched session's working endpoint/auth is authoritative, not the profile default.
+        target = _main_route_target(_normalize_main_runtime(None), task)
+        provider, model, base_url, _, _ = target
+        if _failed_backend_skip(
+                failed_provider, failed_model, failed_base_url=failed_base_url,
+                failure_scope=failure_scope)(provider, model, base_url):
+            return None, None, ""
+        routed = _try_main_provider_route(*target)
+        if routed is None:
+            return None, None, ""
+        return routed[0], routed[1], f"main-agent({routed[2]})"
     main_provider = (_read_main_provider() or "").strip()
     main_model = (_read_main_model() or "").strip()
     if main_provider.lower() == "moa":
@@ -4090,7 +4105,13 @@ def _try_main_agent_model_fallback(
 # the well-known ones.
 def _task_minimum_context_length(task: Optional[str]) -> Optional[int]:
     """Minimum context length for an auxiliary task; None = no floor (only ``compression`` has one)."""
-    return MINIMUM_CONTEXT_LENGTH if task == "compression" else None
+    if task != "compression":
+        return None
+    runtime = _normalize_main_runtime(None)
+    if runtime.get("context_length"):
+        return max(MINIMUM_CONTEXT_LENGTH, runtime["context_length"])
+    # Unknown served capacity is not a catalog/default-sized deployment.
+    return None
 
 
 def _candidate_context_window(provider: str, model: str, base_url: str = "", api_key: str = "") -> Optional[int]:
@@ -4110,10 +4131,27 @@ def _context_too_small(
     task: Optional[str], label: str, name_model: bool = False,
 ) -> Optional[str]:
     """Screen one fallback candidate by context window; returns the ``tried`` note when it is too small."""
-    if min_ctx is None:
-        return None
-    fb_ctx = _candidate_context_window(
-        provider, model, base_url=str(entry.get("base_url") or ""), api_key=_fallback_entry_api_key(entry) or "")
+    if task == "compression":
+        runtime = _normalize_main_runtime(None)
+        main_provider, main_model, main_url, main_key, main_mode = _main_route_target(runtime, task)
+        # Staying on the exact current route needs no capacity equivalence claim.
+        if (provider, model, str(entry.get("base_url") or "").rstrip("/")) == (
+                main_provider, main_model, str(main_url or "").rstrip("/")) and (
+                not entry.get("api_key") or entry.get("api_key") == main_key) and (
+                not entry.get("api_mode") or entry.get("api_mode") == main_mode):
+            return None
+        if min_ctx is None:
+            return f"{label} (current-main served capacity unknown)"
+        capacity = entry.get("context_length")
+        fb_ctx = capacity if isinstance(capacity, int) and not isinstance(capacity, bool) and capacity > 0 else None
+    else:
+        if min_ctx is None:
+            return None
+        fb_ctx = _candidate_context_window(
+            provider, model, base_url=str(entry.get("base_url") or ""), api_key=_fallback_entry_api_key(entry) or "")
+    if task == "compression" and fb_ctx is None:
+        logger.warning("Auxiliary compression: skipping %s (context capacity unknown)", label)
+        return f"{label} (context capacity unknown)"
     if fb_ctx is None or fb_ctx >= min_ctx:
         return None
     if name_model:
@@ -4163,8 +4201,8 @@ def _try_configured_fallback_chain(
             fb_client, resolved_model = None, None
         if fb_client is not None and _fallback_lane(fb_client, resolved_model or fb_model, label) not in skip_lanes:
             too_small = _context_too_small(
-                entry, fb_provider, resolved_model, min_ctx, task=task, label=label, name_model=True,
-            ) if resolved_model else None
+                entry, fb_provider, resolved_model or fb_model or "", min_ctx, task=task, label=label, name_model=True,
+            ) if resolved_model or task == "compression" else None
             if too_small:
                 tried.append(too_small)
                 continue
@@ -4218,6 +4256,10 @@ def _try_main_fallback_chain(
     """Top-level main-agent fallback chain for a ``provider: auto`` auxiliary call: auto tasks honour the
     user's main fallback policy before the built-in discovery chain; read via ``get_fallback_chain`` so
     ``fallback_providers`` and legacy ``fallback_model`` keep the main agent's order."""
+    if task == "compression":
+        # Main-turn failover does not authorize moving a large summary to another endpoint.
+        # Compression can use its explicitly configured task chain, never inherit this chain.
+        return None, None, ""
     try:
         from hermes_cli.config import load_config_readonly
         from hermes_cli.fallback_config import get_fallback_chain
@@ -4368,6 +4410,8 @@ def _discovery_chain_allowed(main_provider: str, task: Optional[str] = None) -> 
     ``auxiliary.<task>``, ``fallback_providers``); guessing "whatever else is logged in" bills an
     account they never pointed this session at (xAI OAuth session with a dead token → every
     compression silently charged to a Nous Portal balance)."""
+    if task == "compression":
+        return False
     if (main_provider or "").strip().lower() in {"", "auto"}:
         return True
     logger.warning(
@@ -4416,8 +4460,9 @@ def _resolve_auto_route(
     if routed is not None:
         return routed
     if task:
-        fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-            task, main_provider or "auto", reason="main provider unavailable")
+        with scoped_runtime_main(runtime):
+            fb_client, fb_model, fb_label = _try_configured_fallback_chain(
+                task, main_provider or "auto", reason="main provider unavailable")
         if fb_client is not None:
             return fb_client, fb_model, _fallback_provider_from_label(fb_label)
     fb_client, fb_model, fb_label = _try_main_fallback_chain(
@@ -7281,6 +7326,18 @@ def _prepare_aux_request(
         task, provider, model, base_url, api_key)
     if api_mode:
         resolved_api_mode = api_mode
+    if task == "compression" and resolved_provider != "auto":
+        config = _get_auxiliary_task_config(task)
+        candidates = [config] + list(config.get("fallback_chain") or [])
+        entry = next((item for item in candidates if isinstance(item, dict)
+                      and str(item.get("provider") or "") == resolved_provider
+                      and str(item.get("model") or "") == str(resolved_model or "")
+                      and str(item.get("base_url") or "").rstrip("/") == str(resolved_base_url or "").rstrip("/")), {})
+        rejected = _context_too_small(
+            dict(entry, base_url=resolved_base_url), resolved_provider, resolved_model or "",
+            _task_minimum_context_length(task), task=task, label="initial compression route")
+        if rejected:
+            raise AuxiliaryClientUnavailable(rejected)
     task_extra_body = _get_task_extra_body(task)
     effective_extra_body = dict(task_extra_body)
     effective_extra_body.update(extra_body or {})

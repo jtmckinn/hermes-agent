@@ -52,7 +52,8 @@ from ._store.search import SUPERSEDED_ORIGINAL_SQL, get_anchored_view
 from ._store.todo import get_latest_todo_result
 from ._store.tool_preview import get_display_message
 from ._store.transcript_paging import get_messages_page
-from ._store.transcript_repair import _active_logical_message_row, transcript_row_snapshot
+from ._store.transcript_repair import (
+    _active_logical_message_row, _archived_logical_message_row, transcript_row_snapshot)
 from ._errors import refusals
 from ._store import stored_reads, timeline
 
@@ -265,7 +266,9 @@ def _stamp(msg: Mapping[str, Any], stored: Mapping[int, Mapping[str, Any]]) -> R
 def _append_chunk(holder: StoreHolder, session_id: SessionId, messages: list[dict[str, Any]], **guards: Any) -> int:
     """One batch write transaction; returns the fresh-row count. A restored dict the repair left unwritten (stamped
     persisted, no ``_row_id``) takes, in the same transaction, the row state of the newest active row of its role
-    carrying its uid, as a row repaired in place does."""
+    carrying its uid, as a row repaired in place does. When that uid is durable ONLY as a compaction archive, it
+    takes the archived row's state instead: the guard skipped a real durable row, so the batch still owes the
+    caller a well-formed outcome naming a real row, not a missing ``_row_id``."""
     if not messages:
         return 0
 
@@ -274,6 +277,9 @@ def _append_chunk(holder: StoreHolder, session_id: SessionId, messages: list[dic
         for msg in messages:
             if msg.get(RESTORED_FROM_STORE) and msg.get(_DB_PERSISTED_MARKER) and "_row_id" not in msg:
                 row = _active_logical_message_row(conn, session_id, msg["role"], message_uid_or_none(msg))
+                if row is None:
+                    row = _archived_logical_message_row(
+                        conn, session_id, msg["role"], message_uid_or_none(msg), msg.get("timestamp"))
                 if row is not None:
                     msg.update({"_row_id": int(row["id"]), "timestamp": row["timestamp"], DB_ROW_SNAPSHOT: transcript_row_snapshot(row)})
                     _restore_row_identity(row, msg)
