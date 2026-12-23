@@ -157,6 +157,57 @@ def test_mid_turn_oversized_delivery_turn_restates_the_delivery_not_the_historic
     _assert_bound_to_delivery(agent, out)
 
 
+def test_repeated_mid_turn_compaction_keeps_the_delivery_bound():
+    """onboarding 2026-12-22 (admission 18c6af80): one delivery turn compacted 20x. The first cycle folded
+    the delivery onto the handoff carrier with its ``bot:<id>``; the second re-summarised that carrier and
+    dropped both the request and the id, so the 80-call turn's result failed closed as unbound."""
+    agent = _Agent()
+    out = _compact(agent, _mid_turn_transcript())
+    _assert_bound_to_delivery(agent, out)
+    for cycle in range(3):
+        for i in range(40):
+            out += _tool_round(f"r{cycle}_", i)
+        out = _compact(agent, out)
+        assert _restates(out, DELIVERY), f"cycle {cycle + 2}: the delivery request was summarised away"
+        _assert_bound_to_delivery(agent, out)
+
+
+def test_recompacting_a_carrier_that_holds_the_delivery_keeps_it_bound():
+    """onboarding 2026-12-22 18:40:47: preflight compaction folded the delivery onto the handoff carrier
+    (row kept ``bot:<id>``); the immediate second pass re-summarised that carrier and the next carrier had
+    no ``platform_message_id``, so the turn ran 3h unbound and its reply was discarded."""
+    agent = _Agent()
+    compact = lambda m: _compact(agent, m)  # noqa: E731
+    out = compact(_turn_start_transcript(final_chars=60000))
+    _assert_bound_to_delivery(agent, out)
+    for cycle in range(2):
+        for i in range(40):
+            out += _tool_round(f"q{cycle}_", i)
+        out = compact(out)
+        _assert_bound_to_delivery(agent, out)
+
+
+def test_unbindable_delivery_compaction_is_named_in_the_log(caplog):
+    """onboarding 2026-12-22 18:41: the pass that dropped the request logged nothing; one warning now names it."""
+    agent = _Agent()
+    agent._persist_user_message_idx = 1
+    msgs = [{"role": "system", "content": "sys"},
+            {"role": "user", "content": SUMMARY_PREFIX + "\nx\n" + _SUMMARY_END_MARKER, "_compressed_summary": True}]
+    with caplog.at_level("WARNING", logger="agent.inbound_delivery_binding"):
+        with executing_inbound_request_marked(agent, msgs):
+            pass
+    [rec] = [r for r in caplog.records if r.name == "agent.inbound_delivery_binding"]
+    assert "no in-memory row" in rec.getMessage() and "carriers=1" in rec.getMessage()
+    assert "persist_idx=1 idx_row=user/summary=True/pmid=None" in rec.getMessage()
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="agent.inbound_delivery_binding"):
+        with executing_inbound_request_marked(agent, [_delivery_row()]):
+            pass
+        with executing_inbound_request_marked(_Agent(platform_message_id=None), msgs):
+            pass
+    assert not [r for r in caplog.records if r.name == "agent.inbound_delivery_binding"]
+
+
 def test_clean_uncompacted_delivery_turn_exports_the_verbatim_row():
     """Corrective control (generation 301 shape): no compaction, index bound to the exact delivery row."""
     agent = _Agent()
