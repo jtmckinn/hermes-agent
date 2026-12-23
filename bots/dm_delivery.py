@@ -427,7 +427,8 @@ def _settled_no_send(dm_file: str, exc: LiveTargetUnavailableError) -> str:
 
 
 # The parking vocabulary belongs to the gateway authority (``gateway.session_bot``): a refusal in
-# that set proves nothing was admitted and promises the SAME delivery id admits later. That
+# that set is about the owner's state and promises the SAME delivery id admits later. Whether
+# anything was admitted under the id is a separate proof (``_definite_refusal_code``). The
 # promise only helps a send whose pins someone will replay — a notify-only send starts no waiting
 # runner, so the old ambiguous fallthrough stranded the intent and silently lost the message
 # (t_323b035b: three operator sends refused queue_full on 2026-12-14). The literal below is only a
@@ -437,6 +438,13 @@ _OWNER_STATE_REFUSALS = frozenset({
     "queue_full", "runtime_draining", "runtime_retired", "stale_epoch", "stale_generation",
     "storage_unavailable", "runtime_coordination_required", "session_busy", "not_found",
 })
+
+
+def _definite_refusal_code(exc: BaseException) -> str:
+    """The owner-state refusal code, only when ``_admit_live_dm`` proved that nothing was admitted
+    under the delivery id. The code alone proves nothing: a draining owner also refuses the re-dial
+    of a DM it already admitted, and dropping that intent for a fresh-id replay delivers it twice."""
+    return _owner_refusal_code(exc) if getattr(exc, "nothing_admitted", False) else ""
 
 
 def _owner_refusal_code(exc: BaseException) -> str:
@@ -533,6 +541,11 @@ def _admit_live_dm(profile_home: Path | None, dm_file: str, author: Optional[dic
             record = deliver_to_live_owner(home, intent["owner"], intent["message"], **identity)
         except GatewayRPCError as exc:
             if str(exc) != HELD_NOT_SENT or exc.data.get("admitted") is not False:
+                # The owner pins a receipt before it admits and withdraws it only when nothing
+                # committed. No receipt before this dial and none after it: nothing was admitted.
+                if (record is None and str(exc) != HELD_NOT_SENT
+                        and read_delivery_result(home, intent["delivery_id"]) is None):
+                    exc.nothing_admitted = True
                 raise
             refusal = exc.data
             # Nothing was admitted while that refusal held the owner's lock, but a same-id attempt
@@ -704,8 +717,11 @@ def _park_unadmitted(dm_file: str, exc: Exception) -> Optional[dict]:
         from cron.scheduler_delivery import _wire_reason_code
         # The quarantine lane's own vocabulary (admission_conflict/payload_conflict re-playable,
         # admission_started terminal) is wider than the definite-no-send refusal set by design.
-        reason = _owner_refusal_code(exc) or _wire_reason_code(exc, QUARANTINE_REFUSALS) or "admission_uncertain"
+        refusal = _owner_refusal_code(exc)
+        reason = refusal or _wire_reason_code(exc, QUARANTINE_REFUSALS) or "admission_uncertain"
         replay = reason not in QUARANTINE_TERMINAL_REFUSALS and reason != "admission_uncertain"
+        if refusal and not _definite_refusal_code(exc):
+            replay = False  # the id may already be admitted: evidence only, never a second wake
         quarantine(
             intent["delivery_id"], {}, intent["message"],
             Path(intent["owner"]["profile_home"]),
@@ -771,8 +787,8 @@ def _run_delivery(argv: list[str], dm_file: str, *, stdin_file: bool,
                 return 1
             except Exception as exc:
                 parked = _park_unadmitted(dm_file, exc)
-                if code := _owner_refusal_code(exc):
-                    # The owner's refusal admits nothing under this id, and this runner is the
+                if code := _definite_refusal_code(exc):
+                    # The owner proved nothing was admitted under this id, and this runner is the
                     # last party holding the pins: settle them and report the definite no-send
                     # instead of stranding the intent (t_323b035b).
                     out = json.loads(_refused_no_send(dm_file, code))
@@ -841,7 +857,7 @@ def _start_delivery(argv: list[str], content: str, label: str, *, stdin_file: bo
             return _settled_no_send(dm_file, exc)
         except Exception as exc:
             parked = _park_unadmitted(dm_file, exc)
-            if code := _owner_refusal_code(exc):
+            if code := _definite_refusal_code(exc):
                 # The authority refused admission under this id and admitted nothing; with no
                 # waiting runner for a notify-only send, nothing would ever replay the pinned
                 # intent, so this is a definite no-send the sender may retry, not an unknown

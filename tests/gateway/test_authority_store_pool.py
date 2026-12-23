@@ -187,7 +187,8 @@ def test_worker_persist_claims_verifies_and_writes_on_the_store_pool(monkeypatch
     connection = types.SimpleNamespace(authority=authority, actor=types.SimpleNamespace(
         profile_id="p", subject="w", capabilities=frozenset({"worker:adopt"})))
     params = {"profile_id": "p", "session_id": "s", "execution_id": "e", "generation": 1, "pid": 4242,
-              "birth": 1.0, "secret": "s" * 32, "epoch": 7, "sequence": 1, "operation": "execution.step",
+              "birth": 1.0, "start_ticks": 1, "boot_id": None, "clock_ticks_per_second": None,
+              "secret": "s" * 32, "epoch": 7, "sequence": 1, "operation": "execution.step",
               "payload": {}}
     monkeypatch.setattr(session_worker, "authority_persistence", lambda authority: store)
     monkeypatch.setattr(session_worker, "_claim", record("claim", "claim"))
