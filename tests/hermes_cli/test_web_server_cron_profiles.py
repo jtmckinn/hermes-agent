@@ -177,6 +177,7 @@ def test_dashboard_create_reports_saved_but_unregistered(
         "job_id": "saved-job",
         "job_saved": True,
         "scheduler_registered": False,
+        "scheduler_registration": "quarantined",
         "retry_create": False,
     }
     assert "private callback URL and token" not in str(exc_info.value.detail)
@@ -653,9 +654,10 @@ async def test_trigger_cron_job_forces_paused_job_atomically(
     )
 
     assert observed["force"] is True
-    assert triggered["enabled"] is True
-    assert triggered["state"] == "scheduled"
     assert triggered["last_status"] == "ok"
+    # Run now borrows a paused job for one fire; only an explicit resume re-enables it.
+    assert triggered["enabled"] is False
+    assert triggered["state"] == "paused"
 
 
 @pytest.mark.asyncio

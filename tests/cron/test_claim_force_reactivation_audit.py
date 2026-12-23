@@ -80,6 +80,30 @@ def test_non_force_claim_leaves_a_paused_job_paused(temp_home, caplog):
     assert _audit_lines(caplog) == []
 
 
+def test_inherited_fire_due_drives_a_claim_fire_that_predates_caller():
+    """A provider overriding only ``claim_fire`` with the older signature still fires unlabelled."""
+    from cron.scheduler_provider import CronScheduler
+
+    claims = []
+
+    class OlderClaim(CronScheduler):
+        @property
+        def name(self):
+            return "older"
+
+        def start(self, stop_event, **kw):
+            pass
+
+        def claim_fire(  # ty: ignore[incompatible-method-override]  # the older signature is the case under test
+            self, job_id, *, force=False, manual=False, occurrence=None,
+        ):
+            claims.append((job_id, force, manual))
+
+    assert OlderClaim().fire_due("j1", force=True, caller="dashboard-run-now") is False
+    assert OlderClaim().fire_due("j2", manual=True) is False
+    assert claims == [("j1", True, False), ("j2", False, True)]
+
+
 def test_force_claim_of_an_already_runnable_job_logs_no_reactivation(temp_home, caplog):
     """The audit line means a pause was cleared; a plain force fire must not claim one."""
     from cron.jobs import claim_job_for_fire, create_job
