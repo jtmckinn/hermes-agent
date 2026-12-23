@@ -250,10 +250,20 @@ def test_turn_loop_sends_request_that_fits_after_gate_timeout():
         _mock_response("working", tool_calls=[tool_call], finish_reason="tool_calls"),
         _mock_response("served"),
     ]
-    # Turn-start compaction stands down; the pre-API gate is the one that compresses.
-    agent.context_compressor.should_compress = MagicMock(side_effect=[False, True])
+    # Turn-start compaction stands down; the pre-API gate is the one that compresses. Every later
+    # iteration still wants to: only the cooldown a real host timeout records may stand it down.
+    compressor = agent.context_compressor
+    compressor.should_compress = MagicMock(side_effect=lambda *_a, **_k: compressor.should_compress.call_count > 1)
+    del compressor.get_active_compression_failure_cooldown  # the real one, not the fixture's None
     calls: list[int] = []
     _stub_timed_out_compression(agent, calls)
+    timed_out = agent._compress_context
+
+    def _timed_out_and_recorded(*args, **kwargs):
+        compressor.record_timeout_failure("host compress_context timeout (no summary progress)", failure_kind="stalled")
+        return timed_out(*args, **kwargs)
+
+    agent._compress_context = _timed_out_and_recorded
 
     with (
         patch.object(agent, "_persist_session"),
@@ -268,7 +278,7 @@ def test_turn_loop_sends_request_that_fits_after_gate_timeout():
             ],
         )
 
-    assert calls, "the pre-API gate should have attempted compression"
+    assert len(calls) == 1, "one stalled attempt per turn: later iterations must not re-enter it (2026-12-18)"
     assert agent.client.chat.completions.create.call_count == 2, (
         "a stalled summariser must not cost the turn: "
         f"exit={result.get('turn_exit_reason')!r} resp={result.get('final_response')!r}"
