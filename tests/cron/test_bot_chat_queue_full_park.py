@@ -43,7 +43,7 @@ def _job(seq="run-1"):
 
 
 def _refused(reason, *, admitted=None):
-    def boom(home, owner, message, *, delivery_id, notification_category="result"):
+    def boom(home, owner, message, *, delivery_id, notification_category="result", presentation=None):
         exc = AuthorityRefusal(reason)
         if admitted is not None:
             setattr(exc, "admitted", admitted)  # as gateway.session_bot._held_by_another_writer does
@@ -78,7 +78,7 @@ def test_queue_full_parks_and_is_admitted_once_when_the_fifo_clears(home, monkey
 
     admitted = []
 
-    def deliver(home_, owner, message, *, delivery_id, notification_category="result"):
+    def deliver(home_, owner, message, *, delivery_id, notification_category="result", presentation=None):
         admitted.append((delivery_id, message, notification_category))
         # Occurrence-aware parks require a committed admission, not just a status word.
         return {"status": "queued", "message": message, "delivery_id": delivery_id,
@@ -118,7 +118,7 @@ def test_a_refusal_crossing_the_rpc_boundary_still_parks(home, monkeypatch):
     """
     from hermes_cli.gateway_client import GatewayRPCError
 
-    def boom(home_, owner, message, *, delivery_id, notification_category="result"):
+    def boom(home_, owner, message, *, delivery_id, notification_category="result", presentation=None):
         raise GatewayRPCError("queue_full", code=-32000)
 
     monkeypatch.setattr(mailbox, "deliver_to_live_owner", boom)
