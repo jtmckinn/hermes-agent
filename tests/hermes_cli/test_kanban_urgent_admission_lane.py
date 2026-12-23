@@ -446,3 +446,45 @@ def test_boot_line_stays_out_of_the_cap_change_log_filter(caplog):
     both tests asserting their own truth, instead of one editing the other.
     """
     assert "max_in_progress" not in _boot_lines(caplog, {"urgent_burst": 1})[0]
+
+
+def _clamp_lines(caplog, cfg) -> list[tuple[int, str]]:
+    from gateway import kanban_watchers_dispatcher as gwd
+
+    with caplog.at_level(logging.INFO):
+        gwd._resolve_dispatcher_settings(cfg, kb)
+    return [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if "burst ceiling" in record.getMessage()
+    ]
+
+
+def test_burst_above_the_shipped_ceiling_says_so_at_boot(caplog):
+    """A configured knob the shipped ceiling silently halves must be reported.
+
+    t_a4b87a6a (2026-12-18 finding, closure audit 2026-12-23): the capacity
+    lane set ``kanban.urgent_burst: 20`` expecting twenty above-cap slots;
+    ``URGENT_BURST_MAX`` resolves that to 4 and the boot line announced
+    ``kanban.urgent_burst=4`` as if 4 had been configured. The lane's effective
+    width disagreed with the operator knob by 5x and nothing named the reason —
+    the same report-honesty defect as the old ``[N above cap via urgent burst]``
+    line, just on the config side. The clamp itself stays (it bounds host
+    oversubscription above the cap); what was missing was the sentence.
+    """
+    over = kbd.URGENT_BURST_MAX + 16
+    lines = _clamp_lines(caplog, {"urgent_burst": over})
+    assert len(lines) == 1, lines
+    level, msg = lines[0]
+    assert level == logging.WARNING, msg
+    assert str(over) in msg and str(kbd.URGENT_BURST_MAX) in msg
+    assert str(kbd.URGENT_BURST_MAX) in msg  # effective width stated
+    # Cap-change filter contract: this warning must not read as a cap change.
+    assert "max_in_progress" not in msg
+
+
+def test_burst_within_the_ceiling_logs_no_clamp_warning(caplog):
+    """A knob the ceiling does not touch must stay quiet — no warning theater."""
+    assert _clamp_lines(caplog, {"urgent_burst": 2}) == []
+    assert _clamp_lines(caplog, {"urgent_burst": kbd.URGENT_BURST_MAX}) == []
+    assert _clamp_lines(caplog, {}) == []

@@ -118,6 +118,24 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
     # means (see hermes_cli.kanban_db_dispatch for the policy text).
     urgent_priority = _kbd().urgent_priority_threshold(kanban_cfg)
     urgent_burst = _kbd().urgent_burst_slots(kanban_cfg, "ok")
+    _configured_burst = _kbd().configured_urgent_burst(kanban_cfg)
+    if _configured_burst is not None and _configured_burst > _kbd().URGENT_BURST_MAX:
+        # t_a4b87a6a closure audit 2026-12-23: the capacity lane set
+        # kanban.urgent_burst=20 expecting twenty above-cap slots; the shipped
+        # ceiling resolves that to 4 and the boot line below announced
+        # "kanban.urgent_burst=4" as if 4 had been configured — the lane's
+        # effective width silently disagreed with the operator knob by 5x and
+        # nothing named the reason. The clamp stays (it bounds host
+        # oversubscription above the cap); what was missing was the sentence.
+        # Same cap-change filter contract as the lane line below: no literal
+        # "max_in_progress" here.
+        logger.warning(
+            "kanban dispatcher: kanban.urgent_burst=%d exceeds the shipped "
+            "burst ceiling %d; the urgent admission lane runs %d extra slot(s). "
+            "Raise URGENT_BURST_MAX in hermes_cli/kanban_db_dispatch.py to "
+            "widen the lane deliberately.",
+            _configured_burst, _kbd().URGENT_BURST_MAX, urgent_burst,
+        )
     if urgent_burst:
         _eligibility = (
             f"cards marked urgent or at priority >= {urgent_priority}"
