@@ -12,6 +12,7 @@ import pytest
 from hermes_cli.process_identity import worker_birth
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
+from tests.fixtures.worker_identity import exact_identity
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
@@ -37,7 +38,8 @@ async def test_worker_register_requires_the_owners_launched_worker(tmp_path, mon
 
     def scope(pid):
         return {'profile_id': 'p', 'session_id': 'owned', 'execution_id': f'compute-{pid}', 'generation': 0,
-                'pid': pid, 'birth': worker_birth(psutil.Process(pid)), 'secret': 'w' * 32, 'kind': 'compute'}
+                'pid': pid, 'birth': worker_birth(psutil.Process(pid)), 'secret': 'w' * 32, 'kind': 'compute',
+                **exact_identity(pid)}
     interactive = SimpleNamespace(authority=authority, actor=SessionActor(
         'human', 'p', frozenset({'session:create', 'session:read', 'session:submit', 'session:control'}), 't'))
     worker = SimpleNamespace(authority=authority, actor=SessionActor('human', 'p', frozenset({'worker:adopt'}), 't'))

@@ -74,7 +74,8 @@ class _Store:
 
 def _params(route, execution_id):
     scope = {"profile_id": "p", "session_id": "s", "execution_id": execution_id, "generation": 1,
-             "pid": 4242, "birth": 1.0, "secret": "s" * 32}
+             "pid": 4242, "birth": 1.0, "secret": "s" * 32,
+             "start_ticks": 1, "boot_id": None, "clock_ticks_per_second": None}
     receipt = {"epoch": 7, "sequence": 1, "payload": {}}
     return {"register": ("register", scope | {"kind": "compute"}),
             "adopt": ("adopt", scope),

@@ -50,6 +50,8 @@ def home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     (home / "skills").mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
+    # These cases are about whole-skill loads; the fleet bounds a plain view to 8000 chars by default.
+    (home / "config.yaml").write_text("skills: {view_head_chars: 0}\n", encoding="utf-8")
     reset_skill_view_dedup()
     yield home
     reset_skill_view_dedup()

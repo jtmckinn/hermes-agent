@@ -274,7 +274,8 @@ async def test_plugin_frontend_gets_schema_checked_json_from_its_own_task_with_i
     (plugin / '__init__.py').write_text(_documented_chart_plugin())
     (tmp_path / 'config.yaml').write_text(yaml.safe_dump({
         'plugins': {'enabled': ['chart-demo'], 'isolation': isolation},
-        'auxiliary': {'chart_writer': {'provider': 'custom', 'model': 'chart-model', 'api_key': 'loopback-only',
+        # Four calls in flight at once: lift the process-wide one-at-a-time auxiliary default.
+        'auxiliary': {'max_concurrency': 0, 'chart_writer': {'provider': 'custom', 'model': 'chart-model', 'api_key': 'loopback-only',
                                        'base_url': f'http://127.0.0.1:{model.server_port}/v1'}}}))
     manager = plugins.PluginManager()
     monkeypatch.setattr(plugins, '_plugin_manager', manager)
