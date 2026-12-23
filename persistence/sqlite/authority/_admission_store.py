@@ -555,8 +555,10 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
             "JOIN sessions s ON s.id=a.target_session_id "
             "WHERE a.status='queued' AND s.ended_at IS NOT NULL").fetchall()
         for target in ended_targets:
-            # Compression ends a physical segment, not its logical FIFO.
-            leaf = _canonical_chain(conn, target[0])[-1]
+            # Compression ends a physical segment, not its logical FIFO; nor does a local
+            # conversation's canonical reset: its FIFO stays on the creation id while the
+            # receipt's entry names the live segment (``local_lineage``).
+            leaf = _canonical_chain(conn, _local_entry(conn, target[0]))[-1]
             if _session(conn, leaf)['ended_at'] is not None:
                 conn.execute("UPDATE session_admissions SET status='terminal',outcome='session_ended' "
                              "WHERE status='queued' AND target_session_id=?", (target[0],))
@@ -569,6 +571,17 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
                      "AND owner_epoch!=?", (STEERING, epoch))
         return conn.execute("UPDATE session_admissions SET status='unknown' WHERE status='started' AND owner_epoch!=?", (epoch,)).rowcount
     return holder._execute_write(write)
+
+
+def _local_entry(conn, session_id):
+    """The physical segment a local creation receipt for *session_id* currently routes to, while
+    that row exists; *session_id* itself for any other target or an unreadable receipt."""
+    from ..conversation._store.local import POLICY_PREFIX, _policy_target
+    saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
+    entry = _policy_target(saved[0]) if saved else None
+    if isinstance(entry, str) and conn.execute('SELECT 1 FROM sessions WHERE id=?', (entry,)).fetchone():
+        return entry
+    return session_id
 
 
 def _canonical_chain(conn, session_id):

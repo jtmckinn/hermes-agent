@@ -258,3 +258,28 @@ def test_a_stored_surrogate_document_path_does_not_abort_the_prune_sweep(store):
     assert swept == ['s', 's2']
     assert holder._conn.execute('SELECT COUNT(*) FROM session_admissions').fetchone()[0] == 0
     assert [reference['path'] for _key, reference in retired_candidates(holder, 'media')] == [path]
+
+
+@pytest.mark.parametrize('entry_ended', [False, True])
+def test_recovery_respects_local_reset_continuation(store, entry_ended):
+    """A local conversation's FIFO stays on its creation id across a canonical reset: the
+    receipt's entry names the live segment, so its queued input is not a ghost."""
+    from persistence.sqlite._schema_ddl import POLICY_PREFIX
+    from persistence.sqlite.conversation._store.sessions import create_session
+    holder = _holder(store)
+    store.sessions.create(NewSession(session_id='local-s', source='test'))
+    epoch = begin_runtime_epoch(holder, instance_id='boot')
+    queued, _ = admit_session_input(holder, epoch=epoch, principal_id='bot',
+        session_id='local-s', request_id='alert', payload={'text': 'pending alert'})
+    store.sessions.end('local-s', 'session_reset')
+    create_session(holder, 'segment', 'test', parent_session_id='local-s',
+                   model_config={'_reset_from': 'local-s'})
+    holder._conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (POLICY_PREFIX + 'local-s', json.dumps(
+        {'session_id': 'local-s', 'entry': {'session_id': 'segment'}, 'lineage': ['local-s', 'segment']})))
+    holder._conn.commit()
+    if entry_ended:
+        store.sessions.end('segment', 'session_reset')
+    recover_session_inputs(holder, epoch=begin_runtime_epoch(holder, instance_id='replacement'))
+    row = get_session_admission(holder, admission_id=queued['admission_id'])
+    assert row['status'] == ('terminal' if entry_ended else 'queued')
+    assert row['outcome'] == ('session_ended' if entry_ended else None)
