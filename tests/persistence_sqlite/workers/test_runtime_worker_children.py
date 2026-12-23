@@ -124,10 +124,13 @@ def test_depth_cap_profile_and_an_early_child_finish_settle_the_child_row(ledger
 async def test_child_reserve_verifies_the_parent_claim_and_refuses_while_draining(backend, scope_a):
     """The request path, not just the handler: a forged parent secret never reaches the ledger,
     and a draining owner answers with a refusal receipt the parent's journal can move past."""
+    import os
     import subprocess
     import sys
     from types import SimpleNamespace
     from gateway.session_worker import worker_request
+    from gateway.status import get_process_start_time
+    from hermes_cli.process_identity import _live_boot_id
     store = backend.open(scope_a)
     holder = store.holder()
     create_session(holder, 'parent', 'kanban')
@@ -144,7 +147,9 @@ async def test_child_reserve_verifies_the_parent_claim_and_refuses_while_drainin
     connection = SimpleNamespace(authority=authority, actor=SimpleNamespace(
         subject='human', profile_id='p', capabilities={'session:submit', 'worker:adopt'}))
     scope = {'profile_id': 'p', 'session_id': 'parent', 'execution_id': 'compute', 'generation': 0,
-             'pid': process.pid, 'birth': worker_birth(psutil.Process(process.pid)), 'secret': 'w' * 32}
+             'pid': process.pid, 'birth': worker_birth(psutil.Process(process.pid)), 'secret': 'w' * 32,
+             'start_ticks': get_process_start_time(process.pid), 'boot_id': _live_boot_id(),
+             'clock_ticks_per_second': os.sysconf('SC_CLK_TCK') if sys.platform.startswith('linux') else None}
     try:
         epoch = (await worker_request(connection, None, scope | {'kind': 'compute'}, operation='register'))['owner_epoch']
 
