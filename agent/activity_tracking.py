@@ -79,7 +79,10 @@ class ActivityTrackingMixin:
                 from tools.kanban_tools import (
                     heartbeat_current_worker_from_env, inject_new_comments_from_env
                 )
-                heartbeat_current_worker_from_env()
+                heartbeat_current_worker_from_env(
+                    api_calls=getattr(self, "session_api_calls", None),
+                    activity=self._last_activity_desc,
+                )
                 # Fold new operator notes into the running turn (OUT-OF-BAND steer).
                 inject_new_comments_from_env(self)
         elif os.environ.get("HERMES_SESSION_ID"):

@@ -1036,6 +1036,13 @@ def _begin_tool_execution(agent, ref: _ToolCallRef, display_index: int | None) -
 
     agent._current_tool = function_name
     agent._touch_activity(f"executing tool: {function_name}")
+    # t_6529b244 Gap 2: cross-turn identical-target streak watch for kanban workers.
+    # Heartbeats prove a worker is busy; this names a repeated target so a multi-hour
+    # re-scan loop is board-visible instead of heartbeat-invisible. Never raises.
+    with contextlib.suppress(Exception):
+        from agent.worker_loop_watch import observe_worker_tool_call
+
+        observe_worker_tool_call(function_name, function_args)
     _set_worker_activity_callback(agent)
 
     if agent.tool_progress_callback:

@@ -24,6 +24,9 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
+from agent.auxiliary_client import scoped_runtime_main
 from agent.context_compressor import (
     ContextCompressor,
     pin_summary_route,
@@ -43,7 +46,15 @@ CHAIN_ENTRY = {
     "base_url": "https://fallback.invalid/v1",
     "api_key": "sk-fallback",
     "timeout": 45,
+    # The compression window screen admits only a declared window at least as large as the session's.
+    "context_length": 200_000,
 }
+
+
+@pytest.fixture(autouse=True)
+def _session_window():
+    with scoped_runtime_main({"context_length": 200_000}):
+        yield
 
 
 def _patch_chain(chain):

@@ -7346,30 +7346,26 @@ def _prepare_aux_request(
                       and str(item.get("provider") or "") == resolved_provider
                       and str(item.get("model") or "") == str(resolved_model or "")
                       and str(item.get("base_url") or "").rstrip("/") == str(resolved_base_url or "").rstrip("/")), {})
-        # The explicitly configured route is the user's own choice: unknown capacity is honoured
-        # (a failure still walks the normal ladder); only a DECLARED window below the served main
-        # window is skipped, onto the task chain and then the current main route — never a hard
-        # abort that parks compression on the deterministic fallback.
-        min_ctx = _task_minimum_context_length(task)
-        declared = entry.get("context_length")
-        rejected = None
-        if (min_ctx is not None and isinstance(declared, int) and not isinstance(declared, bool)
-                and 0 < declared < min_ctx):
-            rejected = _context_too_small(
-                dict(entry, base_url=resolved_base_url), resolved_provider, resolved_model or "",
-                min_ctx, task=task, label="initial compression route")
+        rejected = _context_too_small(
+            dict(entry, base_url=resolved_base_url), resolved_provider, resolved_model or "",
+            _task_minimum_context_length(task), task=task, label="initial compression route")
         if rejected:
+            # The screen decides where a summary may go, never whether there is one: raising here
+            # dropped the turns for a placeholder. The task chain is offered first; the session's own
+            # route always holds them.
             walk = dict(reason="initial route too small", failed_model=resolved_model,
                         failed_base_url=resolved_base_url or "")
             substitute = _try_configured_fallback_chain(task, resolved_provider, **walk)
             if substitute[0] is None:
-                substitute = _try_main_agent_model_fallback(resolved_provider, task, **walk)
-            if substitute[0] is None:
-                raise AuxiliaryClientUnavailable(rejected)
-            logger.warning("Auxiliary compression: %s; using %s instead", rejected, substitute[2])
+                substitute = None
+                provider = model = base_url = api_key = None
+                resolved_provider = "auto"
+                resolved_model = resolved_base_url = resolved_api_key = resolved_api_mode = None
+            logger.warning("Auxiliary compression: %s; summarizing on %s instead",
+                           rejected, substitute[2] if substitute else "the session's main route")
             if route_info is not None:  # the caller's telemetry: its own route was not used
-                route_info.update(failed_model=resolved_model or "", failure=rejected,
-                                  fallback_label=substitute[2])
+                route_info.update(failed_model=walk["failed_model"] or "", failure=rejected,
+                                  fallback_label=substitute[2] if substitute else "main-agent(auto)")
     task_extra_body = _get_task_extra_body(task)
     effective_extra_body = dict(task_extra_body)
     effective_extra_body.update(extra_body or {})

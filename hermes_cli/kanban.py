@@ -961,17 +961,24 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
     priority = getattr(args, "priority", None)
+    try:
+        max_runtime = _parse_duration(getattr(args, "max_runtime", None))
+    except ValueError as exc:
+        return _err(f"kanban edit: --max-runtime: {exc}", 2)
+    max_retries = getattr(args, "max_retries", None)
+    if (max_runtime is not None and max_runtime < 1) or (max_retries is not None and max_retries < 1):
+        return _err("kanban edit: --max-runtime and --max-retries must be >= 1", 2)
     urgent_mark = getattr(args, "urgent", False)
     urgent_unmark = getattr(args, "not_urgent", False)
     if urgent_mark and urgent_unmark:
         return _err("kanban edit: --urgent and --not-urgent are mutually exclusive", 2)
     if result is None and (summary is not None or raw_metadata is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
-    if all(value is None for value in (title, body, priority, result)) and not (
+    if all(value is None for value in (title, body, priority, result, max_runtime, max_retries)) and not (
             urgent_mark or urgent_unmark):
         return _err(
-            "kanban edit: provide --title, --body, --priority, --urgent/--not-urgent, "
-            "or --result", 2)
+            "kanban edit: provide --title, --body, --priority, --max-runtime, --max-retries, "
+            "--urgent/--not-urgent, or --result", 2)
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
@@ -979,6 +986,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         ok = kb.edit_task(
             conn, args.task_id, title=title, body=body, priority=priority,
             result=result, summary=summary, metadata=metadata,
+            max_runtime_seconds=max_runtime, max_retries=max_retries,
         )
         if ok and (urgent_mark or urgent_unmark):
             # The urgent mark has its own accessor because it is the bounded
@@ -987,7 +995,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             ok = kb.set_task_urgent(conn, args.task_id, urgent=bool(urgent_mark))
     return _ok_or_err(
         ok,
-        f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)",
+        f"cannot edit {args.task_id} (unknown id, --result used on a task that is not done, "
+        "or --max-runtime/--max-retries used on a running task)",
         f"Edited {args.task_id}",
     )
 

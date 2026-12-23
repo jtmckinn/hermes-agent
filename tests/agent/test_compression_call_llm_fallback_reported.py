@@ -94,7 +94,7 @@ def test_summary_recovered_on_the_main_model_by_call_llm_is_reported(tmp_path, m
         "model": {"provider": "custom", "base_url": main_url, "api_key": "dummy", "default": "main-fake",
                   "context_length": 64000},
         "auxiliary": {"compression": {"provider": "custom", "base_url": _closed_port_url(), "api_key": "dummy",
-                                      "model": "dead-summarizer", "timeout": 20}},
+                                      "model": "dead-summarizer", "context_length": 64000, "timeout": 20}},
     })
     compressor = ContextCompressor(model="main-fake", provider="custom", base_url=main_url, api_key="dummy",
                                    config_context_length=64000, quiet_mode=True)

@@ -100,3 +100,68 @@ def test_capped_tasks_dispatched_on_subsequent_tick(isolated_kanban_home_with_pr
     assert res2.spawned[0][0] != spawned_id  # different task this time
 
 
+
+
+def _overrides(monkeypatch, value):
+    from hermes_cli import config
+    monkeypatch.setattr(config, "load_config_readonly",
+                        lambda *a, **k: {"kanban": {"max_in_progress_per_profile_overrides": value}})
+
+
+def _fill(kb, conn, **counts):
+    for name, n in counts.items():
+        for i in range(n):
+            kb.create_task(conn, title=f"{name}{i}", assignee=name)
+
+
+def test_override_caps_only_the_named_profile(isolated_kanban_home_with_profiles, monkeypatch):
+    """alpha uses its override; beta keeps the uniform cap."""
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    _overrides(monkeypatch, {"alpha": 1})
+    with kbc.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        _fill(kb, conn, alpha=4, beta=4)
+        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, dry_run=True, max_in_progress_per_profile=3)
+    who = [s[1] for s in res.spawned]
+    assert (who.count("alpha"), who.count("beta")) == (1, 3)
+
+
+def test_override_works_without_a_uniform_cap(isolated_kanban_home_with_profiles, monkeypatch):
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    _overrides(monkeypatch, {"alpha": 1})
+    with kbc.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        _fill(kb, conn, alpha=3, beta=3)
+        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, dry_run=True)
+    who = [s[1] for s in res.spawned]
+    assert (who.count("alpha"), who.count("beta")) == (1, 3)
+
+
+def test_override_counts_workers_on_every_board(isolated_kanban_home_with_profiles, monkeypatch):
+    """A worker running on another board uses up an override, but not the uniform cap."""
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    _overrides(monkeypatch, {"alpha": 1})
+    kb.create_board(slug="default", name="Test")
+    kb.create_board(slug="second", name="Second")
+    with kbc.connect_closing(board="second") as conn:
+        _fill(kb, conn, alpha=1, beta=1)
+        conn.execute("UPDATE tasks SET status = 'running'")
+        conn.commit()
+    with kbc.connect_closing() as conn:
+        _fill(kb, conn, alpha=2, beta=2)
+        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, dry_run=True, max_in_progress_per_profile=2)
+    who = [s[1] for s in res.spawned]
+    assert (who.count("alpha"), who.count("beta")) == (0, 2)
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "2", None])
+def test_bad_override_is_ignored(isolated_kanban_home_with_profiles, monkeypatch, bad):
+    from hermes_cli import kanban_db_dispatch as kbd
+    _overrides(monkeypatch, {"alpha": bad, "beta": 2})
+    assert kbd.per_profile_cap_overrides() == {"beta": 2}

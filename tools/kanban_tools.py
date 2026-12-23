@@ -660,9 +660,11 @@ def register_current_worker_from_env() -> bool:
         return True
 
 
-def heartbeat_current_worker_from_env() -> bool:
+def heartbeat_current_worker_from_env(
+    *, api_calls: Optional[int] = None, activity: Optional[str] = None,
+) -> bool:
     """Claim extension + board heartbeat for the current worker; True iff both writes
-    succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
+    succeed. ``api_calls``/``activity`` land on the event as ``progress``. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
     heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers)."""
     global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
     tid = os.environ.get("HERMES_KANBAN_TASK")
@@ -678,12 +680,16 @@ def heartbeat_current_worker_from_env() -> bool:
         # A cron run fired in-process from the worker is not the worker's liveness either.
         return False
     _auto_heartbeat_last_attempt = now
+    progress = {
+        **({"api_calls": int(api_calls)} if api_calls is not None else {}),
+        **({"activity": _redact(activity)} if activity else {}),
+    } or None
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
             ops: tuple[tuple[str, Callable[[], Any]], ...] = (
                 ("heartbeat_claim", lambda: kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))),
-                ("heartbeat_worker", lambda: kbd.heartbeat_worker(conn, tid, note=None, expected_run_id=_worker_run_id(tid))),
+                ("heartbeat_worker", lambda: kbd.heartbeat_worker(conn, tid, note=None, expected_run_id=_worker_run_id(tid), progress=progress)),
             )
             succeeded = True
             for op, call_op in ops:
@@ -751,6 +757,36 @@ def heartbeat_session_claims_from_env() -> bool:
 _COMMENT_POLL_MIN_INTERVAL_SECONDS = 6.0
 _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
+
+
+def note_worker_loop_suspect_from_env(
+    tool_name: str, args_preview: str, streak: int, target_digest: str
+) -> bool:
+    """Record a ``loop_suspect`` note for the current dispatcher-spawned worker; True iff
+    the event landed. Best-effort, never raises into the agent loop.
+
+    Scoped exactly like the auto-heartbeat: only the dispatcher's own worker process may
+    write (delegate children and in-process cron fires are not the worker's liveness —
+    a loop inside them is theirs to see, not the board's to claim). ``HERMES_KANBAN_RUN_ID``
+    pins the run row so a reclaimed run never gets another worker's note.
+    """
+    tid = os.environ.get("HERMES_KANBAN_TASK")
+    if not tid or _is_delegated_child_context() or not _is_dispatcher_owned_worker():
+        return False
+    run_id = _worker_run_id(tid)
+    if run_id is None:
+        return False
+    try:
+        from hermes_cli import kanban_db_dispatch as kbd
+
+        with _board(None, quiet_close=True) as (_kb, conn):
+            return bool(kbd.note_loop_suspect(
+                conn, tid, run_id=run_id, tool_name=tool_name,
+                target_digest=target_digest, args_preview=args_preview, streak=streak,
+            ))
+    except Exception:
+        logger.debug("loop-suspect note for %s failed", tid, exc_info=True)
+        return False
 
 
 def inject_new_comments_from_env(agent: Any) -> bool:
