@@ -372,6 +372,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
             max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
             max_retries=max_retries, model_override=getattr(args, "model_override", None),
             provider_override=getattr(args, "provider_override", None),
+            no_fallback=bool(getattr(args, "no_fallback", False)),
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
@@ -516,7 +517,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
         field("skills", ", ".join(task.skills))
     if task.model_override:
         _prov = f" (provider: {task.provider_override})" if task.provider_override else ""
-        field("model", f"{task.model_override}{_prov}")
+        _only = " [no fallback]" if task.no_fallback else ""
+        field("model", f"{task.model_override}{_prov}{_only}")
     # Effective retry threshold (task > config > default) explains auto-blocks.
     if task.max_retries is not None:
         print(f"  max-retries: {task.max_retries} (task)")
@@ -586,14 +588,17 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
     provider = getattr(args, "provider", None)
     try:
         with kbc.connect_closing() as conn:
-            ok = kb.set_model_override(conn, args.task_id, model, provider=provider)
+            ok = kb.set_model_override(conn, args.task_id, model, provider=provider,
+                                       no_fallback=getattr(args, "no_fallback", None))
+            task = kb.get_task(conn, args.task_id) if ok else None
     except (ValueError, RuntimeError) as exc:
         return _err(f"kanban: {exc}", 2)
     if not ok:
         return _err(f"no such task: {args.task_id}")
     if model:
         label = f"{provider}:{model}" if provider else model
-        print(f"Set model override on {args.task_id}: {label} (applies on next dispatch)")
+        only = ", no fallback" if task is not None and task.no_fallback else ""
+        print(f"Set model override on {args.task_id}: {label}{only} (applies on next dispatch)")
     else:
         print(f"Cleared model override on {args.task_id} (worker uses its profile default)")
     return 0

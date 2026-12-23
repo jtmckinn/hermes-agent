@@ -632,6 +632,7 @@ class Task:
     skills: Optional[list] = None            # None = defaults only; [] = explicitly none
     model_override: Optional[str] = None
     provider_override: Optional[str] = None  # provider ``model_override`` belongs to
+    no_fallback: bool = False                # pinned route only: the worker gets no fallback chain
     reasoning_effort: Optional[str] = None   # VALID_REASONING_EFFORTS | "none"; NULL = profile's
     # Breaker trip count; None -> ``kanban.failure_limit`` -> DEFAULT_FAILURE_LIMIT.
     max_retries: Optional[int] = None
@@ -666,6 +667,7 @@ class Task:
             goal_mode=bool(g("goal_mode")),
             block_recurrences=int(g("block_recurrences") or 0),
             urgent=bool(g("urgent")),
+            no_fallback=bool(g("no_fallback")),
         )
 
 
@@ -844,6 +846,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- worker resolves the model against the right backend instead of the
     -- profile's configured provider. NULL = profile provider.
     provider_override    TEXT,
+    -- 1 = the pinned route or nothing: the worker gets no fallback chain, so a
+    -- refused route fails the run instead of moving to the profile's
+    -- ``fallback_providers``. Requires model_override; 0 = profile chain applies.
+    no_fallback          INTEGER NOT NULL DEFAULT 0,
     -- Per-task reasoning effort for the worker (minimal|low|medium|high|
     -- xhigh|max|ultra, or 'none' for thinking off). When set, the dispatcher
     -- passes --reasoning <level> so the worker runs at that depth regardless
@@ -1198,6 +1204,13 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     return model, provider
 
 
+def _validate_no_fallback(no_fallback: bool, model: Optional[str]) -> bool:
+    """A route restriction needs a route: unpinned, the card would follow whatever the profile runs."""
+    if no_fallback and not model:
+        raise ValueError("no_fallback requires a model_override")
+    return bool(no_fallback)
+
+
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     """Lowercase-assignee normalization for Kanban rows (dashboard/CLI parity)."""
     if assignee is None:
@@ -1306,6 +1319,7 @@ def create_task(
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
     urgent: bool = False,
+    no_fallback: bool = False,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1314,7 +1328,8 @@ def create_task(
     ``idempotency_key``: an existing non-archived task with the key is returned
     instead of a duplicate. ``max_runtime_seconds``: cap before the dispatcher
     SIGTERMs and re-queues. ``model_override``/``provider_override`` pin the
-    worker model (provider requires model); ``reasoning_effort`` is independent.
+    worker model (provider requires model); ``no_fallback`` also denies the worker
+    the profile's fallback chain; ``reasoning_effort`` is independent.
     ``creator_task_id``: inherit durable session/subscriptions independently of
     dependency edges; an explicit ``session_id`` still wins.
     ``project_source_task_id``: cross-profile fallback when ``project_id`` is not
@@ -1327,6 +1342,7 @@ def create_task(
 
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
+    no_fallback = _validate_no_fallback(no_fallback, model_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
@@ -1406,8 +1422,8 @@ def create_task(
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
                         goal_mode, goal_max_turns, session_id, completion_contract,
-                        urgent
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        urgent, no_fallback
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1417,7 +1433,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
-                        1 if urgent else 0,
+                        1 if urgent else 0, 1 if no_fallback else 0,
                     ),
                 )
                 for pid in parents:
@@ -1440,6 +1456,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "no_fallback": no_fallback or None,
                     },
                 )
                 if task_status == "blocked":
@@ -1731,16 +1748,28 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
 
 def set_model_override(
     conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str] = None,
+    *, no_fallback: Optional[bool] = None,
 ) -> bool:
     """Set (empty ``model`` clears BOTH) the per-task model/provider override.
     Allowed while ``running``: it applies on the NEXT dispatch, which is the
-    rate-limit-recovery flow (set, then reclaim/retry)."""
+    rate-limit-recovery flow (set, then reclaim/retry). ``no_fallback=None`` keeps
+    the card's mark, so a re-pin never silently re-opens the fallback chain;
+    clearing the pin clears the mark with it."""
     model, provider = _validate_model_override(model, provider)
+    if no_fallback is not None:
+        no_fallback = _validate_no_fallback(no_fallback, model)
+    elif not model:
+        no_fallback = False
+    payload = {"model": model, "provider": provider}
+    if no_fallback is not None:
+        payload["no_fallback"] = no_fallback
     return _set_task_override(
         conn, task_id,
-        "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),
-        "model_override_set", {"model": model, "provider": provider},
-        ("model_override", "provider_override"), archived_msg="cannot set model override",
+        "UPDATE tasks SET model_override = ?, provider_override = ?, "
+        "no_fallback = COALESCE(?, no_fallback) WHERE id = ?",
+        (model, provider, None if no_fallback is None else int(no_fallback)),
+        "model_override_set", payload,
+        ("model_override", "provider_override", "no_fallback"), archived_msg="cannot set model override",
     )
 
 

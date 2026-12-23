@@ -25,7 +25,9 @@ class Model(BaseHTTPRequestHandler):
         if messages and not self.server.blocked.is_set():
             self.server.blocked.set()
             assert self.server.release.wait(65)
-        if messages and self.server.mode in {'rate_limit', 'billing'}:
+        walled = self.server.mode in {'rate_limit', 'billing'} or (
+            self.server.mode.startswith('pinned_') and body.get('model') != 'fallback-model')
+        if messages and walled:
             payload = json.dumps({'error': {'message': 'Rate limit exceeded' if self.server.mode == 'rate_limit' else 'Insufficient quota',
                 'type': 'rate_limit_error' if self.server.mode == 'rate_limit' else 'insufficient_quota',
                 'code': 'rate_limit_exceeded' if self.server.mode == 'rate_limit' else 'insufficient_quota'}}).encode()
@@ -83,6 +85,8 @@ def main():
         'platform_toolsets': {'cli': ['terminal', 'file']},
         'terminal': {'backend': 'local'}, 'agent': {'api_max_retries': 1}, 'kanban': {'dispatch_in_gateway': False},
         'hooks': {'post_tool_call': [{'command': f'{sys.executable} {hook}'}]}}
+    if peer.mode.startswith('pinned_'):  # a refused pin beside a working profile fallback
+        cfg['fallback_providers'] = [{'provider': 'custom', 'model': 'fallback-model', 'base_url': url}]
     (home / 'config.yaml').write_text(json.dumps(cfg), encoding='utf-8')
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect
@@ -95,6 +99,8 @@ def main():
         tid = kb.create_task(conn, title='KANBAN_TASK_SENTINEL', body='Acceptance: finish owned card', assignee='default',
             workspace_kind='dir', workspace_path=str(workspace), skills=['owned-skill'],
             goal_mode=peer.mode == 'complete', goal_max_turns=2,
+            model_override='loop-model' if peer.mode.startswith('pinned_') else None,
+            no_fallback=peer.mode == 'pinned_no_fallback',
             max_runtime_seconds=3600 if peer.mode == 'timeout' else None)
     env = dict(os.environ)
     receipt, clients = {}, []
@@ -159,7 +165,8 @@ def main():
                     receipt.update(task_status=task.status, failures=task.consecutive_failures, run_outcome=run['outcome'],
                         run_metadata=kb._json_dict(run['metadata']), rate_limited=swept.rate_limited,
                         cooldown=dispatch.check_respawn_guard(conn, tid))
-                    if peer.mode in {'rate_limit', 'billing'}:
+                    receipt['models'] = sorted({r.get('model') for r in peer.requests})
+                    if peer.mode in {'rate_limit', 'billing', 'pinned_no_fallback'}:
                         assert task.status == 'ready' and task.consecutive_failures == 0 and run['outcome'] == 'rate_limited', receipt
                         assert receipt['client_exit'] == ('rate_limited', kb.KANBAN_RATE_LIMIT_EXIT_CODE), receipt
                         assert receipt['cooldown'] == 'rate_limit_cooldown', receipt

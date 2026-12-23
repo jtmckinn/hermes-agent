@@ -80,6 +80,22 @@ def test_real_dispatcher_lifecycle(tmp_path, mode):
     print(json.dumps(receipt))
 
 
+@pytest.mark.parametrize('mode, models', [
+    ('pinned_fallback', ['fallback-model', 'loop-model']), ('pinned_no_fallback', ['loop-model'])])
+def test_refused_pin_reaches_the_profile_fallback_only_when_the_card_allows_it(tmp_path, mode, models):
+    import os
+    import subprocess
+    import sys
+    repo = Path(__file__).resolve().parents[2]
+    from tests.gateway.fixtures.local_recovery_probe import child_env
+    env = child_env()
+    env.update(HOME=str(tmp_path / 'home'), USERPROFILE=str(tmp_path / 'home'), HERMES_HOME=str(tmp_path / 'state'), PYTHONPATH=str(repo), KANBAN_PROBE_MODE=mode)
+    result = subprocess.run([sys.executable, str(Path(__file__).parent / 'fixtures' / 'kanban_owner_probe.py')],
+        env=env, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads((tmp_path / 'state' / 'receipt.json').read_text())['models'] == models
+
+
 def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):
     from contextlib import closing
     from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch

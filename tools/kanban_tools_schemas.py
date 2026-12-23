@@ -541,6 +541,13 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "the profile's provider and will fail if it belongs "
                 "to a different one. Requires 'model'."
         )),
+        "no_fallback": _prop("boolean", (
+                "Run on the pinned 'model' route or fail. The worker gets no "
+                "fallback chain, so a refused or exhausted route ends the run "
+                "instead of continuing on another provider. Set this when the "
+                "card forbids fallback; saying so in the body does not enforce "
+                "it. Requires 'model'."
+        )),
     },
     ["title", "assignee"],
 )
