@@ -837,7 +837,8 @@ def _require_same_delivery(record, actor, message, author, category):
     if (record['message'] != message or not same_owner(record['principal_id'], actor.subject)
             or record.get('author') != author
             or record.get('notification_category', 'result') != category):
-        raise AuthorityRefusal('admission_conflict')
+        raise AuthorityRefusal('admission_conflict', field='delivery_id',
+                               detail='this delivery id already names a different message, sender or category')
 
 
 def _delivery_params(authority, actor, params):
@@ -1092,6 +1093,8 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
             if legacy is None:
                 # Refused before any INSERT, not for the delivery itself: the same-id resend admits.
                 await withdraw_pin(home, key)
+            if exc.reason == 'queue_full':
+                await _describe_full_queue(authority, home, ref.session_id, exc)
         else:
             # Refused for good with nothing committed: a terminal receipt, not an unknown pin.
             logging.getLogger(__name__).info('Bot Chat delivery %s refused (%s)', key, exc.reason)
@@ -1112,13 +1115,36 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
             logging.getLogger(__name__).info('Bot Chat delivery %s was not admitted (%s)', key, type(exc).__name__)
             await withdraw_pin(home, key)
         raise
-    record.update(status='canonical', admission_id=receipt.admission_id)
+    # The receipt file is rewritten when the turn starts and settles, so its mtime is not this moment.
+    record.update(status='canonical', admission_id=receipt.admission_id, admitted_at=time.time())
     record.update(_result(authority, record))
     if record['status'] in {'queued', 'claimed'}:
         _watch_reply(authority, home, key, receipt.admission_id)
     if record['status'] not in {'queued', 'claimed'}:
         await _maybe_retry(authority, home, path, record)
     return await _publish_result(authority, home, record)
+
+
+async def _describe_full_queue(authority, home, session_id, exc):
+    """Tell a ``queue_full`` sender how deep the FIFO is and how long its oldest Bot delivery has waited, so
+    it can merge, hold or downgrade instead of retrying blind. Best effort: the refusal stands regardless.
+    The age is absent when no queued delivery's receipt carries ``admitted_at`` (other producers, older builds)."""
+    try:
+        queued = [row for row in authority_persistence(authority).admissions.list(session_id=session_id)
+                  if row.status == 'queued']
+        exc.queue_depth = len(queued)
+        exc.detail = f'{len(queued)} inputs queued'
+        for row in queued:  # FIFO order: the first dated delivery is the oldest
+            if not row.request_id.startswith('bot:'):
+                continue
+            _, record = await read_receipt(home, row.request_id.split(':')[1])
+            admitted_at = (record or {}).get('admitted_at')
+            if isinstance(admitted_at, (int, float)):
+                exc.oldest_queued_seconds = max(0, int(time.time() - admitted_at))
+                exc.detail += f'; oldest Bot delivery has waited {exc.oldest_queued_seconds // 60} min'
+                return
+    except Exception:
+        logger.warning('Could not describe the full Bot Chat queue of %s', session_id, exc_info=True)
 
 
 async def _publish_result(authority, home, record):
