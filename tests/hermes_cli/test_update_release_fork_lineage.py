@@ -192,6 +192,50 @@ def test_release_in_place_conflict_refuses_and_leaves_state_untouched(tmp_path, 
     assert "conflict" in out.lower()
 
 
+def test_release_already_merged_into_fork_branch_is_up_to_date(tmp_path, monkeypatch):
+    """The branch already carries the release: nothing to pull, so the gateways are never paused.
+
+    RED on base: commit_count is -1, so the update reaches the commit point (gateway pause),
+    merges nothing and exits 1 with "Code did not move".
+    """
+    clone, release_sha, _fork = _make_repo_pair(tmp_path, fork_edits_shared_file=False)
+    _git(clone, "merge", "-q", "--no-edit", release_sha)
+    _strategy(monkeypatch, "update_in_place")
+    monkeypatch.setattr(hermes_main, "PROJECT_ROOT", Path(clone))
+
+    def plan(target):
+        return update_cmd._prepare_checkout_for_update(
+            GIT, "main", _branch(clone), is_fork=False, assume_yes=True,
+            gateway_mode=True, gw_input_fn=None, switch_branch=False,
+            target_ref=target, _windows_gateway_resume=None)
+
+    assert plan(release_sha).commit_count == 0
+
+    # The next release still lands: it is not in the branch yet.
+    origin = tmp_path / "origin"
+    (origin / "c.txt").write_text("four\n", encoding="utf-8")
+    _git(origin, "add", "c.txt")
+    _git(origin, "commit", "-qm", "c4")
+    _git(clone, "fetch", "-q", "origin", "main")
+    newer = _sha(clone, "origin/main")
+    assert plan(newer).commit_count != 0
+    _run_release_update(monkeypatch, clone, newer)
+    assert _is_ancestor(clone, newer, "HEAD")
+    assert _branch(clone) == FORK_BRANCH
+
+
+def test_contained_release_still_detaches_under_the_default_strategy(tmp_path, monkeypatch):
+    """Only update_in_place keeps the branch: an explicit channel under ``switch`` still moves back."""
+    clone, release_sha, _fork = _make_repo_pair(tmp_path, fork_edits_shared_file=False)
+    _git(clone, "merge", "-q", "--no-edit", release_sha)
+    _strategy(monkeypatch, None)
+
+    _run_release_update(monkeypatch, clone, release_sha)
+
+    assert _branch(clone) == "HEAD"
+    assert _sha(clone, "HEAD") == release_sha
+
+
 # --- negative controls: behavior for clean lineage must not change ----------
 
 

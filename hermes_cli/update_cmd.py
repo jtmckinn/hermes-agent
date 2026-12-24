@@ -1540,11 +1540,17 @@ def _prepare_checkout_for_update(
     if release_tag:
         # An ancestor release still needs applying when switching channels.
         head_sha = _capture_head_sha(git_cmd, _m().PROJECT_ROOT)
+        release_in_place = _release_lineage_guard(git_cmd, current_branch, target_ref)
+        # A fork branch that already carries the release has nothing to merge. Left to the pull, that
+        # no-op stopped the gateways and then exited 1 on "Code did not move", every night until the
+        # next release (#fork-lineage). Asked after the fetch, so a new release is never mistaken for it.
+        already_merged = release_in_place and _git_run(
+            git_cmd, ["merge-base", "--is-ancestor", target_ref, "HEAD"]).returncode == 0
         return _CheckoutPlan(
-            auto_stash_ref=auto_stash_ref, commit_count=0 if head_sha == target_ref else -1,
+            auto_stash_ref=auto_stash_ref, commit_count=0 if already_merged or head_sha == target_ref else -1,
             in_place_update=True, parked_branch_switched=False,
             prompt_for_restore=prompt_for_restore, switch_block_reason=None, upstream_checked=True,
-            release_in_place=_release_lineage_guard(git_cmd, current_branch, target_ref))
+            release_in_place=release_in_place)
 
     # On shallow checkouts `rev-list --count` can report the entire remote ancestry. The
     # zero/nonzero gate is still sound; treat the shallow NUMBER as unknown and recover it
