@@ -1535,15 +1535,20 @@ class _DeadWorker:
 
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
-    board: Optional[str] = None,
+    board: Optional[str] = None, no_fallback: bool = False,
 ) -> _DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
     A clean exit or a crash carries the worker's own last output (``worker_output``
     in the event payload, appended to the error text) so the board and the retry
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
+
+    ``no_fallback`` is the card's pin mark: on such a card a quota/credit refusal is
+    booked terminal by design (``gateway.session_kanban._card_exit_code``), so the
+    copy must not claim only a credential/model break — see ``_classify_dead_worker_exit``.
     """
-    dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
+    dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board,
+                                      no_fallback=no_fallback)
     if task_id and not dead.rate_limited:
         worker_output = _worker_final_output(task_id, board=board)
         if worker_output:
@@ -1559,6 +1564,7 @@ def _classify_dead_worker_exit(
     *,
     task_id: Optional[str] = None,
     board: Optional[str] = None,
+    no_fallback: bool = False,
 ) -> _DeadWorker:
     """Exit status -> reclaim bookkeeping, before the worker's own words are folded in.
 
@@ -1617,6 +1623,22 @@ def _classify_dead_worker_exit(
         # The worker classified its own provider failure as unhealable (credential
         # revoked, model gone): every further spawn would hit the same wall, so
         # ``_account_crashes`` trips the breaker now instead of after ``failure_limit``.
+        # On a ``no_fallback`` card exit 78 also carries the documented remap: a quota
+        # or credit refusal on the pinned route is terminal there by design
+        # (``gateway.session_kanban._card_exit_code``), so the copy must not assert a
+        # credential/model break the provider's own words (worker output) may contradict.
+        if no_fallback:
+            return _DeadWorker(
+                kind, code,
+                f"pid {pid} exited on a terminal provider refusal (exit {code}): this card "
+                "pins a route with no fallback, so a usage-limit refusal is terminal there too; "
+                "the worker output says which — wait for the limit reset or fix the credential/"
+                "pin, then unblock.",
+                "crashed",
+                {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code,
+                 "terminal_provider": True, "no_fallback": True},
+                terminal_provider=True,
+            )
         return _DeadWorker(
             kind, code,
             f"pid {pid} exited on a terminal provider error (exit {code}): the provider rejected "
@@ -1879,7 +1901,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     deferred_by_orphan_fence = _fence_dead_worker_orphans(conn, board=board)
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, no_fallback "
             "FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
@@ -1906,7 +1928,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board,
+                                         no_fallback=bool(_kb._row_get(row, "no_fallback") or 0))
             apply_attempt_note(conn, row["id"], pid, dead)
             # Harness-interruption class: the worker's bound gateway was draining
             # (restart/stop/update handoff) when it died, with the payload still
