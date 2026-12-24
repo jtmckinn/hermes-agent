@@ -23,7 +23,7 @@ def _route() -> SimpleNamespace:
         error=None,
         creds={"provider": "p", "base_url": "b", "api_key": "k", "api_mode": "m",
                "request_overrides": None, "command": None, "args": None, "model": "model"},
-        routing_cfg={}, reasoning_effort=None, profile_home=None,
+        routing_cfg={}, reasoning_effort=None, reasoning_efforts=None, profile_home=None,
         report=lambda: None,
     )
 

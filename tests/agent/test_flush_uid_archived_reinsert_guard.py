@@ -194,3 +194,54 @@ def test_append_batch_reports_an_archived_replay_without_inserting(store, tmp_pa
     assert int(result.outcomes[0].id) in archived_ids, (
         "the skipped replay resolves to the real archived row it was skipped against")
     assert _row_count(store, sid) == before, "the archived replay inserted a second physical copy"
+
+
+def test_a_message_archived_then_rewound_inserts_again(store, tmp_path):
+    """The newest inactive copy decides. An older compaction archive of a message whose LATER copy the user
+    rewound is not permission to skip: the restored copy must be stored, or the live transcript loses it."""
+    agent = _make_agent(store, tmp_path)
+    sid = agent.session_id
+    agent._flush_messages_to_session_db([{"role": "user", "content": "asked once", "timestamp": 6000.0}])
+    stored = conversation(store, sid, ConversationRequest(view=TranscriptView.ALL))[-1]
+    _archive_all_rows(store, sid)
+    con = sqlite3.connect(store.scope.profile_dir / "state.db")
+    try:
+        # A second generation of the same message (what the pre-guard replay stored), then rewound.
+        cols = ", ".join(r[1] for r in con.execute("PRAGMA table_info(messages)")
+                         if r[1] not in ("id", "active", "compacted", "display_order"))
+        con.execute(f"INSERT INTO messages ({cols}, active, compacted) SELECT {cols}, 0, 0 FROM messages "
+                    "WHERE session_id = ?", (sid,))
+        con.commit()
+    finally:
+        con.close()
+
+    replay = NewMessage.from_live({**{k: v for k, v in stored.items() if not k.startswith("_")},
+                                   "_restored_from_store": True})
+    assert store.messages.append_batch(sid, [replay]).inserted == 1
+    assert [m["content"] for m in conversation(store, sid)] == ["asked once"]
+
+
+def test_the_guard_never_walks_the_whole_session(store, tmp_path):
+    """Both probes run inside the write lock on every flush that re-hands a stored row, so neither may be planned
+    on ``idx_messages_session_id``: that index visits every row the session ever stored."""
+    from persistence.sqlite.conversation._store.transcript_repair import _active_uid_dedupe
+
+    agent = _make_agent(store, tmp_path)
+    sid = agent.session_id
+    agent._flush_messages_to_session_db(
+        [{"role": "user", "content": f"m{i}", "timestamp": 7000.0 + i} for i in range(40)])
+    held = [{**m, "_restored_from_store": True} for m in (
+        {k: v for k, v in row.items() if not k.startswith("_")}
+        for row in conversation(store, sid, ConversationRequest(view=TranscriptView.ALL)))]
+    con = sqlite3.connect(store.scope.profile_dir / "state.db")
+    con.row_factory = sqlite3.Row
+    statements = []
+    try:
+        con.set_trace_callback(statements.append)
+        assert len(_active_uid_dedupe(con, sid, held)) == 40
+        con.set_trace_callback(None)
+        plans = [row["detail"] for sql in statements for row in con.execute("EXPLAIN QUERY PLAN " + sql)]
+    finally:
+        con.close()
+    assert len(statements) == 2
+    assert all("idx_messages_session_uid" in p or "idx_messages_session_active" in p for p in plans), plans

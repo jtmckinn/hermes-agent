@@ -44,8 +44,10 @@ async def _deliver(authority, key, connection=None):
     # The cron producer's door: ``bot_relay.deliver`` on a local interactive connection, no author,
     # pinned to the Bot Chat it discovered first (``find_canonical_live_owner``).
     pinned = _bot_chat_tip(home)
+    # Each beat has its own text: the door answers a repeated body inside the pin grace window with the
+    # first delivery's receipt (``_recent_identical_admission``), so it would never run twice.
     return await deliver(connection or _local_owner(authority), dict(id=key * 32, profile=served_profile_name(home),
-                                                       message='cron beat', **({'session_id': pinned} if pinned else {})))
+                                                       message=f'cron beat {key}', **({'session_id': pinned} if pinned else {})))
 
 
 @pytest.mark.parametrize('column, value', [

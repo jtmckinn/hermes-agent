@@ -44,6 +44,7 @@ async def test_busy_head_keeps_api_waiter_until_the_worker_finish_answers_it(own
                                  frozenset({'worker:adopt'}), 'worker-transport'))
     await worker_request(connection, ref, dict(profile_id=owner.profile_id, session_id='s',
         execution_id='worker', generation=0, pid=1, birth=1, secret='private', epoch=owner.epoch,
+        start_ticks=1, boot_id=None, clock_ticks_per_second=None,
         sequence=1, operation='execution.finish', payload={}), operation='persist')
     await owner.sessions['s'].task
     assert owner.persistence.admissions.get(admission_id=row.admission_id).outcome == 'completed'

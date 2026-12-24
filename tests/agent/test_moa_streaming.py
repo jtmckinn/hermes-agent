@@ -206,6 +206,8 @@ def test_call_llm_stream_returns_raw_stream_and_skips_validation(monkeypatch):
         raise AssertionError("streaming must not go through _validate_llm_response")
 
     monkeypatch.setattr(ac, "_validate_llm_response", _no_validate)
+    # Under the shared auxiliary ceiling the stream is wrapped to give its slot back when it ends.
+    monkeypatch.setattr(ac, "_get_auxiliary_global_max_concurrency", lambda: None)
 
     out = ac.call_llm(
         provider="custom",

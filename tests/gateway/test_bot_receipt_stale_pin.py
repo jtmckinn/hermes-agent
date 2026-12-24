@@ -138,15 +138,15 @@ async def test_a_legacy_migration_pin_left_by_a_transient_refusal_is_requeued_an
 
 @pytest.mark.asyncio
 async def test_a_scan_outside_the_owner_withdraws_nothing(bot, caplog):
-    """The bare mailbox scan has no authority to ask for the admission row: it only reads."""
+    """The bare mailbox scan has no authority to ask for the admission row: it only reads, and it
+    stays silent, because a pin without an admission id is the designed in-flight shape."""
     from gateway.session_bot_mailbox import scan_receipts
     path = _pin(bot)
     _age(path, HOUR)
     with caplog.at_level(logging.DEBUG, logger='gateway.session_bot'):
         await scan_receipts(bot.home)
     assert path.exists()
-    assert _scan_warnings(caplog, KEY)
-
+    assert not _scan_warnings(caplog, KEY)
 
 
 @pytest.mark.asyncio

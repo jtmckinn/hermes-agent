@@ -24,12 +24,13 @@ def test_recovery_terminalizes_ended_target_queue_without_replaying_or_losing_pa
     store.sessions.create(NewSession(session_id='live', source='test'))
     epoch = begin_runtime_epoch(holder, instance_id='boot')
     args = dict(epoch=epoch, principal_id='bot', session_id='s',
-                request_id='lost', payload={'text': 'retained alert'})
+                request_id='bot:lost', payload={'text': 'retained alert'})
     queued, _ = admit_session_input(holder, **args)
     live, _ = admit_session_input(holder, **(args | {'session_id': 'live', 'request_id': 'live'}))
     retained = tuple(holder._conn.execute(
         'SELECT payload_json,payload_digest,seq,request_id,target_session_id FROM session_admissions WHERE admission_id=?',
         (queued['admission_id'],)).fetchone())
+    prompt, _ = admit_session_input(holder, **(args | {'request_id': 'app-prompt'}))
     store.sessions.end('s', 'session_reset')
     new_epoch = begin_runtime_epoch(holder, instance_id='replacement')
     # The recovery count remains the count of started inputs made unknown.
@@ -41,6 +42,8 @@ def test_recovery_terminalizes_ended_target_queue_without_replaying_or_losing_pa
         'SELECT payload_json,payload_digest,seq,request_id,target_session_id FROM session_admissions WHERE admission_id=?',
         (queued['admission_id'],)).fetchone()) == retained
     assert get_session_admission(holder, admission_id=live['admission_id'])['status'] == 'queued'
+    # A person's prompt has no receipt to report a loss: boot recovery still owns running it.
+    assert get_session_admission(holder, admission_id=prompt['admission_id'])['status'] == 'queued'
     assert recover_session_inputs(holder, epoch=new_epoch) == 0
     # The original identity remains spent; a retry cannot create duplicate intake.
     retry, created = admit_session_input(holder, **(args | {'epoch': new_epoch}))
@@ -54,7 +57,7 @@ def test_recovery_respects_logical_compression_continuation(store, leaf_ended):
     holder = _holder(store)
     epoch = begin_runtime_epoch(holder, instance_id='boot')
     queued, _ = admit_session_input(holder, epoch=epoch, principal_id='bot',
-        session_id='s', request_id='compressed', payload={'text': 'pending'})
+        session_id='s', request_id='bot:compressed', payload={'text': 'pending'})
     store.sessions.end('s', 'compression')
     create_session(holder, 'child', 'test', parent_session_id='s')
     if leaf_ended:
@@ -270,7 +273,7 @@ def test_recovery_respects_local_reset_continuation(store, entry_ended):
     store.sessions.create(NewSession(session_id='local-s', source='test'))
     epoch = begin_runtime_epoch(holder, instance_id='boot')
     queued, _ = admit_session_input(holder, epoch=epoch, principal_id='bot',
-        session_id='local-s', request_id='alert', payload={'text': 'pending alert'})
+        session_id='local-s', request_id='bot:alert', payload={'text': 'pending alert'})
     store.sessions.end('local-s', 'session_reset')
     create_session(holder, 'segment', 'test', parent_session_id='local-s',
                    model_config={'_reset_from': 'local-s'})
