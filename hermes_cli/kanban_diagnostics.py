@@ -420,12 +420,14 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     err_snippet = _error_snippet(last_err)
     outcome_label = _OUTCOME_LABELS.get(most_recent_outcome or "", "failure")
     if terminal_trip:
-        title = "Provider rejected this profile's credential or model — blocked after one attempt"
+        title = "Provider refused the model route (spent quota, credential or model) — blocked after one attempt"
         detail = (
             f"The worker's provider call failed with an error a retry cannot fix (revoked or invalid "
-            f"API key, model not found), so the dispatcher blocked the task instead of spending the "
+            f"API key, model not found, or a spent quota on a card that allows no fallback), "
+            f"so the dispatcher blocked the task instead of spending the "
             f"{failure_limit}-attempt retry budget on it. Full last error:\n\n{err_snippet}\n\n"
-            f"Fix the assignee profile's provider credentials/model, then unblock the task."
+            f"Fix the assignee profile's provider credentials/model, or give the card another route, then "
+            f"unblock the task."
         )
     elif err_snippet:
         title = f"Agent {outcome_label} x{failures}: {err_snippet.splitlines()[0][:160]}"
