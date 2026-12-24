@@ -422,7 +422,10 @@ def record_start_failure(frame, exc):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         return
-    _record_worker_result(context, _card_exit_code(context, exc=exc), '')
+    from hermes_cli import kanban_db as kb
+    # The provider's own words reach the card through the worker log; without them a spent quota reads
+    # as a bad credential. Redact before the tail cut, as for a reply.
+    _record_worker_result(context, _card_exit_code(context, exc=exc), kb.redact_review_value(str(exc))[-500:])
 
 
 def _record_worker_result(context, code, last_output, pending_steer=None):
