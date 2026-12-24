@@ -203,7 +203,7 @@ def schedule_task(
     if parks > DEADLINE_PARK_LIMIT:
         return _kb.block_task(
             conn, task_id, reason=park_limit_reason(parks - 1, reason), kind="needs_input",
-            expected_run_id=expected_run_id)
+            expected_run_id=expected_run_id, deadline_handover=True)
     with _kb.write_txn(conn):
         resume = (_kb._retry_status_for_run(conn, task_id)
                   if _kb._task_status(conn, task_id) == "running"

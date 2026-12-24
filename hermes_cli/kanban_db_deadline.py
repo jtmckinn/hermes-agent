@@ -84,6 +84,17 @@ def park_streak(conn: sqlite3.Connection, task_id: str) -> int:
     return count
 
 
+def says_partial(reason: Optional[str]) -> bool:
+    """The label the deadline notice asks for on a hand-over of unfinished work."""
+    return (reason or "").lstrip("[*_ ").upper().startswith("PARTIAL")
+
+
+def is_partial_block(conn: sqlite3.Connection, task_id: str, reason: Optional[str]) -> bool:
+    """True when the running, capped attempt blocks with work done and more to do. Stricter than a
+    park: the label is required, because a late block may still be a real question to a person."""
+    return says_partial(reason) and is_soft_deadline_park(conn, task_id, reason)
+
+
 def is_soft_deadline_park(conn: sqlite3.Connection, task_id: str, reason: Optional[str]) -> bool:
     """True when the running, capped attempt is handing over because of its cap: it is past the
     soft deadline, or its reason says PARTIAL. A park that waits for something else is neither."""
@@ -96,7 +107,7 @@ def is_soft_deadline_park(conn: sqlite3.Connection, task_id: str, reason: Option
         return False
     started = _kb._to_epoch(row["started_at"])
     past_soft = started is not None and time.time() - started >= SOFT_DEADLINE_FRACTION * int(row["cap"])
-    return past_soft or (reason or "").lstrip("[*_ ").upper().startswith("PARTIAL")
+    return past_soft or says_partial(reason)
 
 
 def park_limit_reason(parks: int, reason: Optional[str]) -> str:
