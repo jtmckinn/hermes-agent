@@ -881,6 +881,8 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
     )
     if blocked:
         return
+    from hermes_cli.kanban_db_jobs import settle_jobs
+    settle_jobs(conn, row["task_id"], _fences, reason="terminal_worker_reap")
     alive = _worker_alive(pid, fingerprint)
     termination = None
     if alive:
@@ -1828,6 +1830,10 @@ def _orphan_spawn_gate(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
         held = next((item for item in fences if item[2].get("survivors") or item[2].get("error")), None)
         pid = held[1].get("pid") if held else "unknown"
         return f"prior bound worker {pid} terminal fence unresolved; replacement spawn held"
+    from hermes_cli.kanban_db_jobs import settle_jobs
+    left = settle_jobs(conn, task_id, fences, reason="kanban_respawn")
+    if left:
+        return f"background processes {left} of a stopped run are still running; replacement spawn held"
     # Admission is about to hand this card to a successor run. Any bound session of
     # a superseded run whose fence just closed is the t_96759dd4 zombie: it has
     # already lost its terminal surface and can no longer make an accepted board
@@ -3550,6 +3556,8 @@ def _run_reclaim_phase(
         getattr(detect_crashed_workers, "_last_harness_interrupted", [])
     )
     result.timed_out = enforce_max_runtime(conn)
+    from hermes_cli.kanban_db_jobs import settle_stopped_runs
+    settle_stopped_runs(conn)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 

@@ -13,6 +13,12 @@ import time
 from local_recovery_probe import daemon, websocket, rpc
 
 
+# Each run stops at its cap; in ``timeout_jobs`` its worker has started background jobs by then.
+TIMEOUT_MODES = {'timeout', 'timeout_jobs'}
+JOBS = [{'command': 'sleep 300 & sleep 301', 'background': True},
+        {'command': 'sleep 302', 'background': True, 'persist_on_release': True}]
+
+
 class Model(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -22,7 +28,9 @@ class Model(BaseHTTPRequestHandler):
         messages = body.get('messages', [])
         if messages:
             self.server.requests.append(body)
-        if messages and not self.server.blocked.is_set():
+        has_result = any(m['role'] == 'tool' for m in messages)
+        starts_jobs = self.server.mode == 'timeout_jobs' and not has_result
+        if messages and not starts_jobs and not self.server.blocked.is_set():
             self.server.blocked.set()
             assert self.server.release.wait(65)
         walled = self.server.mode in {'rate_limit', 'billing'} or (
@@ -37,11 +45,15 @@ class Model(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
-        has_result = any(m['role'] == 'tool' for m in messages)
         message = {'role': 'assistant', 'content': 'OWNED_COMPLETE'}
         finish = 'stop'
         if messages and not body.get('tools'):
             message['content'] = json.dumps({'verdict': 'done', 'reason': 'Owned acceptance satisfied'})
+        elif messages and starts_jobs:
+            message = {'role': 'assistant', 'content': None, 'tool_calls': [
+                {'index': i, 'id': f'job-{i}', 'type': 'function',
+                 'function': {'name': 'terminal', 'arguments': json.dumps(job)}} for i, job in enumerate(JOBS)]}
+            finish = 'tool_calls'
         elif messages and (not has_result or messages[-1]['role'] == 'user'):
             continuation = has_result
             message = {'role': 'assistant', 'content': None, 'tool_calls': [{'index': 0, 'id': 'owned-complete',
@@ -58,6 +70,31 @@ class Model(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+
+def _assert_jobs_settled(kb, jobs, run, receipt):
+    """The stopped run's own job is gone with its children; the persisted one runs on, by name."""
+    import psutil
+    own, kept = (next(j for j in jobs if j['persist_on_release'] is flag) for flag in (False, True))
+    states = {j['pid']: j['state'] for j in receipt['run_metadata'].get('background_jobs') or []}
+    left = [pid for pid in own['tree'] if kb._pid_alive(pid)]
+    receipt.update(own_tree=own['tree'], own_left=left, kept_alive=kb._pid_alive(kept['pid']), states=states)
+    if kb._pid_alive(kept['pid']):
+        psutil.Process(kept['pid']).kill()
+    for pid in left:
+        psutil.Process(pid).kill()
+    assert len(own['tree']) == 3 and not left and receipt['kept_alive'], receipt
+    assert states == {own['pid']: 'stopped', kept['pid']: 'kept'}, receipt
+    assert run['summary'].startswith('UNFINISHED') and f"pid {kept['pid']} (sleep 302)" in run['summary'], run['summary']
+
+
+def _worker_jobs(home):
+    import psutil
+    record = next(json.loads(p.read_text()) for p in (home / 'worker-terminal-fence').glob('*.json'))
+    jobs = list(record['entries'].values())
+    for job in jobs:
+        job['tree'] = [job['pid'], *(c.pid for c in psutil.Process(job['pid']).children(recursive=True))]
+    return jobs
 
 
 def main():
@@ -101,7 +138,7 @@ def main():
             goal_mode=peer.mode == 'complete', goal_max_turns=2,
             model_override='loop-model' if peer.mode.startswith('pinned_') else None,
             no_fallback=peer.mode == 'pinned_no_fallback',
-            max_runtime_seconds=3600 if peer.mode == 'timeout' else None)
+            max_runtime_seconds=3600 if peer.mode in TIMEOUT_MODES else None)
     env = dict(os.environ)
     receipt, clients = {}, []
     original_popen = subprocess.Popen
@@ -109,7 +146,7 @@ def main():
         child = original_popen(*args, **kwargs)
         if 'hermes_cli.kanban_worker_client' in args[0]:
             clients.append(child)
-            if peer.mode == 'timeout':
+            if peer.mode in TIMEOUT_MODES:
                 assert peer.blocked.wait(55), 'managed worker did not reach loopback'
                 with closing(connect(board='owned')) as snapshot:
                     bound = snapshot.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='worker_bound' "
@@ -135,7 +172,8 @@ def main():
                     assert peer.blocked.wait(55), 'model never reached'
                     active = kb.get_task(conn, tid)
                     receipt.update(client_pid=clients[0].pid, stored_pid=active.worker_pid, run_id=task.current_run_id)
-                    if peer.mode == 'timeout':
+                    if peer.mode in TIMEOUT_MODES:
+                        jobs = _worker_jobs(home)
                         # The spawned worker stays the run's handle; the owner's interpreter dies with it.
                         receipt['pid_preserved'] = active.worker_pid == clients[0].pid != receipt['managed_pid']
                         # Deterministically elapse this owned attempt; keep real timeout/kill logic.
@@ -161,7 +199,7 @@ def main():
                         wait_for(lambda: not kb._pid_alive(receipt['managed_pid']))
                         receipt['managed_dead'] = True
                     peer.release.set()
-                    if peer.mode != 'timeout':
+                    if peer.mode not in TIMEOUT_MODES:
                         wait_for(lambda: not kb._pid_alive(active.worker_pid))
                     wait_for(lambda: not kb._pid_alive(clients[0].pid))
                     dispatch.reap_worker_zombies()
@@ -192,6 +230,9 @@ def main():
                         assert task.status == 'ready' and task.consecutive_failures == 0 and run['outcome'] == 'timed_out', receipt
                         assert (receipt['run_metadata']['overruns'], receipt['run_metadata']['cause']) == (1, 'no_model_reply'), receipt
                         assert 'No model reply finished' in run['summary'], run['summary']
+                    elif peer.mode == 'timeout_jobs':
+                        assert task.status == 'ready' and run['outcome'] == 'timed_out', receipt
+                        _assert_jobs_settled(kb, jobs, run, receipt)
             finally:
                 subprocess.Popen = original_popen
             if peer.mode != 'complete':
