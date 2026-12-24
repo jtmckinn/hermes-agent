@@ -89,9 +89,11 @@ def _arm_rate_limit_cooldown(
     Only arm when leaving the primary: chain-switching from an active fallback means the primary
     was not the failing source. Return the armed cooldown in seconds, or None when not armed.
     """
-    if reason not in _RATE_LIMIT_FAILOVER_REASONS:
-        return None
     if getattr(agent, "_fallback_activated", False) and not _on_primary_route(agent):
+        return None
+    from agent.primary_return import note_primary_left
+    note_primary_left(agent, known_reset=reason in _RATE_LIMIT_FAILOVER_REASONS and _provider_reset_delay(reset_at) is not None)
+    if reason not in _RATE_LIMIT_FAILOVER_REASONS:
         return None
     backoff_count = getattr(agent, "_rate_limit_backoff_count", 0)
     agent._rate_limit_backoff_count = backoff_count + 1

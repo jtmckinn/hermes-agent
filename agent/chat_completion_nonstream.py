@@ -2,6 +2,7 @@
 
 from agent import chat_completion_helpers as h
 from agent import chat_completion_wait_notice as wn
+from agent.primary_return import abandon_wait_for_primary
 
 
 class _NonStreamRequest:
@@ -322,7 +323,7 @@ class _NonStreamRequest:
             if elapsed > wd.stale_timeout:
                 self._stale_kill(elapsed)
                 break
-            if agent._interrupt_requested:
+            if agent._interrupt_requested or abandon_wait_for_primary(agent, received=lambda seen=last_event_ts: seen is not None):
                 self._interrupt(elapsed)
         if self.result["error"] is not None:
             raise self.result["error"]

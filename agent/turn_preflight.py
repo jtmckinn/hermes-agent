@@ -17,8 +17,7 @@ from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import automatic_compaction_status_message
 from agent.conversation_compression import (
     PRE_API_COMPRESSION_STATUS_TEMPLATE, _reset_read_dedup_caches, compression_blocked_transiently,
-    compression_skipped_due_to_lock, context_compression_timed_out,
-    conversation_history_after_compression,
+    compression_skipped_due_to_lock, context_compression_timed_out, conversation_history_after_compression,
 )
 from agent.conversation_compression_feasibility import ensure_compression_feasibility_checked
 from agent.turn_context import _review_fork_first_request_pending, timed_out_request_fits_window
@@ -190,18 +189,9 @@ def run_preflight_compression(
                 v._compression_timeout_exhausted = True
                 v._turn_exit_reason = "context_compression_timeout"
                 return _done("break")
-            if _send_uncompressed:
-                # Timed out on a request that fits: send it unchanged, but keep the attempt
-                # consumed and the pressure baseline armed. Refunding both (as the lock/cooldown
-                # defer below does) lets every later tool iteration of this turn re-enter the same
-                # stalled summariser and pay its full timeout again; the armed baseline lets the
-                # no-progress blocker stand compression down instead (host incident 2026-12-18:
-                # 25 failed cron deliveries behind one degraded auxiliary route).
-                if v.pending_moa_prepared_request is moa_prepared_request:
-                    v.pending_moa_prepared_request = None
-            elif v.messages is _pre_api_input and (
+            if _send_uncompressed or (v.messages is _pre_api_input and (
                 compression_skipped_due_to_lock(agent) or compression_blocked_transiently(agent)
-            ):
+            )):
                 # No summary committed (timed out on a fitting request, lock held, cooldown):
                 # refund the attempt and leave the progress blocker unarmed.
                 v.compression_attempts -= 1
