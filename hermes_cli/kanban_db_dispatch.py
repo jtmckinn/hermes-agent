@@ -1076,7 +1076,9 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
 
     SIGTERM, short grace, then SIGKILL. Emits ``timed_out`` and restores the
     task's source phase so the next tick re-spawns the same kind of worker —
-    unless the circuit breaker already gave up, leaving it blocked. Host-local
+    unless this overrun reaches the overrun limit (``kanban_db_deadline``, apart
+    from the crash budget), which blocks the card in the SAME transaction: no
+    reader can see a ``timed_out`` that still promises a retry. Host-local
     only (same reasoning as ``detect_crashed_workers``). ``signal_fn`` is a test
     hook. SESSION claims (``claim_lock`` containing ``:session:``) are released
     and booked with NO signal at all: their ``worker_pid`` is the session's host
@@ -1090,13 +1092,14 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.worker_started_at, "
         "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
-        "       t.max_runtime_seconds, t.claim_lock "
+        "       t.max_runtime_seconds, t.max_retries, t.current_run_id, t.claim_lock "
         "FROM tasks t "
         "LEFT JOIN task_runs r ON r.id = t.current_run_id "
         "WHERE t.status = 'running' AND t.max_runtime_seconds IS NOT NULL "
         "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
         "  AND t.worker_pid IS NOT NULL"
     ).fetchall()
+    from hermes_cli.kanban_db_deadline import overrun_limit, overrun_streak, unfinished_work
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill
     for row in rows:
         if owner_reclaim_blocked(conn, row["id"]):
@@ -1143,7 +1146,11 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
             if _worker_alive(pid, started_at):
                 killed = _sigkill(kill, pid)
 
-        error = f"elapsed {int(elapsed)}s > limit {limit}s"
+        # Read before the write lock: it opens the worker's own session store.
+        progress = _last_run_progress(conn, tid)
+        saved = unfinished_work(
+            conn, tid, row["current_run_id"], elapsed=int(elapsed), limit=limit, progress=progress,
+        ) if row["current_run_id"] else None
         with _kb.write_txn(conn):
             # Again under the write lock, after the kill wait: an interpreter that bound
             # meanwhile is invisible to the pid/claim CAS below. ``signalled=True`` for every row
@@ -1153,43 +1160,44 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
             if owner_reclaim_blocked_after_kill(conn, tid, signalled=True):
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
+            overruns = overrun_streak(conn, tid) + 1
+            allowed, limit_source = overrun_limit(row["max_retries"])
+            gave_up = overruns >= allowed
+            cause = {"cause": "no_model_reply"} if saved and saved.no_model_reply else {}
+            error = (f"elapsed {int(elapsed)}s > limit {limit}s (runtime overrun {overruns} of {allowed}"
+                     + ("; no model reply finished" if cause else "") + ")")
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
                 "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-                "last_heartbeat_at = NULL "
+                "last_heartbeat_at = NULL, last_failure_error = ? "
                 "WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, tid, pid, row["claim_lock"]),
+                ("blocked" if gave_up else retry_status, error, tid, pid, row["claim_lock"]),
             )
-            if cur.rowcount == 1:
-                payload = {
-                    "pid": pid,
-                    "elapsed_seconds": int(elapsed),
-                    "limit_seconds": limit,
-                    "sigkill": killed,
-                    "retry_status": retry_status,
-                }
-                progress = _last_run_progress(conn, tid)
-                if progress:
-                    payload["last_progress"] = progress
-                run_id = _kb._end_run(
-                    conn, tid, outcome="timed_out", status="timed_out",
-                    error=error, metadata=payload,
-                )
-                _kb._append_event(conn, tid, "timed_out", payload, run_id=run_id)
-                timed_out.append(tid)
-        # Outside the write_txn above because ``_record_task_failure`` opens its
-        # own. If the breaker trips this flips the task to ``blocked`` and emits
-        # ``gave_up`` on top of the ``timed_out`` already emitted.
-        if cur.rowcount == 1:
-            _record_task_failure(
-                conn, tid,
-                error=error,
-                outcome="timed_out",
-                release_claim=False,
-                end_run=False,
-                event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
+            if cur.rowcount != 1:
+                continue
+            # ``retry_status`` is the phase to resume in, also after a give-up.
+            common = {"pid": pid, "sigkill": killed, "retry_status": retry_status, **cause}
+            payload = {
+                **common,
+                "elapsed_seconds": int(elapsed),
+                "limit_seconds": limit,
+                "will_retry": not gave_up,
+                "overruns": overruns,
+                "overrun_limit": allowed,
+                **({"last_progress": progress} if progress else {}),
+            }
+            run_id = _kb._end_run(
+                conn, tid, outcome="timed_out", status="timed_out",
+                summary=saved.summary if saved else None, error=error, metadata=payload,
             )
+            _kb._append_event(conn, tid, "timed_out", payload, run_id=run_id)
+            if gave_up:
+                _kb._append_event(conn, tid, "gave_up", {
+                    **common, "failures": overruns, "effective_limit": allowed,
+                    "limit_source": limit_source, "error": error, "trigger_outcome": "timed_out",
+                })
+            timed_out.append(tid)
     return timed_out
 
 
@@ -1639,9 +1647,10 @@ class _CrashSweep:
     # Drain-killed workers: harness interruptions, booked like rate_limited —
     # requeued with the failure budget untouched.
     harness_interrupted: list[str] = field(default_factory=list)
-    # ``(task_id, pid, claimer, dead_worker)``: accounted after the txn via
-    # ``_record_task_failure`` (needs its own write_txn).
+    # ``(task_id, pid, claimer, dead_worker)``: charged by ``_account_crashes`` once the
+    # whole tick is known (a systemic wave needs every fingerprint), still inside the txn.
     crash_details: list[tuple[str, int, str, _DeadWorker]] = field(default_factory=list)
+    auto_blocked: list[str] = field(default_factory=list)
     # Worker-exit observer payloads, fired only after every reclaim/accounting
     # txn has committed.
     exited_hook_payloads: list[dict] = field(default_factory=list)
@@ -1866,6 +1875,7 @@ def _gateway_drain_kill(dead: _DeadWorker) -> bool:
 def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None) -> _CrashSweep:
     """Release every host-local ``running`` task whose worker PID is dead."""
     sweep = _CrashSweep()
+    crash_events: dict[str, int] = {}
     deferred_by_orphan_fence = _fence_dead_worker_orphans(conn, board=board)
     with _kb.write_txn(conn):
         rows = conn.execute(
@@ -1925,7 +1935,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 error=dead.error_text,
                 metadata=dict(dead.event_payload),
             )
-            _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
+            event_id = _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
             sweep.exited_hook_payloads.append({
                 "task_id": row["id"],
                 "assignee": row["assignee"],
@@ -1957,6 +1967,14 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
+                crash_events[row["id"]] = event_id
+        # Charge the breaker before this commits, so each event says whether a retry follows:
+        # the notifier reads an event the moment it is visible.
+        sweep.auto_blocked = _account_crashes(conn, sweep.crash_details)
+        for task_id, _pid, _claimer, dead in sweep.crash_details:
+            payload = {**dead.event_payload, "will_retry": task_id not in sweep.auto_blocked}
+            conn.execute("UPDATE task_events SET payload = ? WHERE id = ?",
+                         (_kb._json_or_null(payload), crash_events[task_id]))
     return sweep
 
 
@@ -2065,12 +2083,10 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     ``_last_rate_limited`` attribute (the return stays crashed-only).
     """
     sweep = _reclaim_dead_workers(conn, board=board)
-    # Outside the main txn: account each crash and maybe trip the breaker.
-    auto_blocked = _account_crashes(conn, sweep.crash_details) if sweep.crash_details else []
     # Side-channel attributes keep the public ``list[str]`` return stable;
     # ``dispatch_once`` reads them to populate ``DispatchResult``. Rate-limited
     # requeues did NOT count a failure and are NOT crashes.
-    detect_crashed_workers._last_auto_blocked = auto_blocked  # type: ignore[attr-defined]
+    detect_crashed_workers._last_auto_blocked = sweep.auto_blocked  # type: ignore[attr-defined]
     detect_crashed_workers._last_rate_limited = sweep.rate_limited  # type: ignore[attr-defined]
     # Drain-killed workers: requeued WITHOUT counting a failure (harness-side
     # interruption, not a payload outcome). Neither crashed nor rate_limited.
@@ -2140,7 +2156,8 @@ def _record_task_failure(
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     error = error[:500]
-    with _kb.write_txn(conn):
+    # Nested under the crash sweep, whose event must say whether this trips. No post-commit effects.
+    with _kb.write_txn(conn, allow_nested=True):
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries, current_run_id "
             "FROM tasks WHERE id = ?", (task_id,),
@@ -2185,7 +2202,8 @@ def _record_task_failure(
                 run_id = _kb._end_run(
                     conn, task_id, outcome=outcome, status=outcome, error=error, metadata=detail,
                 )
-                _kb._append_event(conn, task_id, outcome, {"error": error, **detail}, run_id=run_id)
+                _kb._append_event(
+                    conn, task_id, outcome, {"error": error, "will_retry": True, **detail}, run_id=run_id)
             return False
 
         # Spawn path (release_claim) is still running and also clears claim

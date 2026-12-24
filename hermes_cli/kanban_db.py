@@ -2148,12 +2148,14 @@ def _insert_comment(
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
     run_id: Optional[int] = None,
-) -> None:
-    """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped)."""
-    conn.execute(
+) -> int:
+    """Insert an event row inside the caller's txn and return its id; ``run_id`` groups it by
+    attempt (NULL = task-scoped)."""
+    cur = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
         "VALUES (?, ?, ?, ?, ?)", (task_id, run_id, kind, _json_or_null(payload), int(time.time())),
     )
+    return int(cur.lastrowid or 0)
 
 
 def _end_run(
@@ -2325,7 +2327,7 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
         "WHERE task_id = ? AND kind IN ("
         "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
         "'unblocked', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
-        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited'"
+        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited', 'scheduled'"
         ") ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
     payload = _json_dict(_row_get(row, "payload"))
@@ -2348,6 +2350,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     1. The most recent block event was a worker-initiated ``kanban_block`` — those stay blocked until an
     explicit ``kanban_unblock`` (#28712).
     """
+    from hermes_cli.kanban_db_deadline import overrun_limit, overrun_streak
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     promoted = 0
@@ -2382,6 +2385,9 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                         else int(failure_limit)
                     )
                     if failures >= effective_limit:
+                        continue
+                    # An overrun trip leaves ``consecutive_failures`` alone; judge its own streak.
+                    if overrun_streak(conn, task_id) >= overrun_limit(task_limit)[0]:
                         continue
                     conn.execute(
                         "UPDATE tasks SET status = ? "
@@ -4102,7 +4108,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if _task_status(conn, task_id) == "blocked"
-            else "ready"
+            else parked_resume_status(conn, task_id)
         )
         _reclaim_dangling_run(
             conn, task_id, statuses=("blocked", "scheduled"), now=now,
@@ -4716,7 +4722,7 @@ from hermes_cli.kanban_db_workspace import (
     _managed_scratch_path_info,
     _scratch_workspace,
 )
-from hermes_cli.kanban_db_schedule import schedule_task, wake_due_scheduled
+from hermes_cli.kanban_db_schedule import parked_resume_status, schedule_task, wake_due_scheduled
 from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,

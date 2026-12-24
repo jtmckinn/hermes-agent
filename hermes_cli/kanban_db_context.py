@@ -15,6 +15,7 @@ import time
 from typing import TYPE_CHECKING, Any, Optional
 
 import hermes_cli.kanban_db as _kb
+from hermes_cli.kanban_constants import SOFT_DEADLINE_FRACTION
 
 if TYPE_CHECKING:
     from hermes_cli.kanban_db import Attachment, Comment, Task
@@ -87,7 +88,9 @@ def _ctx_tail(items: list, cap: int, noun: str) -> tuple[list, Optional[str]]:
     )
 
 
-def _ctx_header(lines: list[str], task: Task, capped: bool) -> None:
+def _ctx_header(
+    lines: list[str], task: Task, capped: bool, *, run_started_at: Optional[int] = None,
+) -> None:
     lines.append(f"# Kanban task {task.id}: {task.title}")
     lines.append("")
     lines.append(f"Assignee: {task.assignee or '(unassigned)'}")
@@ -101,6 +104,11 @@ def _ctx_header(lines: list[str], task: Task, capped: bool) -> None:
         )
         effective_terminal_timeout = terminal_timeout or os.environ.get("TERMINAL_TIMEOUT")
         lines.append(f"Max runtime: {task.max_runtime_seconds}s")
+        if run_started_at is not None:
+            soft = run_started_at + SOFT_DEADLINE_FRACTION * task.max_runtime_seconds
+            lines.append(
+                f"Soft deadline: {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(soft))} "
+                "(a notice will say how to hand over; start nothing that runs past it)")
         if effective_terminal_timeout:
             lines.append(f"Terminal timeout: {effective_terminal_timeout}s")
     if task.branch_name:
@@ -247,10 +255,11 @@ def render_worker_context(conn: sqlite3.Connection, task: Task, *, compact: bool
     from tools.results import DEFAULT_RESULT_SIZE_CHARS
     # One clock reading so every relative age in this rendering agrees.
     now = int(time.time())
+    run_started_at = _kb._to_epoch(_kb.current_run_started_ats(conn, [task.id]).get(task.id))
 
     def render(capped: bool) -> str:
         lines: list[str] = []
-        _ctx_header(lines, task, capped)
+        _ctx_header(lines, task, capped, run_started_at=run_started_at)
         _ctx_attachments(lines, _kb.list_attachments(conn, task.id))
         _ctx_prior_attempts(lines, conn, task.id, now, capped)
         _ctx_parent_results(lines, conn, task.id, now, capped)

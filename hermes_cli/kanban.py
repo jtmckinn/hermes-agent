@@ -473,6 +473,15 @@ def _print_section(title: str, lines) -> None:
         print(line)
 
 
+def _print_runtime_cap(task, events) -> None:
+    if task.max_runtime_seconds is None:
+        return
+    from hermes_cli.kanban_db_deadline import count_overruns, overrun_limit
+    overruns = count_overruns((e.kind, e.payload or {}) for e in reversed(events))
+    print(f"  runtime cap: {task.max_runtime_seconds}s; stopped at it {overruns} time(s) in a "
+          f"row, blocks at {overrun_limit(task.max_retries)[0]}")
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     rsk, rc = _run_state_kwargs(args, "show")
     if rc:
@@ -528,6 +537,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
             print(f"  max-retries: {int(cfg_val)} (config kanban.failure_limit)")
         else:
             print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
+    _print_runtime_cap(task, events)
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
 
     # Diagnostics up top so CLI users see distress signals before scrolling.

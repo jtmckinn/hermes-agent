@@ -51,6 +51,9 @@ TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "st
 # status/archived/unblocked are bookkeeping.
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
 
+# Stopped attempts: the only kinds whose wording depends on whether a retry follows.
+_RETRY_KINDS = ("crashed", "timed_out")
+
 
 def diagnostic_event(ev) -> bool:
     """Infrastructure attention is distinct from an explicit owner decision."""
@@ -480,11 +483,20 @@ def _fmt_gave_up(ev, n) -> tuple:
     return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
 
 
+def _retry_key(ev: Any, events: list) -> str:
+    """Catalog key for a stopped attempt: ``<kind>`` promises a retry, ``<kind>_final`` says the
+    card is blocked. The event carries the answer (``will_retry``); one written before it did is
+    read with the ``gave_up`` that followed it, when both are in this batch."""
+    final = (ev.payload or {}).get("will_retry") is False or any(
+        other.kind == "gave_up" and other.id > ev.id for other in events)
+    return f"{ev.kind}_final" if final else ev.kind
+
+
 def _fmt_timed_out(ev, n) -> tuple:
     limit = int(_payload(ev, "limit_seconds") or 0)
     minutes = max(1, round(limit / 60)) if limit else 0
     span = t("gateway.kanban.ping.limit_minutes", minutes=minutes) if minutes else t("gateway.kanban.ping.limit_generic")
-    return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
+    return t(f"gateway.kanban.ping.{_retry_key(ev, n.d['events'])}", head=n.head, span=span), None, None
 
 
 # archived / unblocked are claimed (so the cursor advances past them) but
@@ -497,7 +509,8 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
         None, None,
     ),
     "gave_up": _fmt_gave_up,
-    "crashed": lambda ev, n: (t("gateway.kanban.ping.crashed", head=n.head), None, None),
+    "crashed": lambda ev, n: (
+        t(f"gateway.kanban.ping.{_retry_key(ev, n.d['events'])}", head=n.head), None, None),
     "timed_out": _fmt_timed_out,
     "status": lambda ev, n: (t("gateway.kanban.ping.status", head=n.head, status=_payload(ev, "status") or ""), None, None),
     "review_requested": _fmt_review_requested,
@@ -607,8 +620,11 @@ class _KanbanNotification:
             # subscriber registered). task.session_id may be a WORKER session
             # for child tasks; use it only for legacy rows.
             self.session_key = sub["chat_id"] or getattr(task, "session_id", None) or ""
-        # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
-        _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
+        # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry, <kind>_final for a
+        # stopped attempt no retry follows. The newest event of a kind speaks for it.
+        latest = {ev.kind: ev for ev in self.d["events"]}
+        _parts = [t(f"gateway.kanban.wake.{_retry_key(latest[k], self.d['events']) if k in _RETRY_KINDS else k}")
+                  for k in _WAKE_KINDS if k in self.wake_kinds]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
         synth = t(
             "gateway.kanban.wake.message",
