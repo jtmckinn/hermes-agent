@@ -21,7 +21,7 @@ from pathlib import Path
 _IS_WINDOWS = platform.system() == "Windows"
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
-from hermes_cli._subprocess_compat import windows_hide_flags
+from hermes_cli._subprocess_compat import agent_job_prefix, windows_hide_flags
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -40,7 +40,7 @@ from terminal_backends.process_registry_output_log import ProcessOutputLogMixin,
 from terminal_backends.process_registry_ownership import ProcessOwnershipMixin
 from terminal_backends.process_registry_termination import ProcessTerminationMixin
 from terminal_backends.process_registry_results import (
-    continued_result, load_completed_results, output_tail, save_completed_result)
+    completion_handoff, continued_result, load_completed_results, output_tail, save_completed_result)
 from terminal_backends.process_registry_env_log import (
     fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
@@ -200,6 +200,7 @@ class ProcessSession:
     _reader_selectable: bool = field(default=False, repr=False)
     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (use_pty=True)
     _owned_pgid: Optional[int] = field(default=None, repr=False)  # see ProcessOwnershipMixin
+    _retained_result: bool = field(default=False, repr=False)
 
     def __post_init__(self):
         # A session built without an explicit owner is owned by its own task, so ownership checks compare
@@ -709,7 +710,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         sourced, user tools on PATH), wrapped in a transient systemd scope when we are
         the supervised gateway (own cgroup: an OOM kills only the worker, not the
         gateway and its messaging control plane)."""
-        argv = [_find_shell(), "-lic", f"set +m; {safe_command}"]
+        argv = [*agent_job_prefix(safe_command), _find_shell(), "-lic", f"set +m; {safe_command}"]
         # This applies to both pipe mode and the PTY path above. See #70716.
         in_supervised_gateway = _IS_LINUX and _is_supervised_gateway_process()
         if in_supervised_gateway and _systemd_run_user_scope_available():
@@ -870,11 +871,12 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         """Spawn a background process inside a non-local backend's sandbox: wrapped to capture its in-sandbox PID
         and log to a file later execute() calls poll (no live pipe/stdin). ``persist_on_release`` keeps it out of
         agent-lifecycle kill sweeps (#41225). ``allow_cwd_fallback`` is ``execute``'s; a fallback sets ``session.cwd``."""
+        if refusal := getattr(env, "background_refusal", ""):  # HostSandbox.supports_background is False
+            raise RuntimeError(refusal)
         session = self._new_session(command, task_id, owner_task_id, session_key, cwd, env_ref=env, pid_scope="sandbox",
                                     persist_on_release=persist_on_release)
-        temp_dir = self._env_temp_dir(env)
+        temp_dir, q = self._env_temp_dir(env), shlex.quote
         log_path, pid_path, exit_path = (f"{temp_dir}/hermes_bg_{session.id}.{ext}" for ext in ("log", "pid", "exit"))
-        q = shlex.quote
         bg_command = (
             f"mkdir -p {q(temp_dir)} && {{ set -m; ( nohup bash -lc {q(command)} > {q(log_path)} 2>&1; "  # own group
             f"rc=$?; printf '%s\\n' \"$rc\" > {q(exit_path)} ) </dev/null >/dev/null 2>&1 & "  # never holds exec's pipes
@@ -886,8 +888,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         # No PID from the wrapper (no bash in the image, sandbox gone, broken redirect): the
         # command never started, so raise like a failed Popen instead of returning a session.
         if session.pid is None:
-            raise RuntimeError(f"launch wrapper exited {result.get('returncode')} without a PID: "
-                               f"{output or '(no output)'}")
+            raise RuntimeError(f"launch wrapper exited {result.get('returncode')} without a PID: {output or '(no output)'}")
         self._track_started(
             session, self._env_poller_loop, f"proc-poller-{session.id}", (env, log_path, pid_path, exit_path))
         return session
@@ -1141,15 +1142,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 self._running.pop(session.id)
             self._finished[session.id] = session
         self._release_job_group(session)
-        # Release the retained Popen/PTY handles now: otherwise every
-        # finished-but-unpruned session keeps its stdout pipe (or PTY master)
-        # FD open until FINISHED_TTL_SECONDS elapses, and heavy background
-        # churn can exhaust the gateway's FD limit. On the reader-thread path
-        # the pipe is already at EOF; on the kill/reconcile paths the reader
-        # may still be draining — its next read raises on the closed stream
-        # and the loop exits, dropping at most the unread tail of a process
-        # that was just killed. poll()/wait()/read_log() serve from the
-        # buffered ``output_buffer``, never from the pipe.
+        # Publishing closes the handles early: holding them until TTL pruning can exhaust the gateway's FDs. Finished
+        # sessions read ``output_buffer``; a POSIX pipe reader still reading (kill, reconcile) may drop its unread tail.
         try:
             self._publish_finished(session, publish)
         finally:
@@ -1523,6 +1517,8 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             "uptime_seconds": int(time.time() - session.started_at), "output_preview": output_preview}
         if exited:
             result.update(self._exit_fields(session))
+            if session._retained_result and session.notify_on_complete:
+                result["completion_handoff"] = completion_handoff(session)
             # Read-only unless acknowledged: _poll_observed is CLI inline dedup only; a plain status check must
             # not suppress the watcher's autonomous turn (#10156), an acknowledged handled result must (#94455).
             # A preview taken before the reader's final drain is partial and must not suppress the completion.

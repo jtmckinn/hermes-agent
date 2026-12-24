@@ -183,10 +183,15 @@ def test_an_orphan_this_process_is_driving_right_now_is_left_to_its_call(standin
     orphan = start(dead_spawner_tag)
     env = {"BH_RUNTIME_DIR": str(runtime), "BH_RUNTIME_DIR_SHARED": "1", "BU_NAME": "work"}
 
-    with browser_use_cli._driving_daemon(browser_use_cli.daemon_identity(env), "task-1"):
+    daemon = browser_use_cli.daemon_identity(env)
+
+    browser_use_cli.register_driven_daemon(daemon, "default", "task-1")
+    try:
         assert browser_use_cli.reap_orphaned_harness_daemons() == 0
-    assert _alive(orphan)
-    browser_use_cli._daemon_tasks.clear()
+        assert _alive(orphan)
+    finally:
+        browser_use_cli.release_driven_daemon(daemon)
+        browser_use_cli.forget_driven_daemons([daemon])
 
 
 @pytest.mark.live_system_guard_bypass
@@ -220,15 +225,15 @@ def test_a_second_clean_exiting_hermes_sweeps_earlier_orphans(standin, dead_spaw
 def reloads(monkeypatch):
     stopped: list = []
     monkeypatch.setattr(browser_use_cli, "_reload_daemons", lambda daemons: stopped.extend(daemons))
-    monkeypatch.setattr(browser_use_cli, "_daemon_tasks", {})
-    monkeypatch.setattr(browser_use_cli, "_daemon_calls", {})
-    monkeypatch.setattr(browser_use_cli, "_driven_daemons", {})
+    for registry in ("_daemon_tasks", "_daemon_calls_in_flight", "_daemon_last_use", "_daemon_owners",
+                     "_driven_daemons"):
+        monkeypatch.setattr(browser_use_cli, registry, {})
     return stopped
 
 
 def _drive(daemon, task):
-    with browser_use_cli._driving_daemon(daemon, task):
-        browser_use_cli._driven_daemons[daemon] = "home"
+    browser_use_cli.register_driven_daemon(daemon, "default", task)
+    browser_use_cli.release_driven_daemon(daemon)
 
 
 def test_closing_a_task_stops_the_daemons_only_it_drove(reloads):
@@ -246,8 +251,10 @@ def test_closing_a_task_stops_the_daemons_only_it_drove(reloads):
 
 def test_a_daemon_with_a_call_running_survives_its_tasks_close(reloads):
     daemon = ("", "", "", "", "work")
-    with browser_use_cli._driving_daemon(daemon, "subagent-1"):
-        assert browser_use_cli.stop_task_harness_daemons({"subagent-1"}) == 0
+    browser_use_cli.register_driven_daemon(daemon, "default", "subagent-1")
+    assert browser_use_cli.stop_task_harness_daemons({"subagent-1"}) == 0
+    browser_use_cli.release_driven_daemon(daemon)
+    assert daemon in browser_use_cli._driven_daemons  # still tracked: idle expiry or exit stops it
     assert reloads == []
 
 

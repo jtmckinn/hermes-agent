@@ -31,6 +31,18 @@ _LINUX_SOCKET_DIR_BUDGET = 107 - len("/bu-.sock") - 64
 HARNESS_DIR_KEYS = ("BH_RUNTIME_DIR", "BH_RUNTIME_DIR_SHARED", "BH_TMP_DIR", "BH_TMP_DIR_SHARED")
 
 
+def sidecar_daemon_name(name: str) -> str:
+    """BU_NAME of the harness daemon serving the hybrid local sidecar. The daemon reads BU_CDP_* once at
+    spawn and outlives the call, so sharing the cloud route's daemon would relay a private URL to the
+    cloud browser it is already attached to. User session names cannot start with ``_``."""
+    daemon = f"_local_{name or 'default'}"
+    if len(daemon) <= 64:
+        return daemon
+    # Truncation would share a daemon (and its protected tabs) across sessions. The extra
+    # underscore keeps this 64-character form disjoint from every short sidecar name.
+    return "_local__" + hashlib.sha224(name.encode()).hexdigest()
+
+
 def daemon_identity(env: dict) -> tuple[str, ...]:
     """``(*HARNESS_DIR_KEYS values, BU_NAME)`` of the daemon a call with ``env`` drives."""
     return (*(env.get(k, "") for k in HARNESS_DIR_KEYS), env.get("BU_NAME", "default"))
@@ -62,13 +74,17 @@ def fits_socket_budget(resolved_dir: str, budget: Optional[int]) -> bool:
 
 def harness_pid_file(env: dict, suffix: str = ".pid") -> Path:
     """Where the harness publishes the pid of the daemon a call with ``env`` drives
-    (browser_harness ``_ipc``): ``<runtime dir>/bu-<BU_NAME>.pid``, or ``bu.pid`` in an isolated
-    runtime dir that is not shared between names. ``suffix`` names its sibling endpoint files
+    (browser_harness ``_ipc``): always ``<runtime dir>/bu-<BU_NAME>.pid``, even with an explicit
+    runtime dir. ``suffix`` names its sibling endpoint files
     (``.sock`` on POSIX, ``.port`` on Windows)."""
     isolated = env.get("BH_RUNTIME_DIR") or env.get("BH_TMP_DIR")
     runtime = Path(isolated).expanduser() if isolated else Path(_harness_home(env)) / "runtime"
-    shared = not isolated or env.get("BH_RUNTIME_DIR_SHARED") == "1"
-    return runtime / (f"bu-{env.get('BU_NAME', 'default')}{suffix}" if shared else f"bu{suffix}")
+    return runtime / f"bu-{env.get('BU_NAME', 'default')}{suffix}"
+
+
+def harness_owner(env: dict) -> str:
+    """browser_harness._ipc.owner() for the child, not the gateway's process environment."""
+    return env.get("BH_OWNER") or env.get("CLAUDE_CODE_SESSION_ID") or env.get("CODEX_THREAD_ID") or "default"
 
 
 def harness_ipc_request(env: dict, request: dict, timeout: float = 2.0) -> Optional[dict]:
@@ -102,27 +118,30 @@ def harness_ipc_request(env: dict, request: dict, timeout: float = 2.0) -> Optio
 
 
 def harness_current_target(env: dict, timeout: float = 2.0) -> Optional[str]:
-    """The CDP ``targetId`` of the tab the daemon behind ``env`` is attached to (the harness's own
-    ``current_tab`` IPC request), or None when no daemon answers. browser_vault fills prefer this tab:
-    on a shared CDP browser the first same-origin tab can be another session's."""
-    target = (harness_ipc_request(env, {"meta": "current_tab"}, timeout) or {}).get("targetId")
+    """Read the owner's existing target without creating one. Unlike ``current_tab``,
+    ``connection_status`` never opens a blank tab for an owner without a current page.
+    The daemon checks the target with CDP; a closed target gives an error, a blank one
+    still has a target_id even though its page summary is null."""
+    reply = harness_ipc_request(env, {"meta": "connection_status", "owner": harness_owner(env)}, timeout) or {}
+    target = None if reply.get("error") else reply.get("target_id")
     return target if isinstance(target, str) and target else None
 
 
-def harness_profile_dir_names(env: dict, tag: str) -> frozenset[str]:
+def harness_profile_dir_names(env: dict, tag: str, home_env: Optional[dict] = None) -> frozenset[str]:
     """The basenames profile ``tag``'s harness runtime dir carries under ``namespace_harness_dirs``
-    (applied to ``env``): its ``p-<hash>`` leaf, or the ``hbh-<digest>`` short dir that replaces a
-    runtime dir too long for a socket. Pure: nothing is created or claimed."""
-    root = _harness_home(env)
+    (applied to ``env`` and ``home_env``): its ``p-<hash>`` leaf, or the ``hbh-<digest>`` short dir that
+    replaces a runtime dir too long for a socket. Pure: nothing is created or claimed."""
+    root = _harness_home(env if home_env is None else home_env)
     base = env.get("BH_RUNTIME_DIR") or env.get("BH_TMP_DIR") or str(Path(root) / "runtime")
     getuid = getattr(os, "getuid", lambda: 0)
     short = hashlib.sha256(f"{getuid()}\0{base}\0{tag}".encode()).hexdigest()[:12]
     return frozenset({f"p-{hashlib.sha256(tag.encode()).hexdigest()[:12]}", f"hbh-{short}"})
 
 
-def namespace_harness_dirs(env: dict, tag: str) -> None:
-    """Give profile ``tag`` (its home key) its own harness runtime and tmp dirs in the child ``env``."""
-    root = _harness_home(env)
+def namespace_harness_dirs(env: dict, tag: str, home_env: Optional[dict] = None) -> None:
+    """Give profile ``tag`` (its home key) its own harness runtime and tmp dirs in the child ``env``, under the
+    harness home ``home_env`` (default ``env``) resolves."""
+    root = _harness_home(env if home_env is None else home_env)
     leaf = f"p-{hashlib.sha256(tag.encode()).hexdigest()[:12]}"
     base = env.get("BH_RUNTIME_DIR") or env.get("BH_TMP_DIR") or str(Path(root) / "runtime")
     runtime = str(Path(base) / leaf)
