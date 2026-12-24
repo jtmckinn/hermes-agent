@@ -32,6 +32,7 @@ def _wait_seconds(agent: Any) -> float:
     """What is left of this turn's one completion allowance. The first wait fixes one deadline,
     ``terminal.oneshot_completion_wait_seconds`` from now (capped at the remaining ``--run-budget``);
     every later round waits only for the rest of it, so retries never restart the allowance."""
+    from agent.kanban_deadline import deadline_of
     from terminal_backends.process_registry import ProcessRegistry
 
     deadline = getattr(agent, "_finite_completion_deadline", None)
@@ -40,6 +41,9 @@ def _wait_seconds(agent: Any) -> float:
         budget, started = getattr(agent, "run_budget_seconds", None), getattr(agent, "_run_budget_started_at", None)
         if budget and started:
             seconds = min(seconds, max(float(budget) - (time.time() - float(started)), 0.0))
+        card = deadline_of(agent)  # a capped card must wake in time to hand over
+        if card is not None:
+            seconds = min(seconds, max(card.soft_at - time.time(), 0.0))
         deadline = agent._finite_completion_deadline = time.monotonic() + max(seconds, 0.0)
     return max(deadline - time.monotonic(), 0.0)
 

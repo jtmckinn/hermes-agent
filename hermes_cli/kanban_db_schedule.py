@@ -126,6 +126,23 @@ def backfill_scheduled_deadlines(conn: sqlite3.Connection) -> None:
             conn.execute("UPDATE tasks SET scheduled_until = ? WHERE id = ?", (deadline, task_id))
 
 
+def parked_resume_status(conn: sqlite3.Connection, task_id: str) -> str:
+    """The phase a ``scheduled`` card left off in: ``review`` for a parked reviewer, so its wake
+    never turns the review into an implementation run. Falls back to the parked run's own claim
+    for parks made before the event carried it."""
+    from hermes_cli import kanban_db as _kb
+
+    row = conn.execute(
+        "SELECT payload, run_id FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if row is None:
+        return "ready"
+    if _kb._json_dict(row["payload"]).get("resume_status") == "review":
+        return "review"
+    return _kb._retry_status_for_run(conn, task_id, row["run_id"]) if row["run_id"] else "ready"
+
+
 def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
     """Re-gate every ``scheduled`` park whose deadline has passed; returns the
     count. Runs inside the caller's write txn (``recompute_ready``)."""
@@ -142,6 +159,9 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
             note="invariant recovery on scheduled wake",
         )
         landing = _kb._landing_status_after_parents(conn, task_id)
+        resume = parked_resume_status(conn, task_id)
+        if landing == "ready":
+            landing = resume
         conn.execute(
             "UPDATE tasks SET status = ?, scheduled_until = NULL, current_run_id = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL WHERE id = ?", (landing, task_id),
@@ -149,6 +169,7 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
         _kb._append_event(conn, task_id, "unblocked", {
             "reason": "scheduled deadline elapsed", "status": landing,
             "deadline": row["scheduled_until"],
+            **({"resume_status": resume} if resume != "ready" else {}),
         })
     return len(rows)
 
@@ -164,11 +185,29 @@ def schedule_task(
     tick (``recompute_ready``) wakes the park once it passes. Without one,
     ``unblock_task`` is the only exit. Raises ``ValueError`` for a non-blank
     ``until`` or a ``SCHEDULED_UNTIL`` marker that does not parse, before any
-    write, so the caller learns its park would have had no timer."""
+    write, so the caller learns its park would have had no timer.
+
+    A worker's own timed park at the soft deadline of its cap is counted. Once
+    ``DEADLINE_PARK_LIMIT`` runs in a row have done it, the next one blocks the card and keeps
+    the reason (returns True, status ``blocked``): each wake clears the failure counter, so
+    nothing else would end that loop."""
     from hermes_cli import kanban_db as _kb
+    from hermes_cli.kanban_constants import DEADLINE_PARK_LIMIT
+    from hermes_cli.kanban_db_deadline import is_soft_deadline_park, park_limit_reason, park_streak
 
     deadline = resolve_deadline(reason, until)
+    # Only the worker's own call (``expected_run_id``): an operator's park is a decision.
+    soft = (expected_run_id is not None and deadline is not None
+            and is_soft_deadline_park(conn, task_id, reason))
+    parks = park_streak(conn, task_id) + 1 if soft else 0
+    if parks > DEADLINE_PARK_LIMIT:
+        return _kb.block_task(
+            conn, task_id, reason=park_limit_reason(parks - 1, reason), kind="needs_input",
+            expected_run_id=expected_run_id)
     with _kb.write_txn(conn):
+        resume = (_kb._retry_status_for_run(conn, task_id)
+                  if _kb._task_status(conn, task_id) == "running"
+                  else _kb._resume_status_from_events(conn, task_id))
         params: list[Any] = [deadline, task_id]
         sql = """
             UPDATE tasks
@@ -188,6 +227,10 @@ def schedule_task(
         run_id = _kb._end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
-        extra = {"scheduled_until": deadline} if deadline is not None else {}
+        extra: dict[str, Any] = {"scheduled_until": deadline} if deadline is not None else {}
+        if resume != "ready":
+            extra["resume_status"] = resume
+        if soft:
+            extra.update(soft_deadline=True, deadline_parks=parks, deadline_park_limit=DEADLINE_PARK_LIMIT)
         _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
         return True

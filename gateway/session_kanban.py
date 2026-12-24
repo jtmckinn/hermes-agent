@@ -13,6 +13,7 @@ from persistence.core.errors import AuthorityRefusal
 
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_deadline import park_streak
     from hermes_cli.profiles import resolve_profile_env
     authority, actor = connection.authority, connection.actor
     if not connection.native_owner or 'session:create' not in actor.capabilities:
@@ -42,7 +43,9 @@ def build_kanban_policy(connection, params, config):
                 raise AuthorityRefusal('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
-            if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
+            phase = kb._retry_status_for_run(conn, task.id, task.current_run_id)
+            deadline = {'started_at': kb._to_epoch(run['started_at']), 'phase': phase, 'parks': park_streak(conn, task.id)}
+            if phase == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
     except (ValueError, OSError, sqlite3.Error) as exc:
@@ -54,7 +57,7 @@ def build_kanban_policy(connection, params, config):
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
-        max_runtime_seconds=task.max_runtime_seconds, no_fallback=task.no_fallback, accept_hooks=True)
+        max_runtime_seconds=task.max_runtime_seconds, deadline=deadline, no_fallback=task.no_fallback, accept_hooks=True)
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
@@ -397,6 +400,8 @@ def _run_worker_turns(agent, frame, history):
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
     code, last_output, steer = 1, '', None
+    from agent.kanban_deadline import deadline_from_context
+    agent._kanban_deadline = deadline_from_context(context, getattr(agent, 'run_budget_seconds', None))
     try:
         result = _run_task_turns(agent, frame, history, context)
         code = _card_exit_code(context, result)
@@ -531,7 +536,8 @@ def _run_card_turn(agent, context, prompt, history, **author):
     task, as the person's literal text, while this frame's bound claim is live. Taken off the result
     before its turn runs, so a turn that raises never delivers it twice. With the claim gone the
     steer stays on the returned result: never run under an unprovable claim, never overwritten."""
-    result = agent.run_conversation(prompt, conversation_history=history, **author)
+    from agent.kanban_deadline import with_due_notice
+    result = agent.run_conversation(with_due_notice(agent, prompt), conversation_history=history, **author)
     while _holds_steer(result):
         if not _bound_claim_is_live(context):
             return result

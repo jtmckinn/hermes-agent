@@ -188,7 +188,10 @@ def main():
                         # Killing the spawned worker ends the attempt: one crash, re-queued, as before the owner.
                         assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'crashed', receipt
                     elif peer.mode == 'timeout':
-                        assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'timed_out', receipt
+                        # An overrun has its own allowance; this one never got an answer from the model.
+                        assert task.status == 'ready' and task.consecutive_failures == 0 and run['outcome'] == 'timed_out', receipt
+                        assert (receipt['run_metadata']['overruns'], receipt['run_metadata']['cause']) == (1, 'no_model_reply'), receipt
+                        assert 'No model reply finished' in run['summary'], run['summary']
             finally:
                 subprocess.Popen = original_popen
             if peer.mode != 'complete':

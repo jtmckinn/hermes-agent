@@ -383,7 +383,10 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
         return []
     threshold = _positive_int(_failure_threshold(cfg), 3)
     failure_limit = _positive_int(cfg.get("failure_limit"), threshold)
-    failures = _first_field(task, "consecutive_failures", "spawn_failures", 0)
+    # Overruns have their own streak; the card blocks on whichever reaches its limit first.
+    from hermes_cli.kanban_db_deadline import count_overruns
+    overruns = count_overruns((_event_kind(ev), _parse_payload(ev)) for ev in reversed(list(events)))
+    failures = max(_first_field(task, "consecutive_failures", "spawn_failures", 0) or 0, overruns)
     # A terminal provider error (credential revoked, model gone) blocks the card after ONE
     # attempt, below any threshold; it still needs an operator, so diagnose it now.
     terminal_trip = _latest_gave_up_is_terminal_provider(events)
