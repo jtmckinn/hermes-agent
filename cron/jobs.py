@@ -2621,6 +2621,7 @@ def mark_job_run(
             extra_fire.settle(job, now)
         else:
             _advance_after_run(job, now, ladder_rung=ladder_rung)
+        job.pop("admission_hold", None)  # a booked run ends any streak of held fires
         from cron import quota_hold
         from cron.unreachable_retry import clear_state, plan_retry
 
@@ -2989,7 +2990,7 @@ def _sweep_completed_oneshots(
 
 # --- Due scan ---
 
-def get_due_jobs() -> list[dict[str, Any]]:
+def get_due_jobs(held: Optional[list] = None) -> list[dict[str, Any]]:
     """Return all jobs due now. A recurring job more than one period stale (gateway down, or a run
     overran the interval) has its backlog collapsed — next_run_at fast-forwards so nothing
     burst-fires — but still fires ONCE now (via mark_job_run, consuming one ``repeat.times`` run),
@@ -2997,9 +2998,12 @@ def get_due_jobs() -> list[dict[str, Any]]:
 
     This prevents the perpetual-defer loop (#33315) where a job whose runtime exceeds ``interval + grace``
     would be skipped forever.
+
+    ``held``: a list while the gateway admits no agent work (``cron/admission_hold.py``). Agent jobs
+    are then left out of the scan untouched and the due ones appended to it.
     """
     with _jobs_lock():
-        return _get_due_jobs_locked()
+        return _get_due_jobs_locked(held)
 
 
 @dataclass
@@ -3392,7 +3396,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     return True
 
 
-def _get_due_jobs_locked() -> list[dict[str, Any]]:
+def _get_due_jobs_locked(held: Optional[list] = None) -> list[dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     raw_jobs = load_jobs()
     scan = _DueScan(raw_jobs, _hermes_now())
@@ -3418,6 +3422,11 @@ def _get_due_jobs_locked() -> list[dict[str, Any]]:
                 continue
             if _has_pause_marker(job):
                 _self_disable_half_paused(job, scan)
+                continue
+            if held is not None and not job.get("no_agent"):
+                due_at = _parse_aware(job.get("next_run_at"))
+                if due_at is not None and _instant_at_or_before(due_at, scan.now):
+                    held.append(job)
                 continue
             if _evaluate_due_job(job, scan, run_claim_ttl):
                 due.append(job)
