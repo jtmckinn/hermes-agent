@@ -82,11 +82,15 @@ def _summary_rows(messages):
 def _wait_cancelled_workers_settled():
     """A fence-cancelled worker keeps unwinding after ``_compress_context`` returns and records its
     ``stall_interrupted`` backoff from its own thread. Its admission slot frees only once it has returned,
-    so a free pool means every late write has landed: the state read next is the state under test."""
+    so a free pool means every late write has landed: the state read next is the state under test.
+    Hosted routes (this agent's) are admitted to their own lane, so both lanes have to be free."""
+    def busy():
+        return cc._compress_admitted_count + cc._compress_cloud_admitted_count
+
     deadline = time.monotonic() + 30.0
-    while cc._compress_admitted_count and time.monotonic() < deadline:
+    while busy() and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert cc._compress_admitted_count == 0, "a cancelled compression worker never finished unwinding"
+    assert busy() == 0, "a cancelled compression worker never finished unwinding"
 
 
 @pytest.fixture

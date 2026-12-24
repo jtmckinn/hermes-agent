@@ -4137,11 +4137,56 @@ def _candidate_context_window(provider: str, model: str, base_url: str = "", api
     return ctx if isinstance(ctx, int) and ctx > 0 else None
 
 
+_UNPROVEN_SUMMARY_PINS: set[tuple[str, str, str]] = set()
+
+
+def _warn_unproven_summary_pin(provider: str, model: str, unproven: str) -> None:
+    """Say once per route that the configured summary model is used without a window check."""
+    key = (provider, model, unproven)
+    if key not in _UNPROVEN_SUMMARY_PINS:
+        _UNPROVEN_SUMMARY_PINS.add(key)
+        logger.warning(
+            "Auxiliary compression: using the configured %s/%s although the %s's context window is unknown. Set %s "
+            "in config.yaml so a summary that cannot fit is rerouted.", provider, model, unproven,
+            "model.context_length" if unproven == "main model" else "auxiliary.compression.context_length")
+
+
+def _summary_route_window(entry: dict[str, Any], provider: str, model: str) -> Optional[int]:
+    """The window a compression route is PROVEN to have: its own ``context_length``, else the provider entry's,
+    else what the endpoint reports. ``None`` = unproven; a catalog guess or the 256K default proves nothing."""
+    declared = entry.get("context_length")
+    if isinstance(declared, int) and not isinstance(declared, bool) and declared > 0:
+        return declared
+    if not model:
+        return None
+    from agent import model_metadata as mm
+    base_url = str(entry.get("base_url") or "") or _custom_health_base_url(provider)
+    try:
+        window = mm._config_override_context_length(model, base_url, provider, None)
+        if window is None:
+            api_key = _fallback_entry_api_key(entry) or ""
+            if base_url and is_local_endpoint(base_url):
+                window = (mm._resolve_endpoint_context_length(model, base_url, api_key=api_key)
+                          or mm._probe_local_context_length(model, base_url, api_key, provider))
+            else:
+                from agent.context_default_record import was_context_confirmed
+                window = _candidate_context_window(provider, model, base_url=base_url, api_key=api_key)
+                if window is not None and not was_context_confirmed(window, model, base_url):
+                    window = None
+    except Exception as exc:
+        logger.debug("Auxiliary compression: could not measure the window of %s/%s: %s", provider, model, exc)
+        return None
+    return window if isinstance(window, int) and window > 0 else None
+
+
 def _context_too_small(
     entry: dict[str, Any], provider: str, model: str, min_ctx: Optional[int], *,
-    task: Optional[str], label: str, name_model: bool = False,
+    task: Optional[str], label: str, name_model: bool = False, operator_pin: bool = False,
 ) -> Optional[str]:
-    """Screen one fallback candidate by context window; returns the ``tried`` note when it is too small."""
+    """Screen one candidate by context window; returns the ``tried`` note when it is too small.
+    ``operator_pin``: the route is the configured ``auxiliary.compression`` model itself, so on a local main
+    only a window proven too small overrides that choice. An unproven one is used, with a warning (an overflow
+    there still falls back to the main model). Fallback candidates have to prove theirs."""
     local_compression = task == "compression" and _compression_capacity_equivalence_applies()
     if local_compression:
         runtime = _normalize_main_runtime(None)
@@ -4152,10 +4197,12 @@ def _context_too_small(
                 not entry.get("api_key") or entry.get("api_key") == main_key) and (
                 not entry.get("api_mode") or entry.get("api_mode") == main_mode):
             return None
-        if min_ctx is None:
+        if min_ctx is None and not operator_pin:
             return f"{label} (current-main served capacity unknown)"
-        capacity = entry.get("context_length")
-        fb_ctx = capacity if isinstance(capacity, int) and not isinstance(capacity, bool) and capacity > 0 else None
+        fb_ctx = _summary_route_window(entry, provider, model)
+        if operator_pin and (min_ctx is None or fb_ctx is None):
+            _warn_unproven_summary_pin(provider, model, "main model" if min_ctx is None else "summary model")
+            return None
     else:
         if min_ctx is None:
             return None
@@ -7348,7 +7395,8 @@ def _prepare_aux_request(
                       and str(item.get("base_url") or "").rstrip("/") == str(resolved_base_url or "").rstrip("/")), {})
         rejected = _context_too_small(
             dict(entry, base_url=resolved_base_url), resolved_provider, resolved_model or "",
-            _task_minimum_context_length(task), task=task, label="initial compression route")
+            _task_minimum_context_length(task), task=task, label="initial compression route",
+            operator_pin=True)
         if rejected:
             # The screen decides where a summary may go, never whether there is one: raising here
             # dropped the turns for a placeholder. The task chain is offered first; the session's own

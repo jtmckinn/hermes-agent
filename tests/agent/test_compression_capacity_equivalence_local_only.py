@@ -42,6 +42,15 @@ def test_local_main_unknown_capacity_still_fails_closed():
         assert note == "fallback_chain[0] (current-main served capacity unknown)"
 
 
+def test_local_main_unknown_capacity_keeps_the_operators_own_pin():
+    with _runtime(provider="custom:served-local-orca", model="orca-qfn-electro",
+                  base_url="http://127.0.0.1:8091/v1"):
+        assert aux._context_too_small(
+            {"provider": "openrouter", "model": "y"}, "openrouter", "y",
+            aux._task_minimum_context_length("compression"), task="compression", label="pin",
+            operator_pin=True) is None
+
+
 def test_local_main_requires_served_capacity_equivalence():
     with _runtime(provider="custom:served-local-orca", model="orca-qfn-electro",
                   base_url="http://127.0.0.1:8091/v1", context_length=262144):
