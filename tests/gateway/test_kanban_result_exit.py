@@ -77,6 +77,22 @@ def test_managed_start_failure_books_the_one_shot_credential_exit(tmp_path, monk
     assert session_kanban.worker_exit_code(path, context) == expected
 
 
+def test_managed_start_failure_books_the_providers_own_error(tmp_path, monkeypatch):
+    """A route refused before any turn must say why on the card: the dispatcher quotes ``last_output``
+    beside its generic credential-or-model text. Secrets in the error are masked."""
+    from hermes_cli.auth import AuthError
+    path, context = _bound_claim(tmp_path, monkeypatch)
+    secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    frame = {"policy": {"kanban_json": json.dumps(context)}}
+
+    session_kanban.record_start_failure(
+        frame, AuthError(f"The usage limit has been reached (key {secret})", provider="openai-codex"))
+
+    output = session_kanban.worker_result(path, context)["last_output"]
+    assert "The usage limit has been reached" in output
+    assert secret not in output
+
+
 def test_managed_result_redacts_the_reply_the_worker_log_quotes(tmp_path, monkeypatch):
     """The submitter prints ``last_output`` into the durable worker log (#63594): a secret the
     final reply quotes must be masked before it is booked, like comments and summaries."""
