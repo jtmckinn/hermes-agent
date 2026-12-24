@@ -15,9 +15,10 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway import session_queue_hold
 from gateway.session_contract import SessionRef
 from gateway.session_persistence import authority_persistence
-from persistence.authority.admissions import AdmissionHold, GateRefusal
+from persistence.authority.admissions import AdmissionHold, CardSupersede, GateRefusal
 from persistence.core.errors import AuthorityRefusal
-from session_rules.automation import admits_identity, automation_descriptor as _descriptor, encode_completion_identity
+from session_rules.automation import (admits_identity, automation_descriptor as _descriptor, encode_completion_identity,
+                                      kanban_digest, kanban_notice, kanban_notices, kanban_supersedes)
 
 logger = logging.getLogger(__name__)
 
@@ -243,6 +244,80 @@ def _tick_metadata(metadata):
     return {'tick': dict(tick)}
 
 
+def _kanban_metadata(metadata):
+    """A Kanban wake's notices (``kanban_notices``): what a later wake of the route folds or supersedes."""
+    notices = metadata.get('kanban_notices')
+    if notices is None:
+        return {}
+    checked = [kanban_notice(notice) for notice in notices] if isinstance(notices, list) else []
+    if not checked or not all(checked):
+        raise AuthorityRefusal('invalid_params')
+    return {'kanban': checked}
+
+
+#: A digest this long is left alone and the next wake starts another: one turn must stay readable.
+_KANBAN_DIGEST_MAX = 50
+
+
+async def _admit_kanban_wake(authority, adapter, event, identity, session_id, notice, **options):
+    """Admit a Kanban wake behind whatever the session still has queued. A busy session's wakes become ONE
+    turn: a wake landing right behind another queued one joins it (its row is cancelled in this
+    admission's own transaction, as a folded completion's is). A wake that ends its card
+    (``kanban_supersedes``) also drops that card's queued interim notices, wherever they wait, so an
+    out-of-date BLOCK never runs. Any other queued input keeps its place, and a wake that was claimed
+    first runs as it is. A retry of a wake already admitted (the notifier's cursor write lost) is done."""
+    import asyncio
+    from gateway.warning_notifications import warning_notifications_enabled
+    store, principal = authority_persistence(authority), 'automation:' + event.metadata['gateway_session_key']
+    if await asyncio.to_thread(store.admissions.find, principal_id=principal, session_id=session_id, request_id=identity):
+        return
+    event.metadata['kanban_notices'] = [notice]
+    card = CardSupersede(notice)
+    waiting = await asyncio.to_thread(_waiting_kanban_wake, store, principal, session_id, notice,
+                                      warning_notifications_enabled(event.source.platform))
+    if waiting is not None:
+        unfolded = event.text, dict(event.metadata)
+        _fold_kanban_wake(event, [*waiting[1], notice])
+        try:
+            await authority.admit_automation(adapter, event, identity, replaces=waiting[0], fold=(), card=card, **options)
+            logger.info('Kanban wake for %s joined the queued wake %s of session %s: one turn for %d updates',
+                        notice['task'], waiting[0], session_id, len(event.metadata['kanban_notices']))
+            return
+        except AuthorityRefusal as exc:
+            if exc.reason != 'stale_generation':
+                raise
+            event.text, event.metadata = unfolded
+    await authority.admit_automation(adapter, event, identity, card=card, **options)
+
+
+def _waiting_kanban_wake(store, principal, session_id, notice, mixed):
+    """``(admission id, its notices still current)`` of the route's Kanban wake that is the LAST queued
+    input once the wakes *notice* supersedes are gone, or None. Only the tail folds (``_waiting_completion``).
+    ``mixed`` False (warnings hidden): a diagnostic wake mutes its turn, so it never shares one with a result."""
+    for row in reversed(store.admissions.list(session_id=session_id)):
+        if row.status != 'queued':
+            return None
+        notices = kanban_notices(row.payload) if row.principal_id == principal else []
+        kept = [earlier for earlier in notices if not kanban_supersedes(notice, earlier)]
+        if notices and not kept:
+            continue  # this admission cancels it
+        if not mixed and any(earlier['diagnostic'] is not notice['diagnostic'] for earlier in kept):
+            return None
+        return (row.admission_id, kept) if 0 < len(kept) < _KANBAN_DIGEST_MAX else None
+    return None
+
+
+def _fold_kanban_wake(event, notices):
+    digest = kanban_digest(notices)
+    event.text = digest['text']
+    event.metadata['kanban_notices'] = notices
+    event.metadata.pop('notification_category', None)
+    if digest['diagnostic']:
+        event.metadata['notification_category'] = 'diagnostic'
+    if 'display_text' in event.metadata:
+        event.metadata['display_text'] = digest['display_text']
+
+
 async def withdraw_process_ticks(runner, event):
     """A process's completion is in the session: its ticks still queued there would run after it as
     stale "still running" turns, and the completion carries the final output, so they are cancelled.
@@ -406,6 +481,7 @@ def automation_display_metadata(metadata):
 # persisted; notification_category="diagnostic" rides the snapshot so the replayed wake still mutes,
 # and display_kind/display_text so the persisted row is the card the producer named; heartbeat_tick is
 # a liveness tick's own output, persisted so a later tick of its process folds from the ledger.
+# kanban_notices are a Kanban wake's own notices, persisted so a later wake folds or supersedes from the ledger.
 # gateway_proven_session_id / gateway_completion_ids are main's delivery-time ownership proof for the
 # classic resolver (802fd5782f3, fd4e277c849). They are accepted and not persisted (a sibling set in the
 # fingerprint would make the same completion's retry a new identity); execute_admission re-stamps the
@@ -413,6 +489,7 @@ def automation_display_metadata(metadata):
 _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
+    'kanban_notices',
     'completion_wakes_parent', 'completion_resumes_parent', 'requester_user_id', 'plugin_card'})
 
 
@@ -533,7 +610,7 @@ def snapshot_automation(authority, adapter, event, identity):
             or set(event.metadata) - _AUTOMATION_METADATA):
         raise AuthorityRefusal('invalid_params')
     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
-                    | _tick_metadata(event.metadata))
+                    | _tick_metadata(event.metadata) | _kanban_metadata(event.metadata))
     entry = _owner(runner, event, authority)
     from gateway.session_detached import detached_route_of
     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
@@ -673,6 +750,7 @@ def snapshot_local_automation(authority, adapter, event, identity, entry):
     descriptor.update(automation_notification_metadata(event.metadata))
     descriptor.update(automation_display_metadata(event.metadata))
     descriptor.update(_tick_metadata(event.metadata))
+    descriptor.update(_kanban_metadata(event.metadata))
     if 'completion_wakes_parent' in event.metadata:
         # A failed async delegation: the parent must act on it, so it runs as a turn even when no viewer
         # is attached (gateway/session_completion_notes.py). Only ``True`` is stored, so an older
@@ -737,13 +815,14 @@ def restore_local_automation(authority, ref, row):
 
 
 async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, replay=None,
-                           coalesce=None):
+                           coalesce=None, card=None):
     """``coalesce``: a predicate over the session's rows; a queued row it accepts answers this
     admission instead of a new write, checked inside the same ordered write. ``replaces``: a queued automation row of the same session this input supersedes (a liveness
     tick carrying the output of the one still waiting). Its cancellation commits in this admission's
     own transaction, so neither lands without the other. ``fold``: ``replaces`` is a completion this
     batch absorbs (``QueuedFold``), given the tick admission ids it may sit behind. ``replay``: an
-    ``AdmissionReplay`` the write stamps with created-versus-existing."""
+    ``AdmissionReplay`` the write stamps with created-versus-existing. ``card``: the ``CardSupersede`` whose
+    notices leave the queued Kanban wakes in this admission's own transaction."""
     authority._require_admission_open()
     payload, entry = snapshot_automation(authority, adapter, event, identity)
     from gateway.session_authority import LiveSession
@@ -775,6 +854,19 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             return refused(exc)
         # Before the write is enqueued: a Stop racing it holds this replacement with the row it replaces.
         session_queue_hold.reserve(authority, ref, replaces, identity, 'automation:' + entry.session_key)
+    if card is not None:
+        def admitted(row, admitted=admitted):
+            if card.cancelled:
+                session_queue_hold.inherit_stored(authority, ref, identity, held)
+            for admission_id in card.cancelled:
+                logger.info('Cancelled the queued Kanban wake %s of session %s: %s of %s superseded it', admission_id,
+                            ref.session_id, card.notice['kinds'][-1], card.notice['task'])
+                authority._settle_cancelled(ref, admission_id)
+            for admission_id in card.pruned:
+                logger.info('Dropped the superseded notices of %s from the queued Kanban wake %s of session %s',
+                            card.notice['task'], admission_id, ref.session_id)
+            return admitted(row)
+    held = []  # whether the write left this admission under the stored queue hold
     store, payload = authority_persistence(authority), deepcopy(payload)
     from persistence.authority.admissions import QueuedFold
 
@@ -801,7 +893,8 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             epoch=authority.epoch, principal_id='automation:' + entry.session_key, session_id=ref.session_id,
             request_id=identity, payload=payload, gate=gate,
             supersedes=replaces if fold is None else None,
-            fold=None if fold is None else QueuedFold(replaces, frozenset(fold)), hold_result=decision)
+            fold=None if fold is None else QueuedFold(replaces, frozenset(fold)), hold_result=decision, card=card)
+        held[:] = [True] if created and decision.held else []
         # The replaced row, and whether this write inherited its stored hold (decided in that write).
         replaced[:] = [replaces, decision.held] if created and replaces is not None else []
         if replay is not None:
@@ -1023,14 +1116,15 @@ def route_wake_identity(runner, source, producer, request_id=None) -> str:
 
 
 async def admit_route_wake(runner, adapter, source, text, producer, metadata=None, *, request_id=None, replay=None,
-                           heartbeat_session_id=None, coalesce=None, stop_epoch=None):
+                           heartbeat_session_id=None, coalesce=None, stop_epoch=None, notice=None):
     """Commit a producer wake (Kanban push wake, /loop tick) for ``source``'s route into the
     authority FIFO, like heartbeats and process completions, instead of a classic turn that
     interrupts or races the admitted one. ``False`` when no authority serves the scope or the
     route holds no committed human turn to borrow provenance from: the caller keeps the adapter
     path (nothing is queued there either). Raises ``AuthorityRefusal`` on a refusal. A producer
     that names its own ``request_id`` (a plugin card's id) gets the admission's replay dedupe and
-    reads created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``."""
+    reads created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``. ``notice``: the
+    Kanban notice *text* renders, which folds with the route's queued ones (``_admit_kanban_wake``)."""
     from gateway.session_authorities import active_authority
     from gateway.session_local_recovery import restore_completion_route
     from gateway.session_detached import detached_live, detached_route_of, route_entry
@@ -1055,6 +1149,10 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
                                                             **(metadata or {})})
         event._heartbeat_session_id = heartbeat_session_id
         restore_origin(event, {'identity': identity})
+        if notice is not None:
+            await _admit_kanban_wake(authority, adapter, event, identity,
+                                     found[0].session_id if found is not None else source.chat_id, notice)
+            return True
         await authority.admit_automation(adapter, event, identity, replay=replay, coalesce=coalesce)
         return True
     from gateway.session_envelope import restore_native
@@ -1073,5 +1171,8 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     # A heartbeat-form wake (``/loop … --later --forever``) delivers as quietly as a heartbeat did.
     event._heartbeat_session_id = heartbeat_session_id
     restore_origin(event, {'identity': identity})
+    if notice is not None:
+        await _admit_kanban_wake(authority, adapter, event, identity, authority.logical_owner(entry.session_id), notice)
+        return True
     await authority.admit_automation(adapter, event, identity, replay=replay, coalesce=coalesce)
     return True

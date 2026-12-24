@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from datetime import datetime
 import re
 from functools import partial
 from pathlib import Path
@@ -19,6 +20,7 @@ from agent.i18n import t
 
 from gateway.kanban_watchers_common import _list_boards, _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
+from hermes_time import get_timezone
 
 
 def _kbc():
@@ -543,6 +545,7 @@ class _KanbanNotification:
         self.adapter: Any = None
         self.is_push_adapter = True
         self.wake_kinds: set = set()
+        self.notice: Optional[dict] = None  # what ``synth`` reports, for the session's queue
 
     # -- cursor / subscription ops (blocking, run in a fresh-context thread) --
 
@@ -619,6 +622,12 @@ class _KanbanNotification:
         if self.wake_review_detail:
             synth += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
         self.synth = synth + "\n\n" + t("gateway.kanban.wake.guidance")
+        waking = [ev for ev in self.d["events"] if ev.kind in self.wake_kinds]
+        self.notice = {
+            "board": self.board_slug or "", "task": sub["task_id"], "event": int(waking[-1].id),
+            "kinds": [ev.kind for ev in waking], "text": synth, "diagnostic": self.wake_diagnostic,
+            "at": datetime.fromtimestamp(waking[-1].created_at, get_timezone()).astimezone(get_timezone()).strftime("%Y-%m-%d %H:%M %Z"),
+        }
 
     def _log_woke(self) -> None:
         logger.info("kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
@@ -689,7 +698,7 @@ class _KanbanNotification:
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
             await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
                                notification_category="diagnostic" if self.wake_diagnostic else "result",
-                               display_text=self.synth.partition("\n")[0])
+                               display_text=self.synth.partition("\n")[0], notice=self.notice)
         self._log_woke()
 
     async def _send_event(self, ev: Any, msg: str) -> bool:
@@ -823,7 +832,7 @@ class _KanbanNotification:
                     self.format_event(ev)
                 self.build_wake_text()
                 if self.wake_kinds:
-                    wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds))
+                    wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds, self.notice))
             self.d = {**self.d, "events": original_events}
         is_push = self.is_push_adapter
         from gateway.wake import WakeNotAccepted
@@ -831,7 +840,7 @@ class _KanbanNotification:
         # A requested wake is required even when its passive ping already landed.
         if wake_payloads:
             try:
-                for self.synth, self.wake_diagnostic, self.wake_kinds in wake_payloads:
+                for self.synth, self.wake_diagnostic, self.wake_kinds, self.notice in wake_payloads:
                     await self.wake()
                 self.clear_failures()
             except WakeNotAccepted:

@@ -10,9 +10,10 @@ import json
 import sqlite3
 
 from persistence.authority.admissions import ActiveReplace, CarrierRewind, RetryRewriteRefused, SteerTransfers
+from persistence.authority.vocabulary import admission_fingerprint, retry_input
 from persistence.core.errors import AuthorityRefusal
 from session_rules.api_payloads import compacted_api_payload
-from session_rules.automation import folded_payload
+from session_rules.automation import folded_payload, kanban_notices, without_superseded
 
 from ._runtime import (
     _execution_rows,
@@ -50,7 +51,7 @@ __all__ = [
 
 
 def authorize_admission(holder, conn, *, epoch, principal_id, session_id, request_id, replaces=None, supersedes=None,
-                        api_target=None, rewrite=None, hosted=None, fold=None) -> None:
+                        api_target=None, rewrite=None, hosted=None, fold=None, card=None) -> None:
     """The typed extras of one admission, inside its write after the queue cap and gate and before the insert."""
     if replaces is not None:
         retire_replaced_input(conn, replaces.admission_id, replacement_binding(principal_id, session_id, request_id))
@@ -62,6 +63,8 @@ def authorize_admission(holder, conn, *, epoch, principal_id, session_id, reques
         _retry_rewrite(holder, conn, rewrite)
     if hosted is not None:
         _hosted_authorize_write(conn, epoch, hosted)
+    if card is not None:  # before the fold: a wake it cancels is no longer a queued row behind the folded one
+        _supersede_card(conn, principal_id, session_id, card)
     if fold is not None:
         _fold_queued(conn, fold.admission_id, session_id, fold.skip_ids)
 
@@ -91,6 +94,28 @@ def _fold_queued(conn, admission_id, session_id, skip):
     payload = folded_payload(json.loads(row[1]))
     conn.execute('UPDATE session_admissions SET payload_json=? WHERE admission_id=?',
                  (_sqlite_payload_json(payload), admission_id))
+
+
+def _supersede_card(conn, principal_id, session_id, card):
+    """Drop the notices *card* supersedes from the principal's queued Kanban wakes on this target. A wake left with
+    none is cancelled and keeps its text; one with other notices keeps its place in the FIFO and is re-keyed."""
+    cancelled, pruned = [], []
+    for row in conn.execute("SELECT admission_id,payload_json,intent FROM session_admissions WHERE target_session_id=? "
+                            "AND status='queued' AND principal_id=? ORDER BY seq", (session_id, principal_id)).fetchall():
+        payload = without_superseded(json.loads(row['payload_json']), card.notice)
+        if payload is None:
+            continue
+        if not kanban_notices(payload):
+            _replace_queued(conn, row['admission_id'], session_id)
+            cancelled.append(row['admission_id'])
+            continue
+        stored = _sqlite_payload_json(payload)
+        digest = admission_fingerprint(canonical_target=session_id, payload={
+            'input': retry_input(json.loads(stored)), 'intent': row['intent']})
+        conn.execute("UPDATE session_admissions SET payload_json=?,payload_digest=? WHERE admission_id=? AND status='queued'",
+                     (stored, digest, row['admission_id']))
+        pruned.append(row['admission_id'])
+    card.cancelled, card.pruned = tuple(cancelled), tuple(pruned)
 
 
 # The state_meta key prefix of an API session's stored turn settings.
