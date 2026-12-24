@@ -861,6 +861,13 @@ def _wire_reason_code(exc: BaseException, vocabulary=None) -> str:
     return ""
 
 
+def _refusal_cause(exc: BaseException) -> str:
+    """``": <detail>"`` when the refusal names its cause (in process or over RPC), for the log line only."""
+    data = getattr(exc, "data", None)
+    detail = getattr(exc, "detail", None) or (data.get("detail") if isinstance(data, dict) else None)
+    return f": {detail}" if detail else ""
+
+
 def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                          for_failure: bool = False) -> Optional[str]:
     """Admit job output to the target profile's authority as a real inbound Bot Chat turn.
@@ -1003,8 +1010,9 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
                 "status": "quarantined", "delivery_id": key, "reason": conflict,
                 "replay": replay_pending}
-            logger.warning("Job '%s': Bot Chat %s refused (%s) — payload quarantined under "
-                           "receipt %s (%s)", job_id, profile_label, conflict, key,
+            logger.warning("Job '%s': Bot Chat %s refused (%s%s) — payload quarantined under "
+                           "receipt %s (%s)", job_id, profile_label, conflict,
+                           _refusal_cause(exc), key,
                            "no replay: outcome unconfirmed" if unconfirmed
                            else "bounded fresh-id redelivery pending")
             return (f"{target} quarantined (receipt {key}): target Bot Chat refused ({conflict}); "
@@ -1016,8 +1024,8 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             defer(key, job, content, home, for_failure=for_failure)
             job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
                 "status": "queued", "delivery_id": key}
-            logger.warning("Job '%s': Bot Chat %s refused (%s) — parked under receipt %s for a later "
-                           "tick", job_id, profile_label, reason, key)
+            logger.warning("Job '%s': Bot Chat %s refused (%s%s) — parked under receipt %s for a later "
+                           "tick", job_id, profile_label, reason, _refusal_cause(exc), key)
             return f"{target} queued (receipt {key}): target Bot Chat refused ({reason}); admitted once it clears"
         logger.warning("Job '%s': Bot Chat %s delivery unverified: %s", job_id, profile_label, exc)
         return f"bot-chat delivery to profile '{profile_label}' unverified: {exc}"
