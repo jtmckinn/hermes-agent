@@ -136,9 +136,20 @@ def pending_delivery(execution_id):
 
 
 def _receipt_matches(row, receipt, key):
-    return (isinstance(receipt, dict) and receipt.get('delivery_id') == key
-            and receipt.get('notification_category', 'result') == row['category']
-            and hashlib.sha256(str(receipt.get('message', '')).encode('utf-8')).hexdigest() == row['message_digest'])
+    if not (isinstance(receipt, dict) and receipt.get('delivery_id') == key
+            and receipt.get('notification_category', 'result') == row['category']):
+        return False
+    from cron.scheduler_delivery import strip_park_note
+    message = str(receipt.get('message', ''))
+    digest = hashlib.sha256(message.encode('utf-8')).hexdigest()
+    if digest == row['message_digest']:
+        return True
+    # A park/redrive hand-off stamps its age into the admitted envelope header. The parked
+    # payload's identity is the ORIGINAL envelope (the digest was taken before any redrive), so
+    # an annotated receipt of this very payload must still settle it: strip the header note and
+    # compare again (card t_0a2a9f05 — without this, a settled annotated redelivery would keep
+    # its occurrence pending forever).
+    return hashlib.sha256(strip_park_note(message).encode('utf-8')).hexdigest() == row['message_digest']
 
 
 def _observe(home, row):

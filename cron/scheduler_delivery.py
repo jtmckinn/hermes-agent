@@ -12,7 +12,9 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, List, Optional
@@ -774,13 +776,51 @@ def _get_standalone_send_timeout() -> int:
         return 60
 
 
-def bot_chat_message(job: dict, content: str) -> str:
+def park_age_note(age_s) -> Optional[str]:
+    """The park-age stamp a park/redrive hand-off puts into the admitted envelope, or None.
+
+    A parked output that lands an hour late must not arrive wearing fresh-receipt freshness
+    (card t_0a2a9f05: a one-shot ``in ~1 minute`` announce was redriven four times, byte-identical,
+    ~70 min after the change it announced had already completed, and receipt-watching readers took
+    each fresh receipt file as fresh signal). None means ``no note``: an undated payload is never
+    dressed in an age that was not measured for it, and a sub-minute wait has no age to state.
+    The stamp is envelope-header text only — never a rewrite of the payload body — and every
+    durable identity comparison reads receipts back through :func:`strip_park_note`.
+    """
+    if age_s is None or age_s < 60:
+        return None
+    return f"parked {int(age_s // 60)}m, re-delivered {time.strftime('%H:%M %z')}"
+
+
+# The exact segment ``park_age_note`` inserts between the occurrence stamp and the fixed
+# ``— scheduled job`` suffix. The lookahead pins it inside the envelope header, so payload body
+# text that merely resembles a note can never be stripped away.
+_PARK_NOTE_RE = re.compile(
+    r" — parked \d+m, re-delivered \d{2}:\d{2}(?: [+\-]\d{4})?(?= — scheduled job)"
+)
+
+
+def strip_park_note(message: str) -> str:
+    """The envelope as it was BEFORE a park hand-off annotated it.
+
+    The parked payload's identity is its ORIGINAL envelope: the occurrence ledger's digest and the
+    delivery leg's receipt comparison are both computed before any redrive happens, so each one
+    re-reads an annotated receipt through this strip to recognise it as the same delivery. Stripping
+    is header-scoped (text before the blank line); a body that contains a lookalike segment is
+    returned byte-identical.
+    """
+    head, sep, rest = message.partition("\n\n")
+    return _PARK_NOTE_RE.sub("", head, count=1) + sep + rest
+
+
+def bot_chat_message(job: dict, content: str, *, park_note: Optional[str] = None) -> str:
     """The inbound Bot Chat turn text for one cron output.
 
     Outward lane: this text becomes an inbound turn in another profile's Bot Chat through the
     live owner's durable admission record, so it gets the same fail-closed scrub as the chat
     message and the session mirror; the admitted record carries the scrubbed copy, never the raw
-    output.
+    output. ``park_note`` (see :func:`park_age_note`) is inserted into the header only at a park
+    hand-off; the payload body and every stored identity digest keep the un-annotated envelope.
     """
     content = _redact_cron_payload(content, "bot-chat payload")
     job_name = _redact_cron_payload(job.get("name", job.get("id", "?")), "job name")
@@ -790,8 +830,9 @@ def bot_chat_message(job: dict, content: str) -> str:
     # The run time lets a reader (and ``gateway.late_report``) tell a queued copy from a live one.
     ran_at = f", run at {job['_report_ran_at']}" if job.get("_report_ran_at") else ""
     occurrence = (f" (execution {job['execution_id']}){ran_at}" if job.get("execution_id") else "")
+    note = f" — {park_note}" if park_note else ""
     return (
-        f'[Cronjob "{job_name}" output{occurrence} — '
+        f'[Cronjob "{job_name}" output{occurrence}{note} — '
         f"scheduled job, not the user. Review it, act on anything that needs action, and "
         f"summarize for the chat.]\n\n{content}"
     )
@@ -951,7 +992,8 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                 if (why := deferrable_failure(exc)) is None:
                     raise  # possibly admitted: keeps the unverified outcome
                 return park(job, key, content, home, target, for_failure=for_failure, why=why)
-        if (receipt["message"] != message
+        if ((receipt["message"] != message
+             and strip_park_note(str(receipt["message"])) != message)
                 or receipt.get("notification_category", "result") != ("diagnostic" if for_failure else "result")):
             # The id is already pinned to another payload. Before 2026-12-15 this raised, fell
             # through to the terminal branch below, and the alert was booked ``delivery_failed``
