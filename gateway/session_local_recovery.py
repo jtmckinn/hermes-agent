@@ -45,6 +45,15 @@ def local_adapter(authority):
     return adapter
 
 
+def ensure_local_adapters(runner):
+    """Give every served profile its LOCAL adapter. Boot restores only open chats, so a profile whose chats
+    had all ended has none until someone uses it, and a producer that looks the adapter up (the Kanban
+    notifier) would hold that profile's wakes until then. Owner loop only: it writes the adapter maps."""
+    registry = getattr(runner, 'session_authorities', None)
+    for authority in registry.serving() if registry is not None else ():
+        local_adapter(authority)
+
+
 def local_source(authority, chat_id, user_id):
     """LOCAL SessionSource for a session owned by *authority*. A served secondary's local sessions
     carry its profile so ``build_session_key`` namespaces them (``agent:<name>:local:...``) and the
