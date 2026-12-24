@@ -16,6 +16,7 @@ from persistence.authority.admissions import (
     AnyHead,
     ApiTargetClaim,
     CapturedResult,
+    CardSupersede,
     AdmissionGate,
     AdmissionHold,
     ClaimedAdmission,
@@ -82,13 +83,15 @@ class SQLiteAdmissionRepository:
               api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None,
               hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None,
               resumes_hold: bool = False, inherits_hold_from: str | None = None,
-              hold_result: AdmissionHold | None = None) -> tuple[AdmissionRecord, bool]:
+              hold_result: AdmissionHold | None = None,
+              card: CardSupersede | None = None) -> tuple[AdmissionRecord, bool]:
         with refused():
             row, created = store.admit_session_input(
                 self._store.holder(), epoch=epoch, principal_id=principal_id, session_id=session_id,
                 request_id=request_id, payload=payload, intent=intent, gate=gate, replaces=replaces,
                 supersedes=supersedes, api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold,
-                resumes_hold=resumes_hold, inherits_hold_from=inherits_hold_from, hold_result=hold_result)
+                resumes_hold=resumes_hold, inherits_hold_from=inherits_hold_from, hold_result=hold_result,
+                card=card)
         return _record(row), created
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None,

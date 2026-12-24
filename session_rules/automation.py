@@ -291,5 +291,73 @@ def folded_payload(payload: dict) -> dict:
     """*payload* (a decoded copy) of a completion a later batch folds in: it keeps only its own identity, its text
     and earlier identities riding the batch, so no fold stores them twice."""
     payload['text'] = FOLDED_COMPLETION_TEXT
-    automation_descriptor(payload).pop('identities', None)
+    descriptor = automation_descriptor(payload)
+    descriptor.pop('identities', None)
+    descriptor.pop('kanban', None)
+    return payload
+
+
+#: Kinds that end a Kanban card's run. A queued wake of the card that carries none of them is out of date
+#: once one of these arrives.
+KANBAN_TERMINAL_KINDS = frozenset({'completed', 'gave_up', 'crashed', 'timed_out'})
+
+_KANBAN_NOTICE_FIELDS = {'board': str, 'task': str, 'event': int, 'kinds': list, 'at': str, 'text': str, 'diagnostic': bool}
+_KANBAN_DIGEST_HEADER = (
+    '[kanban] {count} task update(s) arrived while this session was busy. Handle them as one batch, oldest first. '
+    'These are automatic task-status notifications, not requests to decompose the tasks again: inspect the current '
+    'board before acting, and do not recreate tasks or graphs that already exist.')
+
+
+def kanban_notice(value: Any) -> dict | None:
+    """*value* as one Kanban wake's notice, or None when malformed. ``kinds`` are its wake kinds in event
+    order, ``event`` the last event's id, ``text`` the wake without its closing guidance."""
+    if (not isinstance(value, Mapping) or set(value) != set(_KANBAN_NOTICE_FIELDS)
+            or any(type(value[name]) is not kind for name, kind in _KANBAN_NOTICE_FIELDS.items())
+            or not value['task'] or not value['kinds'] or not all(isinstance(kind, str) for kind in value['kinds'])):
+        return None
+    return {**value, 'kinds': list(value['kinds'])}
+
+
+def kanban_notices(payload: Mapping[str, Any]) -> list[dict]:
+    """The notices a Kanban wake admission carries, oldest first; ``[]`` for any other input, and for a wake an
+    older build admitted."""
+    descriptor = automation_descriptor(payload)
+    stored = descriptor.get('kanban') if isinstance(descriptor, Mapping) else None
+    notices = [kanban_notice(value) for value in stored] if isinstance(stored, list) else []
+    return [notice for notice in notices if notice is not None] if all(notices) else []
+
+
+def kanban_supersedes(new: Mapping[str, Any], old: Mapping[str, Any]) -> bool:
+    """Whether *new* ends the card *old* only reports on the way: same card, later event, *new* ends on a terminal
+    kind and *old* holds none."""
+    return ((new['board'], new['task']) == (old['board'], old['task']) and new['event'] > old['event']
+            and new['kinds'][-1] in KANBAN_TERMINAL_KINDS and not KANBAN_TERMINAL_KINDS.intersection(old['kinds']))
+
+
+def kanban_digest(notices: list[dict]) -> dict:
+    """The text, card line and category of the ONE turn that carries *notices*."""
+    entries = [f"({n}) {notice['at']} | {notice['task']} | {', '.join(notice['kinds'])}\n{notice['text']}"
+               for n, notice in enumerate(notices, 1)]
+    return {'text': '\n\n'.join((_KANBAN_DIGEST_HEADER.format(count=len(notices)), *entries)),
+            'display_text': f'[kanban] {len(notices)} task update(s)',
+            'diagnostic': all(notice['diagnostic'] for notice in notices)}
+
+
+def without_superseded(payload: dict, new: Mapping[str, Any]) -> dict | None:
+    """*payload* (a decoded copy) of a queued Kanban wake without the notices *new* supersedes: None when it holds
+    none of them, a payload with no notices left when it holds nothing else."""
+    notices = kanban_notices(payload)
+    kept = [notice for notice in notices if not kanban_supersedes(new, notice)]
+    if len(kept) == len(notices):
+        return None
+    descriptor = automation_descriptor(payload)
+    descriptor['kanban'] = kept
+    if kept:
+        digest = kanban_digest(kept)
+        payload['text'] = digest['text']
+        if 'display_text' in descriptor:
+            descriptor['display_text'] = digest['display_text']
+        descriptor.pop('notification_category', None)
+        if digest['diagnostic']:
+            descriptor['notification_category'] = 'diagnostic'
     return payload

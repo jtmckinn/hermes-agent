@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from persistence import AuthorityRefusal, FenceStale
-from persistence.authority.admissions import ActiveReplace, ApiTargetClaim, CarrierRewind, GateRefusal, QueuedReplacement, RetryRewriteRefused
+from persistence.authority.admissions import ActiveReplace, AdmissionHold, ApiTargetClaim, CarrierRewind, GateRefusal, QueuedReplacement, RetryRewriteRefused
 from session_rules.automation import FOLDED_COMPLETION_TEXT
 from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
 from persistence.conversation.messages import NewMessage, TranscriptRead, TranscriptView
@@ -110,6 +110,54 @@ def test_a_fold_absorbs_the_queued_tail_completion_and_keeps_only_its_identity(b
     assert admit("batch-1", fold=QueuedFold(done.admission_id, frozenset({tick.admission_id}))) == (batch, False)
     with pytest.raises(FenceStale):
         admit("batch-2", fold=QueuedFold(done.admission_id, frozenset({tick.admission_id, batch.admission_id})))
+
+
+def test_a_card_ending_leaves_the_queued_wakes_without_its_interim_notices(backend, scope_a):
+    from persistence.authority.admissions import CardSupersede, QueuedFold
+
+    store = backend.open(scope_a)
+    epoch = _seed(store)
+
+    def notice(task, event, kind):
+        return {"board": "b", "task": task, "event": event, "kinds": [kind], "at": "now", "text": f"{task} {kind}", "diagnostic": False}
+
+    def admit(request_id, *notices, principal_id="p", **extras):
+        payload = {"text": request_id, "local_automation_v1": {"owner": SESSION, "kanban": list(notices)}}
+        return store.admissions.admit(epoch=epoch, principal_id=principal_id, session_id=SESSION, request_id=request_id, payload=payload, **extras)
+    started, _ = admit("w0", notice("x", 1, "blocked"))
+    store.admissions.claim(epoch=epoch, session_id=SESSION)
+    alone, _ = admit("w1", notice("x", 2, "blocked"))
+    mixed, _ = admit("w2", notice("x", 3, "crashed"), notice("x", 4, "blocked"), notice("y", 5, "blocked"))
+    foreign, _ = admit("w3", notice("x", 6, "blocked"), principal_id="someone-else")
+    tail, _ = admit("w4", notice("y", 7, "completed"))
+    behind, _ = admit("w5", notice("x", 8, "blocked"))
+    before = store.admissions.list(session_id=SESSION, pending_only=False)
+    ending = notice("x", 9, "completed")
+    card = CardSupersede(ending)
+    # CONTRACT: a refused admission supersedes nothing.
+    with pytest.raises(AuthorityRefusal):
+        admit("w6", ending, card=card, gate=GATE)
+    with pytest.raises(FenceStale):
+        admit("w6", ending, card=card, fold=QueuedFold(alone.admission_id, frozenset()))
+    assert store.admissions.list(session_id=SESSION, pending_only=False) == before
+    store.admissions.hold_queue(epoch=epoch, session_id=SESSION, request_ids={"w1"})
+    # CONTRACT: a wake left with no notice is cancelled with its text, and no longer stands between the fold and the tail; a wake with others stays queued in place without the superseded one; a started wake and another principal's are left alone.
+    hold = AdmissionHold()
+    new, created = admit("w6", ending, card=card, fold=QueuedFold(tail.admission_id, frozenset()), hold_result=hold)
+    assert created and (card.cancelled, card.pruned) == ((alone.admission_id, behind.admission_id), (mixed.admission_id,))
+    gone = store.admissions.get(admission_id=alone.admission_id)
+    assert (gone.status, gone.outcome, gone.payload["text"]) == ("terminal", "cancelled", "w1")
+    left = store.admissions.get(admission_id=mixed.admission_id)
+    assert (left.status, left.seq) == ("queued", mixed.seq)
+    assert [n["event"] for n in left.payload["local_automation_v1"]["kanban"]] == [3, 5]
+    assert "x crashed" in left.payload["text"] and "x blocked" not in left.payload["text"]
+    assert store.admissions.get(admission_id=started.admission_id).payload == started.payload
+    assert store.admissions.get(admission_id=foreign.admission_id) == foreign
+    # CONTRACT: cancelling a held wake holds the admission that superseded it.
+    assert hold.held
+    # CONTRACT: an exact replay supersedes nothing; a pruned wake replays under its new content.
+    assert admit("w6", ending, card=card) == (new, False) and (card.cancelled, card.pruned) == ((), ())
+    assert store.admissions.admit(epoch=epoch, principal_id="p", session_id=SESSION, request_id="w2", payload=left.payload) == (left, False)
 
 
 def test_api_target_spends_one_request_id_for_one_target(backend, scope_a):
