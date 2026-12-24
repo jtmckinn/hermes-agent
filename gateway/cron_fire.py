@@ -205,7 +205,8 @@ def cron_fire_verb(runner: Any, loop: Any) -> Callable[[dict], dict]:
 def _run_now(runner: Any, loop: Any, params: dict, profile: Optional[str], received_at: float) -> dict:
     """The dashboard's Run now, claimed with the in-process path's own keywords
     (``hermes_cli.web_server_cron._fire_cron_job_for_profile``) and run detached like a fire."""
-    from cron.scheduler_provider import (provider_fire_due_accepts, provider_supports_force_fire,
+    from cron.scheduler_provider import (provider_claim_fire_accepts, provider_fire_due_accepts,
+                                         provider_supports_force_fire,
                                          provider_supports_split_fire)
     job_id, force = params.get("job_id"), params.get("force") is True
     if not job_id or not isinstance(job_id, str):
@@ -221,12 +222,14 @@ def _run_now(runner: Any, loop: Any, params: dict, profile: Optional[str], recei
         claim: dict[str, Any] = ({"force": True} if force
                                  else {"manual": True} if provider_fire_due_accepts(provider, "manual")
                                  else {})
-        if force and provider_fire_due_accepts(provider, "caller"):
-            # Names the surface in the force-reactivation audit line (t_c74cc527); only
-            # providers whose fire_due/claim_fire accept it get the kwarg.
+        split = provider_supports_split_fire(provider)
+        accepts = provider_claim_fire_accepts if split else provider_fire_due_accepts
+        if force and accepts(provider, "caller"):
+            # Names the surface in the force-reactivation audit line (t_c74cc527); only a
+            # provider whose method called below accepts it gets the kwarg.
             claim["caller"] = "dashboard-run-now"
         run_kwargs = {"adapters": _delivery_adapters(runner, profile), "loop": loop}
-        if not provider_supports_split_fire(provider):
+        if not split:
             _run_detached(job_id, _ADMISSIONS.release, provider.fire_due, job_id, **claim, **run_kwargs)
             handoff["detached"] = True
             return _answer(202, claimed=True, job_id=job_id)
