@@ -185,9 +185,48 @@ def _malformed(record: dict) -> str:
     return ""
 
 
+def _admitted_message(home: Path, delivery_id: str) -> str | None:
+    """The exact bytes the door already pinned under this delivery id, if any.
+
+    The door's per-id idempotency compares message bytes, so replaying an id whose first
+    admission went uncertain (transport error after the admit) must present what was ADMITTED —
+    park-age note included — or the byte-identity check turns an idempotent replay into an
+    ``admission_conflict``. A failed read is not a send failure: it falls back to building a fresh
+    envelope and never spends a hand-off attempt.
+    """
+    from bots.live_delivery import read_delivery_result
+    try:
+        prior = read_delivery_result(home, delivery_id)
+    except Exception:  # noqa: BLE001 - an unreadable receipt is only a missing echo
+        return None
+    if isinstance(prior, dict) and isinstance(prior.get("message"), str) and prior["message"]:
+        return prior["message"]
+    return None
+
+
+def _handoff_message(record: dict, note_age_s: float | None, delivery_id: str) -> str:
+    """The envelope to offer for one park/redrive hand-off, age-stamped outside the payload body.
+
+    ``delivery_id`` is the id THIS hand-off offers (the park record's own id; a quarantine rung's
+    fresh replay id). Fresh admissions under a never-seen id carry the park-age note in the header
+    (card t_0a2a9f05: stale one-shot announces must not arrive wearing fresh-receipt freshness). A
+    raw A2A payload stays verbatim — it has no cron envelope and its text is already shaped for the
+    target's A2A contract. A prior receipt under this id wins over both: its bytes are the answer
+    the idempotent door will match.
+    """
+    from cron.scheduler_delivery import bot_chat_message, park_age_note
+    prior = _admitted_message(Path(record["home"]).resolve(), str(delivery_id))
+    if prior is not None:
+        return prior
+    if record.get("raw"):
+        return str(record["content"])  # A2A payload: verbatim, no cron header
+    return bot_chat_message(record.get("job") or {}, record["content"],
+                            park_note=park_age_note(note_age_s))
+
+
 def _dispose(path: Path, record: dict) -> bool:
     """Decide one queued record in place; False leaves it queued for a later tick."""
-    from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM, bot_chat_message
+    from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM
     from gateway.warning_notifications import warning_notifications_enabled
     from hermes_cli.config_effective import load_user_config_effective
     from bots.live_delivery import deliver_to_live_owner, find_canonical_live_owner
@@ -240,10 +279,7 @@ def _dispose(path: Path, record: dict) -> bool:
         if owner is None:
             return False
         try:
-            if record.get("raw"):
-                message = str(record["content"])  # A2A payload: verbatim, no cron header
-            else:
-                message = bot_chat_message(record.get("job") or {}, record["content"])
+            message = _handoff_message(record, age_s, record["id"])
             receipt = deliver_to_live_owner(
                 home, owner, message,
                 delivery_id=record["id"],
@@ -490,7 +526,7 @@ def _dispose_quarantine(path: Path, record: dict) -> bool:
     gateway is down or still starting) admits nothing, so it is not an attempt, and a re-armed
     record still inside its ladder delay is not due yet.
     """
-    from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM, bot_chat_message
+    from cron.scheduler_delivery import BOT_CHAT_POLICY_PLATFORM
     from gateway.warning_notifications import warning_notifications_enabled
     from hermes_cli.config_effective import load_user_config_effective
     from bots.live_delivery import deliver_to_live_owner, find_canonical_live_owner
@@ -534,12 +570,7 @@ def _dispose_quarantine(path: Path, record: dict) -> bool:
             from cron.bot_chat_occurrences import note_redrive_claim
             note_redrive_claim(path.parent.parent.parent, record["id"], rung, rid)
         atomic_json_write(path, record, fsync_dir=True, mode=0o600)
-        if record.get("raw"):
-            # An A2A sender payload: the text is already shaped for the target's A2A contract;
-            # the cron wrapper would attribute it to a job that does not exist.
-            message = str(record["content"])
-        else:
-            message = bot_chat_message(record.get("job") or {}, record["content"])
+        message = _handoff_message(record, parked_age_s(record), rid)
         try:
             receipt = deliver_to_live_owner(
                 home, owner, message,
