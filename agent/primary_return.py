@@ -10,12 +10,14 @@ primary limit left the run on its fallback until it ended. Two places ask whethe
 
 When it is due: a limit with a provider-declared reset is due at that reset, with no probe before it. Any
 other failure, and any return the primary refused again, waits ``_LADDER_S`` (doubling, capped). A
-response from the primary resets the ladder. Every other session keeps the turn-start restore.
+response from the primary resets the ladder. A refusal of the content itself is never due: waiting does not
+change the conversation, so the run stays on its fallback. Every other session keeps the turn-start restore.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Callable
 from typing import Any
@@ -64,9 +66,13 @@ def _primary_restorable(agent: Any) -> bool:
     return not blocked
 
 
-def note_primary_left(agent: Any, *, known_reset: bool) -> None:
+def note_primary_left(agent: Any, *, known_reset: bool, content_refused: bool = False) -> None:
     """The primary just failed over: set the earliest mid-run return. ``known_reset``: the cooldown
-    armed beside this one (``_rate_limited_until``) is the provider's own reset time."""
+    armed beside this one (``_rate_limited_until``) is the provider's own reset time. ``content_refused``:
+    it declined this conversation, which no wait cures, so there is no mid-run return."""
+    if content_refused:
+        agent._primary_return_at = math.inf
+        return
     refused = getattr(agent, "_primary_return_attempts", 0)
     refused = refused if isinstance(refused, int) else 0
     wait = 0.0 if known_reset and not refused else _LADDER_S[min(refused, len(_LADDER_S) - 1)]

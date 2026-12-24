@@ -201,30 +201,45 @@ def test_other_sessions_keep_the_turn_scoped_fallback(serve, clock, monkeypatch)
     assert len(primary.requests) == 1
 
 
+def test_a_content_refusal_keeps_the_run_on_its_fallback(serve, clock):
+    """The own route declined the conversation itself. No reset cures that, so going back would only be
+    refused again and cost the run its place in the queue: it neither leaves a wait nor returns between calls."""
+    def queue(n, handler):
+        clock[0] += _RESET_S
+        assert not handler.hold(1.5), "left the queue for a route that refuses this conversation"
+        return _todo("local_1") if n == 1 else _text("done on fallback")
+
+    primary = serve(lambda _n, _h: _sse({"role": "assistant", "content": "I can't help with that."}, "content_filter"))
+    fallback = serve(queue)
+
+    result = _agent(primary, fallback).run_conversation("work the card")
+
+    assert result["final_response"] == "done on fallback"
+    assert (len(primary.requests), len(fallback.requests)) == (1, 2)
+
+
 def test_a_primary_that_keeps_refusing_is_retried_on_a_growing_interval(serve, clock):
     """More refused returns than ``max_retries`` never end the run, and each waits longer than the last."""
-    waits: list[float] = []
+    waits: list[int] = []
 
     def queue(n, handler):
         if n == 7:
             return _text("done on fallback")
-        start = clock[0]
+        if n > 1:  # minutes until the next return, set when the primary was left just now
+            waits.append(round((agent._primary_return_at - hermes_time.deadline_clock()) / 60))
         while not handler.hold(0.7):
             clock[0] += _RESET_S if n == 1 else 290
-        waits.append(clock[0] - start)
         return None
 
-    def own(_n, handler):
-        # Without a declared reset: an ordinary server failure.
-        return handler.send_error(500) if len(waits) else handler.refuse()
+    def own(n, handler):
+        # Without a declared reset from the second call on: an ordinary server failure.
+        return handler.refuse() if n == 1 else handler.send_error(500)
 
-    primary = serve(own)
-    agent = _agent(primary, serve(queue))
+    agent = _agent(serve(own), serve(queue))
     agent._api_max_retries = 1
 
     assert agent.run_conversation("work the card")["final_response"] == "done on fallback"
-    assert waits[0] == _RESET_S
-    assert waits[1:] == sorted(waits[1:]) and waits[1] >= 290 and waits[-1] > waits[1]
+    assert waits == [10, 20, 30, 30, 30]
 
 
 def test_known_reset_gates_the_return_and_a_repeat_refusal_adds_the_ladder(serve, clock):
