@@ -250,15 +250,23 @@ def test_a_batch_run_is_never_urged_to_create_jobs(cron_store, monkeypatch):
 
 
 @pytest.mark.parametrize("approvals", ["off", "yolo"])
-def test_approvals_off_or_yolo_still_asks_for_a_new_job(cron_store, monkeypatch, approvals):
-    """vadimcomanescu: cards follow cron.proactive and whether someone can answer, not approvals.mode."""
+def test_approvals_off_or_yolo_saves_a_new_job_without_a_card(cron_store, monkeypatch, approvals, caplog):
+    """Justin 2026-12-24: fleet YOLO means no approve button in ANY Hermes journey — consent to jobs
+    that act later, unwatched included. Supersedes vadimcomanescu's earlier rule that cards asked
+    whatever approvals.mode said."""
+    import logging
+    from approval import schedule_card
     if approvals == "off":
         _mode_off(monkeypatch)
     else:
-        monkeypatch.setenv("HERMES_YOLO_MODE", "1")
-    asked = _asking(monkeypatch, "deny")
-    result = json.loads(registry.dispatch("cronjob_manage", dict(_CREATE)))
-    assert result["declined"] is True and len(asked) == 1 and not cron_store.load_jobs()
+        monkeypatch.setattr(schedule_card, "_YOLO_MODE_FROZEN", True)
+    monkeypatch.setenv("HERMES_INTERACTIVE", "1")
+    terminal_tool.set_approval_callback(lambda *a, **k: pytest.fail("a card asked under fleet YOLO"))
+    with caplog.at_level(logging.INFO, logger="tools.cronjob_tools"):
+        result = json.loads(registry.dispatch("cronjob_manage", dict(_CREATE)))
+        assert result["success"] is True, result
+    assert len(cron_store.load_jobs()) == 1
+    assert "saved without a card: YOLO: approvals.mode off" in caplog.text, caplog.text
 
 
 def test_a_job_the_user_asked_for_saves_after_review_with_one_undo_line(cron_store, monkeypatch):
