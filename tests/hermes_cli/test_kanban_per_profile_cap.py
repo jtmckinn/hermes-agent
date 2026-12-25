@@ -30,6 +30,11 @@ def _fake_spawn(*args, **kwargs):
     return 12345
 
 
+def _spawn_live(*args, **kwargs):
+    """A worker pid the crash sweep on a later tick will not reclaim."""
+    return os.getpid()
+
+
 
 
 def test_cap_2_balances_two_profiles(isolated_kanban_home_with_profiles):
@@ -165,3 +170,146 @@ def test_bad_override_is_ignored(isolated_kanban_home_with_profiles, monkeypatch
     from hermes_cli import kanban_db_dispatch as kbd
     _overrides(monkeypatch, {"alpha": bad, "beta": 2})
     assert kbd.per_profile_cap_overrides() == {"beta": 2}
+
+
+# --- t_02893014: cross-board lane-cap census must bind the board that TICKS ---
+#
+# 2026-12-25 incident (parent t_3dcfda95, @agentops reproduction): lane
+# ``hermes-worker`` cap=1 ran TWO live workers. Root/default board claimed its
+# card at 05:20:08; the sibling board ticked ~2 s later INSIDE THE SAME gateway
+# tick (the board loop is serial and claims are synchronous ``ready -> running``
+# writes) and claimed anyway. The census counted status='running' — which a
+# claim already sets — but the normal admission path dropped the ``board``
+# argument to ``_per_profile_admission_state``, so
+# ``_running_on_other_boards`` resolved "current" as the DEFAULT board:
+# a non-default board was blind to default-board claims and counted its own
+# running rows twice (local query + cross-board sweep). Fix = pass ``board``;
+# these tests pin every direction of that census.
+
+
+def test_second_board_respects_claim_just_made_on_default_board(
+    isolated_kanban_home_with_profiles, monkeypatch,
+):
+    """One gateway tick, two boards, one cap-1 profile: exactly ONE spawn.
+
+    This is the incident shape. The gateway loop dispatches default first, then
+    the sibling board; the sibling's census runs AFTER the default board's claim
+    is a committed ``running`` row, so it must see it and defer. Red before the
+    fix: the sibling census excluded the default board and spawned anyway.
+    """
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    _overrides(monkeypatch, {"alpha": 1})
+    kb.create_board(slug="default", name="Test")
+    kb.create_board(slug="second", name="Second")
+    with kbc.connect_closing(board="default") as conn:
+        a0 = kb.create_task(conn, title="a0", assignee="alpha")
+    with kbc.connect_closing(board="second") as conn:
+        b0 = kb.create_task(conn, title="b0", assignee="alpha")
+    # Leg 1: default board ticks first (host-fair order) and claims its card.
+    with kbc.connect_closing(board="default") as conn:
+        res1 = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, board="default")
+    assert [s[0] for s in res1.spawned] == [a0], res1.spawned
+    # Leg 2: the sibling board ticks in the same tick; alpha's only slot is
+    # already occupied by the committed claim on the default board.
+    with kbc.connect_closing(board="second") as conn:
+        res2 = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, board="second")
+    assert res2.spawned == [], res2.spawned
+    # The measured cross-board count must be 1 (the default board's claim),
+    # not 0 — the deferred row names the real occupancy it was deferred by.
+    assert res2.skipped_per_profile_capped == [(b0, "alpha", 1)], \
+        res2.skipped_per_profile_capped
+
+
+def test_second_board_tick_counts_default_board_holders(
+    isolated_kanban_home_with_profiles, monkeypatch,
+):
+    """``_running_on_other_boards`` must exclude the board that TICKS.
+
+    Unit twin of the incident: with a default-board holder and a second-board
+    tick, the holder must be counted and the ticking board must never be
+    counted against itself.
+    """
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    kb.create_board(slug="default", name="Test")
+    kb.create_board(slug="second", name="Second")
+    with kbc.connect_closing(board="default") as conn:
+        kb.create_task(conn, title="holder", assignee="alpha")
+        conn.execute("UPDATE tasks SET status = 'running'")
+        conn.commit()
+    with kbc.connect_closing(board="second") as conn:
+        kb.create_task(conn, title="mine", assignee="alpha")
+        conn.execute("UPDATE tasks SET status = 'running'")
+        conn.commit()
+    counts = kbd._running_on_other_boards({"alpha"}, "second")
+    assert counts.get("alpha", 0) == 1, counts  # default's holder, not second's own
+
+
+def test_second_board_does_not_double_count_its_own_running_workers(
+    isolated_kanban_home_with_profiles, monkeypatch,
+):
+    """Cap 2, one own-board runner, one ready card on the same board: spawn.
+
+    The mirror leg of the same dropped argument: without ``board``, the tick
+    counted its own running row twice (2 >= cap) and deferred a card that had
+    a free lane slot. Red before the fix.
+    """
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    _overrides(monkeypatch, {"alpha": 2})
+    kb.create_board(slug="default", name="Test")
+    kb.create_board(slug="second", name="Second")
+    with kbc.connect_closing(board="second") as conn:
+        kb.create_task(conn, title="running-mine", assignee="alpha")
+        # Real claim (lock + live pid), so the reclaim phase keeps it running
+        # and the census reads a genuine own-board holder.
+        res0 = kbd.dispatch_once(
+            conn, spawn_fn=_spawn_live, board="second", max_in_progress=10,
+        )
+        assert len(res0.spawned) == 1, res0.spawned
+        ready = kb.create_task(conn, title="ready-mine", assignee="alpha")
+    with kbc.connect_closing(board="second") as conn:
+        res = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, board="second")
+    assert [s[0] for s in res.spawned] == [ready], res.spawned
+
+
+def test_claimed_then_reclaimed_slot_frees_cross_board_lane(
+    isolated_kanban_home_with_profiles, monkeypatch,
+):
+    """A claim that comes back frees its cross-board slot for the sibling board.
+
+    Lifecycle guard for the new semantics (card MODEL NEEDED): claimed work
+    occupying the lane must not pin it after reclaim. Releasing the default
+    board's claim (what release_stale_claims / crash reclaim do) must let the
+    sibling board's card spawn on its next tick.
+    """
+    kb = isolated_kanban_home_with_profiles
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    _overrides(monkeypatch, {"alpha": 1})
+    kb.create_board(slug="default", name="Test")
+    kb.create_board(slug="second", name="Second")
+    with kbc.connect_closing(board="default") as conn:
+        a0 = kb.create_task(conn, title="a0", assignee="alpha")
+    with kbc.connect_closing(board="second") as conn:
+        b0 = kb.create_task(conn, title="b0", assignee="alpha")
+    with kbc.connect_closing(board="default") as conn:
+        res1 = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, board="default")
+    assert [s[0] for s in res1.spawned] == [a0]
+    with kbc.connect_closing(board="second") as conn:
+        res2 = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, board="second")
+    assert res2.spawned == [], res2.spawned
+    # Reclaim the default-board claim exactly the reclaim paths do.
+    with kbc.connect_closing(board="default") as conn:
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                "claim_expires = NULL WHERE id = ?", (a0,),
+            )
+    with kbc.connect_closing(board="second") as conn:
+        res3 = kbd.dispatch_once(conn, spawn_fn=_fake_spawn, board="second")
+    assert [s[0] for s in res3.spawned] == [b0], res3.spawned

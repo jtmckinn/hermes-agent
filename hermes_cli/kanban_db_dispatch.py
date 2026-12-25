@@ -3856,8 +3856,14 @@ def _dispatch_once_locked(
     # Resolved BEFORE the review reservation so the reservation can see which
     # review rows the lane loop would refuse this tick. Same helper the urgent
     # lane uses, so the cap cannot be enforced differently on the two paths.
+    # ``board`` is load-bearing (t_02893014): without it "other boards"
+    # resolves against the DEFAULT board, so a non-default tick was blind to
+    # default-board claims and double-counted its own running rows — the
+    # 2026-12-25 2/1 over-admission. The claim that occupies the lane slot is
+    # a synchronous ``ready -> running`` write, so the next board's census in
+    # the same serial tick sees it the moment the ``board`` argument is right.
     per_profile_cap, per_profile_running = _per_profile_admission_state(
-        conn, max_in_progress_per_profile,
+        conn, max_in_progress_per_profile, board,
     )
     # Review-lane reservation: the ready loop runs first and would otherwise
     # consume the ENTIRE shared budget, starving reviews under a sustained ready
