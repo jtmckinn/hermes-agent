@@ -24,7 +24,6 @@ class KanbanDeadline:
     cap_seconds: float
     budget_seconds: float  # the cap, or a smaller ``agent.run_budget_seconds``
     review: bool = False
-    goal_mode: bool = False
     parks: int = 0
     delivered: bool = False
 
@@ -38,18 +37,15 @@ class KanbanDeadline:
     def _exit_step(self) -> str:
         fix = ("If a required fix is already proven, call kanban_request_changes with the findings and what "
                "you did not check. Otherwise ") if self.review else ""
-        if self.goal_mode:
-            step = ('call kanban_block(kind="needs_input") asking the card\'s owner to resume it, split it or '
-                    "raise the cap (kanban_schedule is refused on goal cards).")
-        elif self.parks >= DEADLINE_PARK_LIMIT:
+        if self.parks >= DEADLINE_PARK_LIMIT:
             step = (f'call kanban_block(kind="needs_input") with the measured cause: {self.parks} runs in a row '
                     "already parked at this deadline, so another park is not allowed.")
         else:
             until = datetime.fromtimestamp(time.time() + _WAKE_AFTER_SECONDS).astimezone().isoformat(timespec="seconds")
             step = (f'call kanban_schedule(reason="PARTIAL: <the same summary>", until="{until}"); the card then '
                     f"resumes by itself{' as a review' if self.review else ''}. But if this run saved no result the "
-                    "next run can build on, or the next step needs a person, call kanban_block with the "
-                    "measured cause instead.")
+                    "next run can build on, or the next step needs a person, call "
+                    'kanban_block(kind="needs_input") with the measured cause instead.')
         return fix + step if fix else step[0].upper() + step[1:]
 
     def notice(self) -> str:
@@ -75,8 +71,7 @@ def deadline_from_context(context: Mapping[str, Any], run_budget_seconds: Any = 
     budget = run_budget_seconds if isinstance(run_budget_seconds, (int, float)) and run_budget_seconds > 0 else cap
     return KanbanDeadline(
         started_at=float(launch["started_at"]), cap_seconds=float(cap), budget_seconds=float(min(cap, budget)),
-        review=launch.get("phase") == "review", goal_mode=bool(context.get("goal_mode")),
-        parks=int(launch.get("parks") or 0))
+        review=launch.get("phase") == "review", parks=int(launch.get("parks") or 0))
 
 
 def deadline_of(agent: Any) -> Optional[KanbanDeadline]:

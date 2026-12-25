@@ -53,9 +53,9 @@ def test_each_card_is_told_the_exit_it_can_use():
     review = _notice(phase="review")
     assert "kanban_request_changes" in review and "resumes by itself as a review" in review
     goal = _notice(goal_mode=True)
-    assert 'kanban_block(kind="needs_input")' in goal and "kanban_schedule(" not in goal
-    spent = _notice(parks=2)
-    assert "2 runs in a row already parked" in spent and "kanban_schedule(" not in spent
+    assert 'kanban_schedule(reason="PARTIAL' in goal and 'kanban_block(kind="needs_input")' in goal
+    for spent in (_notice(parks=2), _notice(parks=2, goal_mode=True)):
+        assert "2 runs in a row already parked" in spent and "kanban_schedule(" not in spent
 
 
 def test_the_until_the_notice_suggests_is_one_the_board_accepts():

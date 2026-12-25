@@ -1050,14 +1050,18 @@ def _handle_schedule(args: dict, **kw) -> str:
     until = args.get("until")
     _check(until is None or isinstance(until, str), "until must be a string")
     with _board(args.get("board")) as (kb, conn):
-        # The goal loop treats ``scheduled`` as terminal like ``blocked``, so
-        # parking would bypass the completion judge (see kanban_block, #38696).
+        # A park ends the goal loop, so a goal card may only make the timed hand-over at its
+        # runtime cap: the card stays open, the next run is judged, and such parks are bounded.
         task = kb.get_task(conn, tid)
-        _check(not (task and task.goal_mode),
-               "goal_mode tasks cannot be scheduled: use kanban_block with kind "
-               f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
-               "blocker, or kanban_complete so the completion judge can evaluate it.")
         try:
+            if task and task.goal_mode:
+                from hermes_cli.kanban_db_deadline import is_soft_deadline_park
+                from hermes_cli.kanban_db_schedule import resolve_deadline
+                _check(resolve_deadline(reason, until) is not None and is_soft_deadline_park(conn, tid, reason),
+                       "goal_mode tasks can only be scheduled to hand over at the soft deadline of their "
+                       "runtime cap, with a reason starting PARTIAL and an until time. Otherwise use "
+                       f"kanban_block with kind in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine "
+                       "external blocker, or kanban_complete so the completion judge can evaluate it.")
             ok = kb.schedule_task(
                 conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), until=until)
         except ValueError as e:
