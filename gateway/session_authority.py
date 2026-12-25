@@ -1737,6 +1737,52 @@ class SessionAuthority:
         await asyncio.to_thread(release_admission_media, store, admission_id)
         return True
 
+    async def _retarget_stale_head_wake(self, ref, first):
+        """Retarget a twice-conflicted queued ``local_automation_v1`` head whose ``target`` transcript
+        the route has rotated away from (a reset fork is not a compression continuation, so the
+        stale-session resolver cannot map it: see ``_current_owner`` and lineage ``tip``). Cancelling
+        such a row is never a final state — nobody waits on it, nothing retries it, and the sender was
+        told not to resend (t_7259080e; pve 12-17 cancelled burst, admissions seq 2137-2150). This is
+        the same store verb the compression-exhaustion auto-reset uses
+        (``admissions.retarget_local_automation``, session_automation ``_reset_and_retarget_local``).
+        When the route names no live session the row still fails closed as cancelled (#55578) — the
+        fleet wake watchdog (queue-full-watch, A2A_WAKE_LOST class=terminal-cancelled) is that alert.
+        Returns whether the row moved; the caller then re-claims instead of refusing the head."""
+        if first is None or 'local_automation_v1' not in first['payload']:
+            return False
+        live = self.sessions.get(ref.session_id)
+        descriptor = first['payload']['local_automation_v1']
+        target = descriptor.get('target')
+        if live is None or not target:
+            return False
+        from gateway.session_detached import own_detached_key, route_entry
+        admitted = descriptor.get('route')
+        route = admitted if own_detached_key(admitted, ref.session_id) else live.route
+        if not route:
+            return False
+        entry = route_entry(self, route)
+        if entry is None or entry.suspended or entry.session_id == target:
+            return False
+        store = authority_persistence(self)
+
+        def retarget():
+            old_targets = store.lineage.lineage(target) or [target]
+            return store.admissions.retarget_local_automation(
+                epoch=self.epoch, session_id=ref.session_id, principal_id=first['principal_id'],
+                old_targets=old_targets, new_target=entry.session_id)
+
+        try:
+            moved = await tracked_write(self, retarget, runner=store.aio.call)
+        except (AuthorityRefusal, CorruptStoreError, StoreReplaced, *STORE_FAILURES):
+            return False
+        if moved:
+            import logging
+            logging.getLogger(__name__).info(
+                'Retargeted the queued wake %s of session %s at %s: the route rotated away from %s',
+                first['admission_id'], ref.session_id, entry.session_id, target)
+            self._publish_pending(ref)
+        return bool(moved)
+
     async def _claim_with_retry(self, ref, live):
         """The drain's next ``(row, first)``, waiting out transient storage and a classic turn on the
         route; None when the drain must exit (paused, held by a Stop, or stopping with committed rows
@@ -1773,6 +1819,13 @@ class SessionAuthority:
                             conflicted = head
                             continue
                         if head is not None:
+                            # A decision wake (cron/kanban/loop/completion notice) whose target the
+                            # route rotated away from is retargeted, not cancelled: its sender was
+                            # told not to resend and nobody waits on it (t_7259080e).
+                            if exc.reason == 'admission_conflict' and \
+                                    await self._retarget_stale_head_wake(ref, first):
+                                conflicted = None
+                                continue
                             refusing = head, exc.reason
                             refused = await self._refuse_head(ref, *refusing)
                             refusing = None
