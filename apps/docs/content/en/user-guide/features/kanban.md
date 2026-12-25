@@ -610,8 +610,9 @@ it) with the provider's own words in `last_failure_error`, instead of
 re-spawning into the same wall until `kanban.failure_limit` / `max_retries`
 is spent. Both lanes get the same booking: a reviewer worker that dies on a
 revoked key parks the card exactly like an implementer. `hermes kanban show`
-surfaces it as *Provider rejected this agent's credential or model — blocked
-after one attempt*; fix the assignee agent's provider (`hermes -p <profile>
+surfaces it as *Provider refused the model route (spent quota, credential or
+model) — blocked after one attempt*. A spent quota lands here only on a card that
+allows no fallback: give it another route or wait for the reset. Otherwise fix the assignee agent's provider (`hermes -p <profile>
 auth` / `setup`), then `hermes kanban unblock <id>`. The worker also writes its exit code as the
 last line of its own log (`[kanban-worker-exit] rc=<code>`), so a per-tick
 `hermes kanban dispatch` process — which never reaped the worker and cannot

@@ -469,6 +469,8 @@ def record_cron_finish(record: Any, delivery_outcome: Any = None) -> None:
     success = record.get("status") == "completed"
     if record.get("status") == "cancelled":  # an operator stop, not a failure
         outcome = "cancelled"
+    elif record.get("status") == "missed":  # never admitted: held for a later tick
+        outcome = "missed"
     elif gated or (not started and not success and delivery_outcome is None):
         outcome = "skipped"
     else:

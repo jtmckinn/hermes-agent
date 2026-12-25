@@ -40,7 +40,7 @@ _TERMINAL_STATES = ("completed", "failed", "unknown", "cancelled", "missed")
 _STATUS_CHECK = "('claimed','running','completed','failed','unknown','cancelled','missed')"
 # Outcomes the attempt's own firer booked: receipt recovery, the external-worker waiter and the
 # dead-owner sweep must treat these as final, never replay or re-book them.
-FIRER_FINISHED_STATES = frozenset({"completed", "failed", "cancelled"})
+FIRER_FINISHED_STATES = frozenset({"completed", "failed", "cancelled", "missed"})
 # Every write on this file waits out another writer this long before raising ``database is
 # locked``. The gateway and each restart-safe worker share the file, and a burst of synchronous
 # commits can hold the lock past ``open_db``'s 5 s default: the dispatch receipt then failed (the
@@ -354,15 +354,16 @@ def mark_execution_running(execution_id: str) -> Optional[dict[str, Any]]:
 
 def finish_execution(
     execution_id: str, *, success: bool, error: Optional[str] = None,
-    delivery_outcome: Optional[str] = None, cancelled: bool = False,
+    delivery_outcome: Optional[str] = None, cancelled: bool = False, missed: bool = False,
 ) -> Optional[dict[str, Any]]:
     """Write a terminal result once; terminal attempts cannot be rewritten.
 
     Only the owning process may finish its attempt; receipt recovery for a departed owner
-    settles through ``recover_receipted_execution``.
+    settles through ``recover_receipted_execution``. ``missed``: the gateway admitted nothing, so the
+    attempt never started and its occurrence went back on the schedule (``cron/admission_hold.py``).
     """
     now = _hermes_now().isoformat()
-    status = "cancelled" if cancelled else ("completed" if success else "failed")
+    status = "missed" if missed else "cancelled" if cancelled else ("completed" if success else "failed")
     detail = None if success else (str(error) if error else "unknown failure")
     if detail is not None:
         # executions.db is durable like jobs.json: scrub raw error text before it lands on disk.

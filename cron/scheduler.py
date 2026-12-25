@@ -3256,6 +3256,13 @@ def _run_one_job_body(
             _record_fire_ownership_lost(job, fire_owner, execution_id)
             return True
 
+        if job.get("_admission_held"):  # the owner refused it unstarted (cron/admission_hold.py)
+            from cron.admission_hold import park_held_fire
+            if park_held_fire(job, execution_id, extra_prompt=extra_prompt):
+                _teardown_deferred()
+                _consume_interrupted_flag(job["id"], execution_token)
+                return True
+
         success, error, agent_declared = _apply_agent_failure_marker(job, success, error, final_response)
 
         # Agent is still live through delivery; wrap ALL of save/compose/deliver in try/finally so a

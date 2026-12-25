@@ -82,6 +82,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     An early result returns with nothing admitted; ``prepared`` rides the journal record, outside
     params. ``booked``: the result a finished ledger identity already booked; such an identity is
     only observed (its existing admission) and never submitted again."""
+    from cron import admission_hold
     from gateway.session_cron import owner_for_home, operation
     from hermes_cli.gateway_client import connect_gateway
     from hermes_constants import get_hermes_home
@@ -137,6 +138,13 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 state = await call('recover', params)
                 if state['status'] == 'missing':
                     error = f'{error_type_name(exc)}: {exc}'
+                    held = admission_hold.refusal_reason(exc)
+                    if held and (record.get('prepared') or {}).get('prerun_script') is None:
+                        # Refused by a restarting owner: held, not a refusal to book. A pre-run script
+                        # already ran and may have consumed its trigger, so that fire still fails loudly.
+                        job[admission_hold.FLAG] = held
+                        await asyncio.to_thread(journal.unlink, missing_ok=True)
+                        return False, '', '', error
                     result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
                     record['refusal'] = result
                     record['job'] = dict(job)
@@ -216,6 +224,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         if attempted:
             raise CronExecutionUnknown(f'Cron execution unverified; reconcile {journal}: {exc}') from exc
         error = f'{error_type_name(exc)}: {exc}'
+        if (held := admission_hold.refusal_reason(exc)) is not None:
+            job[admission_hold.FLAG] = held  # never submitted: the firer parks it
         return False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error
 
 def _retire_deleted_job(state, params, journal):

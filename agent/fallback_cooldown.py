@@ -5,7 +5,7 @@ import math
 import time
 import hermes_time
 
-from agent.error_classifier import FailoverReason
+from agent.error_classifier import POLICY_REFUSAL_REASONS, FailoverReason
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +92,9 @@ def _arm_rate_limit_cooldown(
     if getattr(agent, "_fallback_activated", False) and not _on_primary_route(agent):
         return None
     from agent.primary_return import note_primary_left
-    note_primary_left(agent, known_reset=reason in _RATE_LIMIT_FAILOVER_REASONS and _provider_reset_delay(reset_at) is not None)
+    note_primary_left(
+        agent, known_reset=reason in _RATE_LIMIT_FAILOVER_REASONS and _provider_reset_delay(reset_at) is not None,
+        content_refused=reason in POLICY_REFUSAL_REASONS)
     if reason not in _RATE_LIMIT_FAILOVER_REASONS:
         return None
     backoff_count = getattr(agent, "_rate_limit_backoff_count", 0)

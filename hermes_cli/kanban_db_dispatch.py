@@ -1641,8 +1641,8 @@ def _classify_dead_worker_exit(
             )
         return _DeadWorker(
             kind, code,
-            f"pid {pid} exited on a terminal provider error (exit {code}): the provider rejected "
-            "this profile's credential or model — fix the configuration, then unblock.",
+            f"pid {pid} exited on a terminal provider error (exit {code}): the provider refused "
+            "the model route (spent quota, credential or model) — fix or change the route, then unblock.",
             "crashed",
             {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "terminal_provider": True},
             terminal_provider=True,

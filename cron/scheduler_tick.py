@@ -155,7 +155,15 @@ def _tick_admitted(
         except Exception as _wt_exc:
             _sched.logger.debug("Worktree maintenance dispatch failed: %s", _wt_exc)
 
-        due_jobs = _sched.get_due_jobs()
+        from cron import admission_hold
+        hold = admission_hold.tick_hold()
+        if hold is None:
+            admission_hold.note_tick_open()
+            due_jobs = _sched.get_due_jobs()
+        else:
+            held: list = []
+            due_jobs = _sched.get_due_jobs(held)
+            admission_hold.note_tick_held(hold, held)
         _sched._sweep_stale_inflight_for_tick(due_jobs)
         if headless:
             from cron.scheduler_gateway_gate import refuse_agent_jobs_without_gateway
