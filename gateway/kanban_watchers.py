@@ -87,6 +87,7 @@ class GatewayKanbanWatchersMixin:
             return
 
         from gateway.config import Platform as _Platform
+        from gateway.session_local_recovery import ensure_local_adapters
         try:
             from hermes_cli import kanban_db as _kb
         except Exception:
@@ -114,6 +115,7 @@ class GatewayKanbanWatchersMixin:
                     _gc_next_at = time.monotonic() + _GC_INTERVAL_SECONDS
                     _retention = _gc_retention_days()
 
+                ensure_local_adapters(self)  # on the loop, before the worker thread reads the maps
                 deliveries = await asyncio.to_thread(
                     _notifier_collect, self, _kb,
                     notifier_profile=notifier_profile, gc_due=_gc_due, gc_retention_days=_retention,
