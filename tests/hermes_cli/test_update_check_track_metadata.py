@@ -59,6 +59,12 @@ def checkout_env(tmp_path, monkeypatch):
     import hermes_constants
     from hermes_cli import github_api, source_check, source_releases
 
+    # The live-system guard resolves this process's own CLI launcher from the parent
+    # of the project root; on a developer/fleet host that parent is the real Hermes
+    # home and the guard refuses its manifest.json. The fixture owns its own repo.
+    import hermes_cli._startup_fast as _startup_fast
+    monkeypatch.setattr(_startup_fast, "project_root_str", lambda: str(tmp_path))
+
     fake_home = tmp_path / "userhome"
     root = fake_home / ".hermes"
     worker = root / "profiles" / "worker"
@@ -160,6 +166,30 @@ def checkout_env(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+def test_chosen_stable_on_fleet_branch_check_completes_at_head(checkout_env, monkeypatch):
+    """The vm108 fleet receipt state through the real check consumer (t_8b756f1b).
+
+    A CHOSEN stable pin (persisted record) on a fleet-merge checkout that CONTAINS the
+    release must report the checkout ahead and no update available: the update completes
+    at HEAD instead of failing the post-pull equality check or moving back to the release.
+    """
+    env = checkout_env
+    client = _rest_client(env.repo, env.root, env.worker, monkeypatch)
+
+    env.git("checkout", "-q", "-b", "fleet/main", env.release_sha)
+    env.git("commit", "--allow-empty", "-m", "fleet work")
+    env.git("merge", "--no-ff", "-m", "merge main into fleet", env.main_tip)
+    _write_yaml(env.root / "config.yaml", _install_config(env.repo, "stable"))
+
+    resp = client.get("/api/hermes/update/check?profile=worker&force=true")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["channel"] == "stable"
+    assert body["update_available"] is False
+    assert body["behind"] == 0
+    assert body["ahead_of_release"] is True
 
 
 def test_up_to_date_rest_check_exposes_root_track_across_channels_for_named_profile(checkout_env, monkeypatch):

@@ -87,11 +87,20 @@ def resolve_source_target(channel: str, git_cmd=None, cwd=None, *, repository=No
 
     ``forward_only`` (an unchosen default subscription) pins a checkout that already
     contains the release to its own HEAD, so the update is a no-op instead of a downgrade.
+
+    A CHOSEN channel keeps the same rule for a PROVEN containment: a checkout whose full
+    local history includes the selected release commit completes at its own HEAD. This is
+    the fleet-branch shape (receipt ``update_20261225_100008_*``): a persistent-channel
+    checkout rides integration merge commits that always contain the release and can never
+    equal it, so an equality-pinned target could only ever fail the post-pull completion
+    check (``head_moved``) or move the checkout backward to the release commit. A chosen
+    channel keeps consenting to a move whenever containment is NOT proven (behind, shallow
+    or otherwise unknown relation): only the proven-superset case completes at HEAD.
     """
     target = _resolve_source_target(channel, git_cmd, cwd, repository=repository)
-    if forward_only and target.commit and git_cmd is not None and cwd is not None:
+    if target.commit and git_cmd is not None and cwd is not None:
         found = _head_containing(git_cmd, cwd, target.commit, target.repository)
-        if found is not None and found[0] != target.commit:
+        if found is not None and found[0] != target.commit and (forward_only or found[1]):
             from dataclasses import replace
 
             return replace(target, commit=found[0], ahead=True, ahead_proven=found[1])
