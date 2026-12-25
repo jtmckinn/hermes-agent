@@ -117,6 +117,13 @@ def harness_ipc_request(env: dict, request: dict, timeout: float = 2.0) -> Optio
     return reply if isinstance(reply, dict) else None
 
 
+def _ask_daemon(env: dict, request: dict, timeout: float = 2.0) -> Optional[dict]:
+    """``harness_ipc_request`` narrowed to success replies: None when the daemon is silent or answers
+    with an error record. Callers that must SEE the error record use ``harness_ipc_request`` directly."""
+    reply = harness_ipc_request(env, request, timeout)
+    return None if reply is None or reply.get("error") else reply
+
+
 def harness_current_target(env: dict, timeout: float = 2.0) -> Optional[str]:
     """Read the owner's existing target without creating one. Unlike ``current_tab``,
     ``connection_status`` never opens a blank tab for an owner without a current page.
@@ -136,6 +143,13 @@ def harness_profile_dir_names(env: dict, tag: str, home_env: Optional[dict] = No
     getuid = getattr(os, "getuid", lambda: 0)
     short = hashlib.sha256(f"{getuid()}\0{base}\0{tag}".encode()).hexdigest()[:12]
     return frozenset({f"p-{hashlib.sha256(tag.encode()).hexdigest()[:12]}", f"hbh-{short}"})
+
+
+def harness_endpoint(env: dict, timeout: float = 2.0) -> Optional[str]:
+    """``host:port`` of the browser the live daemon was started for; None without a daemon or an endpoint."""
+    reply = _ask_daemon(env, {"meta": "ping"}, timeout)
+    endpoint = reply.get("endpoint") if reply else None
+    return endpoint if isinstance(endpoint, str) and endpoint else None
 
 
 def namespace_harness_dirs(env: dict, tag: str, home_env: Optional[dict] = None) -> None:
