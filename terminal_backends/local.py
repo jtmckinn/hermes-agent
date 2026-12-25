@@ -1751,7 +1751,7 @@ class LocalEnvironment(HostEnvShell):
                 if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
                     proc._hermes_owned_pgid = None
                     release_process_groups([owned_pgid])
-            raise RuntimeError("worker terminal fence registration rejected")
+            raise RuntimeError(worker_terminal_fence.registration_rejection_message())
         if stdin_data is not None:
             _pipe_stdin(proc, stdin_data)
         return proc

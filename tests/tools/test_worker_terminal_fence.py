@@ -1079,3 +1079,138 @@ def test_absent_pid_recycled_identity_still_gated():
              "systemd_unit": "", "scope_owned": False, "start_ticks": "999999999"}
     assert wtf._pid_alive(entry["pid"])
     assert wtf._terminate_entry(entry) == "survivor"
+
+
+# ---------------------------------------------------------------------------
+# Self-closed fence recognition (t_36f1cbc7): a worker that booked its OWN
+# terminal transition (complete/block/review) then kept working loses its
+# fence to `reap_terminal_workers` (reason `terminal_worker_reap`). This is
+# the dominant production shape (97/97 sampled reaps on the live board) and
+# the refusal must name it instead of reading as a broken tool.
+# ---------------------------------------------------------------------------
+
+def _pin_board_env(monkeypatch, db_path, task_id: str, run_id: int) -> None:
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_TASK", task_id)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+
+def _message_board_env(conn, monkeypatch, task_id: str, run_id: int) -> str:
+    from hermes_cli import kanban_db as kb
+    _pin_board_env(monkeypatch, kb.kanban_db_path(board="default"), task_id, run_id)
+    return task_id
+
+
+def _close_own_fence(fence_home, reason: str = "terminal_worker_reap"):
+    """Close THIS process's bound fence exactly like the terminal reap does."""
+    res = wtf.fence_lost_worker(os.getpid(), **_worker_identity(), reason=reason)
+    assert res.get("receipt") == "fenced", res
+
+
+def test_registration_rejection_message_unbound_is_generic(fence_home):
+    assert wtf.registration_rejection_message() == "worker terminal fence registration rejected"
+
+
+def test_registration_rejection_message_names_self_closed_run(conn, fence_home, monkeypatch):
+    """Complete-then-keep-working: the refusal says YOUR run ended the card and
+    points the remaining work at a new card instead of a phantom successor."""
+    from hermes_cli import kanban_db as kb
+    host = kb._claimer_id().split(":", 1)[0]
+    tid = _message_board_env(conn, monkeypatch, kb.create_task(conn, title="self-closed", assignee="w"), 0)
+    run = kb.claim_task(conn, tid, claimer=f"{host}:A")
+    assert run is not None
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run.current_run_id))
+    kb.complete_task(conn, tid, summary="done here")
+    _bind()
+    _close_own_fence(fence_home)
+    msg = wtf.registration_rejection_message()
+    assert msg.startswith("worker terminal fence registration rejected")
+    assert "terminal_worker_reap" in msg
+    assert "your own run completed; remaining work belongs on a new card" in msg.lower()
+    assert "kanban_create" in msg
+    assert "stale run" not in msg  # no successor exists; never claim one
+
+
+def test_registration_rejection_message_keeps_takeover_wording(conn, fence_home, monkeypatch):
+    """The t_96759dd4 successor case is unchanged: a newer run owns the card."""
+    from hermes_cli import kanban_db as kb
+    host = kb._claimer_id().split(":", 1)[0]
+    tid = _message_board_env(conn, monkeypatch, kb.create_task(conn, title="takeover", assignee="w"), 0)
+    first = kb.claim_task(conn, tid, claimer=f"{host}:A")
+    assert first is not None
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(first.current_run_id))
+    kb._end_run(conn, tid, outcome="reclaimed", status="ready")
+    conn.execute("UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL WHERE id=?", (tid,))
+    second = kb.claim_task(conn, tid, claimer=f"{host}:B")
+    assert second is not None
+    _bind()
+    _close_own_fence(fence_home)
+    msg = wtf.registration_rejection_message()
+    assert f"stale run {first.current_run_id}" in msg
+    assert f"under run {second.current_run_id}" in msg
+    assert "successor run finish the card" in msg
+    assert "your own run completed" not in msg
+
+
+def test_registration_rejection_message_run_still_current_is_not_self_closed(
+    conn, fence_home, monkeypatch,
+):
+    """Board still running under the pinned run: fence closed without the run
+    booking an end. Never claim the run completed."""
+    from hermes_cli import kanban_db as kb
+    host = kb._claimer_id().split(":", 1)[0]
+    tid = _message_board_env(conn, monkeypatch, kb.create_task(conn, title="still-running", assignee="w"), 0)
+    run = kb.claim_task(conn, tid, claimer=f"{host}:A")
+    assert run is not None
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run.current_run_id))
+    _bind()
+    _close_own_fence(fence_home, reason="managed_worker_lost")
+    msg = wtf.registration_rejection_message()
+    assert "your own run completed" not in msg
+    assert "This run is already closed" in msg
+
+
+def test_local_backend_rejection_carries_the_self_closed_explanation(
+    fence_home, isolated_home, tmp_path, monkeypatch,
+):
+    """The raise sites must emit the actionable diagnosis, not the bare string
+    the t_96759dd4 session misread as a broken tool (terminal/read_file/
+    write_file/patch all route through this foreground spawn)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from terminal_backends.local import LocalEnvironment
+    env = LocalEnvironment(cwd=str(tmp_path))
+    # A board of its own: `kanban_home` owns the fixture HOME and `isolated_home`
+    # already created `<tmp>/.hermes`, so pin an explicit db path instead.
+    board_db = tmp_path / "self-closed-board.db"
+    host = kb._claimer_id().split(":", 1)[0]
+    with kbc.connect(db_path=board_db) as conn:
+        tid = kb.create_task(conn, title="raise-site", assignee="w")
+        run = kb.claim_task(conn, tid, claimer=f"{host}:A")
+        assert run is not None
+        kb.complete_task(conn, tid, summary="done here")
+        _pin_board_env(monkeypatch, board_db, tid, run.current_run_id)
+        _bind()
+        _close_own_fence(fence_home)
+        try:
+            raised = {}
+            try:
+                env.execute("echo self-closed-should-not-run", timeout=30)
+            except RuntimeError as exc:
+                raised["msg"] = str(exc)
+            assert "msg" in raised, "a closed fence must still refuse terminal execution"
+            assert raised["msg"] == wtf.registration_rejection_message()
+            assert "your own run completed; remaining work belongs on a new card" in raised["msg"].lower()
+        finally:
+            env.cleanup()
+            wtf.release_worker_fence()
+
+
+def test_worker_contract_documents_post_completion_read_only_surface():
+    """The injected worker prompt must teach the contract BEFORE the spiral:
+    after a terminal transition the file/execution surface closes by design."""
+    from agent.prompt_builder import KANBAN_GUIDANCE
+    lowered = KANBAN_GUIDANCE.lower()
+    assert "your session is read-only" in lowered
+    assert "worker terminal fence registration rejected" in KANBAN_GUIDANCE
+    assert "new card" in lowered

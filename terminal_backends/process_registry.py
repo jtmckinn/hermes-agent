@@ -800,7 +800,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             if session.systemd_unit:
                 _stop_systemd_unit(session.systemd_unit)
             self._release_job_group(session)
-            raise RuntimeError("worker terminal fence registration rejected")
+            raise RuntimeError(worker_terminal_fence.registration_rejection_message())
         session._pty = pty_proc
         try:
             self._track_started(
@@ -886,7 +886,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         )
         if not registered:
             self._reap_untracked(session, proc)
-            raise RuntimeError("worker terminal fence registration rejected")
+            raise RuntimeError(worker_terminal_fence.registration_rejection_message())
         try:
             self._track_started(
                 session, self._log_reader_loop if log else self._reader_loop, f"proc-reader-{session.id}",

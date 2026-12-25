@@ -880,6 +880,15 @@ def fence_abandoned_worker_fences(*, reason: str = "gateway_boot_recovery") -> l
     return results
 
 
+#: Board-event kinds that mean the worker BOOKED its own run's end with a
+#: terminal transition (``kanban_complete`` / ``kanban_block`` /
+#: ``kanban_request_review`` / ...). A fence closed after one of these for the
+#: pinned run is the SELF-CLOSED case, not a takeover (t_36f1cbc7).
+SELF_CLOSING_EVENT_KINDS = frozenset(
+    {"completed", "blocked", "review_requested", "changes_requested", "scheduled", "archived"}
+)
+
+
 def registration_rejection_message() -> str:
     """Actionable refusal text for this process's own dead terminal fence.
 
@@ -890,6 +899,14 @@ def registration_rejection_message() -> str:
     this exact incarnation says who closed the fence and when, and the board row
     says who owns the card now. The diagnosis is strictly best-effort: the refusal
     itself must never depend on being able to explain it.
+
+    The dominant production shape is NOT the takeover: it is the worker that
+    completed (or blocked) its own card and then kept working in the same
+    session, where ``reap_terminal_workers`` closed the fence on the now-ended
+    run (``terminal_worker_reap``). That self-closed case must be named
+    explicitly — "your own run completed; remaining work belongs on a new
+    card" — or the session reads a designed teardown as a broken tool and
+    spirals (t_36f1cbc7, 97/97 sampled reaps were self-closed, never a takeover).
     """
     generic = "worker terminal fence registration rejected"
     if _state is None:
@@ -919,6 +936,7 @@ def registration_rejection_message() -> str:
         db_path = str(os.environ.get("HERMES_KANBAN_DB") or "")
         task_id = str(os.environ.get("HERMES_KANBAN_TASK") or "")
         run_id = str(os.environ.get("HERMES_KANBAN_RUN_ID") or "")
+        self_closed = False
         if task_id and run_id and db_path and os.path.isfile(db_path):
             import sqlite3
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.5)
@@ -927,22 +945,54 @@ def registration_rejection_message() -> str:
                     "SELECT status, current_run_id, assignee FROM tasks WHERE id = ?",
                     (task_id,),
                 ).fetchone()
+                own_end: Optional[str] = None
+                try:
+                    own_row = con.execute(
+                        "SELECT kind FROM task_events WHERE task_id = ? AND run_id = ? "
+                        "AND kind IN ({}) ORDER BY id DESC LIMIT 1".format(
+                            ",".join("?" * len(SELF_CLOSING_EVENT_KINDS))),
+                        (task_id, int(run_id), *sorted(SELF_CLOSING_EVENT_KINDS)),
+                    ).fetchone() if run_id.isdigit() else None
+                    own_end = own_row[0] if own_row else None
+                except (sqlite3.Error, ValueError):
+                    own_end = None
             finally:
                 con.close()
             if row:
                 status, current_run, assignee = row
                 if str(current_run) != run_id:
-                    details.append(
-                        f"task {task_id} is {status} under run {current_run}"
-                        f"{f' ({assignee})' if assignee else ''}"
-                        f", while this session is stale run {run_id}"
-                    )
+                    if current_run is None and own_end is not None:
+                        # The card left `running` on THIS run's own terminal
+                        # transition and no successor run has taken it: the
+                        # fence was closed under a run the worker itself ended.
+                        self_closed = True
+                        details.append(
+                            f"this session's own run {run_id} booked the terminal "
+                            f"transition '{own_end}' on task {task_id} (now "
+                            f"{status}); the dispatcher closed this run's terminal "
+                            f"fence afterwards, so terminal/file execution is "
+                            f"closed for the rest of this session"
+                        )
+                    else:
+                        details.append(
+                            f"task {task_id} is {status} under run {current_run}"
+                            f"{f' ({assignee})' if assignee else ''}"
+                            f", while this session is stale run {run_id}"
+                        )
                 else:
                     details.append(f"task {task_id} is {status} under run {current_run}")
     except Exception:  # health: allow BLE001 -- refusal context is optional, never a gate on the refusal
         pass
     if not details:
         return generic
+    if self_closed:
+        return (
+            generic + " — " + "; ".join(details)
+            + ". Your own run completed; remaining work belongs on a new card "
+            "(create it with kanban_create, parented to the completed task if "
+            "related). Do not retry terminal/read_file/write_file/patch on this "
+            "turn; kanban tools (e.g. kanban_comment) still work."
+        )
     return (
         generic + " — " + "; ".join(details)
         + ". This run is already closed: if you still hold the hand-off, use the kanban"
