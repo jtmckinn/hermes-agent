@@ -833,8 +833,9 @@ def bot_chat_message(job: dict, content: str, *, park_note: Optional[str] = None
     note = f" — {park_note}" if park_note else ""
     return (
         f'[Cronjob "{job_name}" output{occurrence}{note} — '
-        f"scheduled job, not the user. Review it, act on anything that needs action, and "
-        f"summarize for the chat.]\n\n{content}"
+        f"scheduled job, not the user. Review it and act on anything that needs action. "
+        f"Write a chat reply only when something needs action or changed; when nothing does, "
+        f"reply with exactly NO_REPLY (the gateway delivers it silently).]\n\n{content}"
     )
 
 
@@ -948,6 +949,21 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     try:
         source_home = get_hermes_home().resolve()
         home = (get_profile_dir(profile) if profile else source_home).resolve()
+        # Opt-in wake gate (t_7e89faf3): an exact-repeat of a previously ADMITTED line is a
+        # durable suppressed disposition, never a send. Anything the gate cannot fully see
+        # (no block, unreadable ledger, write failure, empty output) wakes — see
+        # cron/wake_gate.py. The ledger records only after settled admission, so a parked
+        # payload that never admitted can never be suppressed as a "repeat" on its redrive.
+        from cron.wake_gate import evaluate as _wake_gate_evaluate
+        _gate_wake, _gate_reason = _wake_gate_evaluate(job, content, home)
+        if not _gate_wake:
+            job.setdefault("_bot_chat_delivery_receipts", {})[
+                f"bot-chat:{profile_label}"] = {
+                "status": "wake_gate_suppressed", "reason": _gate_reason}
+            job["_notification_all_targets_suppressed"] = True
+            logger.info("Job '%s': wake-gate suppressed Bot Chat %s delivery (%s)",
+                        job_id, profile_label, _gate_reason)
+            return None
         from gateway.warning_notifications import warning_notifications_enabled
         from hermes_cli.config_effective import load_user_config_effective
         suppress_notification = for_failure and not warning_notifications_enabled(
@@ -1018,6 +1034,8 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         logger.info("Job '%s': Bot Chat %s receipt=%s status=%s",
                     job_id, profile_label, key, status)
         if status == "settled":
+            from cron.wake_gate import record as _wake_gate_record
+            _wake_gate_record(job, content, home)
             return None
         detail = ("completion unverified; do not resend" if status in ("queued", "claimed")
                   else receipt.get("error") or receipt.get("reason") or "not completed")
