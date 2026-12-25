@@ -1800,6 +1800,38 @@ def _oneshot_past_grace_error(run_at: Any) -> ValueError:
         f"{ONESHOT_GRACE_SECONDS}s in the past and cannot be scheduled.")
 
 
+# Sub-2-minute intervals are the amplification class: at that cadence one slow or
+# wedged run queues another wake behind itself before the first has landed, and
+# with no repeat budget the pile never retires. Slower forever intervals are
+# ordinary monitors (capacity watches, liveness beats) and stay allowed.
+FAST_FOREVER_INTERVAL_MINUTES = 1
+
+
+def _reject_fast_forever_interval(schedule: Any, repeat_times: Optional[int], *, what: str = "") -> None:
+    """Machine guard for the self-amplifying create class (t_2c3f46a3 leg a).
+
+    Measured defect (agentops, 368f3ce40154, t_60d9ceff closeout 2026-12-18): an
+    ``every 1m`` job created without ``repeat.times`` amplified a saturated Bot
+    Chat FIFO into a self-feeding wake storm — each delayed delivery queued
+    another occurrence, forever. A prose rule could be re-created by any lane;
+    the chokepoint both ``create_job`` and every edit path run through is where
+    the class gets refused. A finite ``repeat`` bounds the pile (the job then
+    retires like any other), so the escape hatch is explicit, not implicit.
+    """
+    if repeat_times is not None:
+        return
+    if not isinstance(schedule, dict) or schedule.get("kind") != "interval":
+        return
+    minutes = schedule.get("minutes")
+    if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes <= FAST_FOREVER_INTERVAL_MINUTES:
+        raise ValueError(
+            f"Refusing {what}every {minutes}m interval with no repeat budget: "
+            f"sub-2-minute forever jobs are the self-amplifying class — one slow run "
+            f"queues another wake behind it and nothing ever retires "
+            f"(t_60d9ceff / 368f3ce40154). Pass a finite repeat "
+            f"(e.g. repeat.times=N) or use every 2m or slower.")
+
+
 def _next_run_or_reject_past_oneshot(
     parsed_schedule: dict[str, Any], label: str, fallback_run_at: Any, what: str,
     timezone: Any = None,
@@ -1872,6 +1904,7 @@ def create_job(
     # (#66824/#64520/#7142/#71987/#95706). A one-shot runs once.
     repeat = normalize_repeat_value(repeat)
     repeat = 1 if parsed_schedule["kind"] == "once" and repeat is None else repeat
+    _reject_fast_forever_interval(parsed_schedule, repeat)
     deliver = deliver if deliver is not None else ("origin" if origin else "local")
     job_id = uuid.uuid4().hex[:12]
     now = _hermes_now().isoformat()
@@ -2179,6 +2212,15 @@ def merge_job_update(job: dict[str, Any], updates: dict[str, Any], *,
         # An explicit schedule/lifecycle rewrite supersedes any occurrence the dispatcher
         # left unclaimed — pause/resume/edit must not resurrect a slot from before the edit.
         updated.pop("pending_slot", None)
+    if {"schedule", "repeat"}.intersection(updates):
+        # The fast-forever class is refused on EDITS too, scoped to changed fields so a
+        # legacy record already in the class stays editable (pause, rename, retarget) until
+        # someone actually touches its schedule or repeat budget (t_2c3f46a3 leg a).
+        _reject_fast_forever_interval(
+            updated.get("schedule") or {},
+            (updated.get("repeat") or {}).get("times"),
+            what="update of ",
+        )
     _fill_missing_next_run(updated)
     if shown_next_run and updated.get("next_run_at") != shown_next_run and effective_job_state(updated) != "paused":
         updated["next_run_at"] = shown_next_run

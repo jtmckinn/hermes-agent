@@ -152,7 +152,7 @@ async def test_detail_still_recognises_legacy_runs_and_leaves_other_sessions_alo
 async def test_a_fire_that_failed_beside_a_unified_run_keeps_its_own_row(owner, clock, failed_fire_wrote_doc):
     """Output rows pair with sessions per execution: the next fire failing a minute later, before
     it created a session, is its own run, not swallowed by its neighbour's time window."""
-    job = jobs.create_job(prompt='report', schedule='every 1m', deliver='local')['id']
+    job = jobs.create_job(prompt='report', schedule='every 1m', repeat=1000, deliver='local')['id']  # finite: fast-forever guard t_2c3f46a3
     session_id, first, claim = await _start_fire(owner, job)
     _close_run(owner, session_id, claim)
     clock['seconds'] = 20
@@ -194,7 +194,7 @@ async def test_a_same_second_output_doc_is_not_pinned_on_the_earlier_execution(
         wall['at'] = start + timedelta(seconds=seconds)
         return wall['at'].timestamp()
 
-    job = jobs.create_job(prompt='report', schedule='every 1m', deliver='local')['id']
+    job = jobs.create_job(prompt='report', schedule='every 1m', repeat=1000, deliver='local')['id']  # finite: fast-forever guard t_2c3f46a3
     at(0)
     neighbour = executions.create_execution(job, source='test')['id']  # a script-only fire
     executions.mark_execution_running(neighbour)
