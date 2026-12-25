@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from dataclasses import field
 from agent.deadline import poll_until
-from hermes_cli.kanban_db_schedule import backfill_scheduled_deadlines
+from hermes_cli.kanban_db_schedule import rearm_unarmed_parks
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing
 from pathlib import Path
 from typing import Any
@@ -1169,7 +1169,7 @@ def _add_scheduled_until(conn: sqlite3.Connection, ddl: str) -> None:
     conn.execute("SAVEPOINT scheduled_until_add")
     try:
         if _add_column_if_missing(conn, "tasks", "scheduled_until", ddl) and _table_exists(conn, "task_events"):
-            backfill_scheduled_deadlines(conn)
+            rearm_unarmed_parks(conn)
     except Exception:
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute("ROLLBACK TO scheduled_until_add")

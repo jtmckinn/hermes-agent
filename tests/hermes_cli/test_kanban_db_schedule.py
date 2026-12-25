@@ -5,6 +5,7 @@ parks without any external unblock."""
 from __future__ import annotations
 
 import datetime
+import json
 import time
 from pathlib import Path
 
@@ -114,6 +115,77 @@ def test_parks_from_before_the_timer_are_armed_on_upgrade(kanban_home):
         kb.recompute_ready(conn)
         assert kb.get_task(conn, due).status == "ready"
         assert kb.get_task(conn, bare).status == "scheduled"
+
+
+def _forge_pre_patch_park(conn, tid, reason):
+    """Rewrite a park into the rollout-window shape: the ``scheduled_until``
+    column exists but the writer (still holding pre-patch code) left it NULL
+    while the ``scheduled`` event carries the marker in its reason."""
+    conn.execute("UPDATE tasks SET scheduled_until = NULL WHERE id = ?", (tid,))
+    row = conn.execute(
+        "SELECT id FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
+        "ORDER BY rowid DESC LIMIT 1", (tid,),
+    ).fetchone()
+    conn.execute("UPDATE task_events SET payload = ? WHERE id = ?",
+                 (json.dumps({"reason": reason}), row["id"]))
+
+
+def test_in_window_pre_patch_park_is_armed_and_woken_by_the_tick(kanban_home):
+    """A park written AFTER the column existed but by a process still running
+    pre-patch code (marker in the reason, column left NULL) was never armed:
+    the once-per-column-add backfill had already run. The dispatcher tick must
+    re-arm it from the marker and wake it on its deadline — the recovery that
+    had to be applied by hand to t_8a9a9d11 (missed by 1h40m)."""
+    with kbc.connect() as conn:
+        stale = kb.create_task(conn, title="stale", assignee="ops")
+        bare = kb.create_task(conn, title="bare", assignee="ops")
+        never = kb.create_task(conn, title="never", assignee="ops")
+        assert kb.schedule_task(conn, stale, reason=f"SCHEDULED_UNTIL={PAST} recheck")
+        assert kb.schedule_task(conn, bare, reason="waiting on vendor")
+        assert kb.schedule_task(conn, never, reason="event park")
+        _forge_pre_patch_park(conn, stale, f"SCHEDULED_UNTIL={PAST} recheck")
+        _forge_pre_patch_park(conn, bare, "waiting on vendor")
+        # A marker the parser cannot read stays an event-park by contract
+        # (the live board's ``SCHEDULED_UNTIL=never`` quarantine shape).
+        _forge_pre_patch_park(conn, never, "duplicate parked SCHEDULED_UNTIL=never")
+        res = kbd.dispatch_once(conn, dry_run=True)
+        assert res.promoted >= 1
+        task = kb.get_task(conn, stale)
+        assert (task.status, task.scheduled_until) == ("ready", None)
+        assert _woken_events(conn, stale)
+        # The 6 marker-less + unparseable event-parks stay parked, untouched.
+        assert kb.get_task(conn, bare).status == "scheduled"
+        assert kb.get_task(conn, never).status == "scheduled"
+        assert not _woken_events(conn, bare) and not _woken_events(conn, never)
+
+
+def test_rearm_takes_the_latest_park_not_an_older_marker(kanban_home):
+    """An event-park written after an older timed park must not be resurrected
+    by that older marker: re-arm reads only the newest ``scheduled`` event."""
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="reparked", assignee="ops")
+        assert kb.schedule_task(conn, t, reason=f"SCHEDULED_UNTIL={PAST}")
+        assert kb.unblock_task(conn, t)
+        assert kb.schedule_task(conn, t, reason="waiting on vendor")
+        _forge_pre_patch_park(conn, t, "waiting on vendor")
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, t).status == "scheduled"
+        assert kb.get_task(conn, t).scheduled_until is None
+
+
+def test_rearm_is_idempotent_and_arms_future_deadlines(kanban_home):
+    """Re-arm is safe to run every tick: arming once drops the row from the
+    pass, and a future marker is armed without waking early."""
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="future", assignee="ops")
+        assert kb.schedule_task(conn, t, reason=f"SCHEDULED_UNTIL={FUTURE}")
+        _forge_pre_patch_park(conn, t, f"SCHEDULED_UNTIL={FUTURE}")
+        assert kb.recompute_ready(conn) == 0
+        assert kb.get_task(conn, t).scheduled_until == int(
+            datetime.datetime.fromisoformat(FUTURE).timestamp())
+        # Second tick: the row already has a deadline; nothing re-fires.
+        assert kb.recompute_ready(conn) == 0
+        assert kb.get_task(conn, t).status == "scheduled"
 
 
 def test_future_deadline_stays_parked(kanban_home):
@@ -233,7 +305,7 @@ def test_upgrade_backfill_reads_the_latest_park_on_text_event_ids(kanban_home):
                 "INSERT INTO task_events (id, task_id, kind, payload, created_at) VALUES (?, ?, 'scheduled', ?, 0)",
                 (eid, t, f'{{"reason": "SCHEDULED_UNTIL={until}"}}'))
         conn.execute("ALTER TABLE tasks ADD COLUMN scheduled_until INTEGER")
-        kbs.backfill_scheduled_deadlines(conn)
+        kbs.rearm_unarmed_parks(conn)
         assert kb.get_task(conn, t).scheduled_until == int(
             datetime.datetime.fromisoformat(FUTURE).timestamp())
 
@@ -274,7 +346,7 @@ def test_interrupted_upgrade_backfill_retries_on_next_open(kanban_home, monkeypa
             raise RuntimeError("killed mid-upgrade")
 
         with monkeypatch.context() as m, pytest.raises(RuntimeError):
-            m.setattr(kbc, "backfill_scheduled_deadlines", _die)
+            m.setattr(kbc, "rearm_unarmed_parks", _die)
             kbc._migrate_add_optional_columns(conn)
         kbc._migrate_add_optional_columns(conn)
         assert kb.get_task(conn, t).scheduled_until == int(

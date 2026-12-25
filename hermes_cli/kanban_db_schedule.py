@@ -104,11 +104,19 @@ def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[in
     return deadline
 
 
-def backfill_scheduled_deadlines(conn: sqlite3.Connection) -> None:
-    """Arm the timer of parks made before ``scheduled_until`` existed, from the
-    marker in the reason of the event that parked them (the contract the
-    ``kanban_schedule`` tool has always told workers to write). Run once, when
-    the column is first added; unreadable markers stay event-parks."""
+def rearm_unarmed_parks(conn: sqlite3.Connection) -> None:
+    """Arm ``scheduled`` parks whose timer column is NULL but whose latest
+    ``scheduled`` event carries a readable marker in the reason (the contract
+    the ``kanban_schedule`` tool has always told workers to write).
+
+    Idempotent and cheap: only ``status='scheduled' AND scheduled_until IS NULL``
+    rows are read (the marker-less event-park population), an armed row drops
+    out of the SELECT, and unreadable markers stay event-parks. Runs twice by
+    design: once when the column is first added (the upgrade migration), and on
+    every dispatcher tick inside ``wake_due_scheduled`` — the once-only pass
+    misses parks written *after* the column existed by processes still holding
+    pre-patch code (the rollout-window shape: t_8a9a9d11 slept past its
+    deadline by 1h40m because nothing re-armed it)."""
     rows = conn.execute(
         # rowid, not id: a drifted legacy board still has TEXT event ids here
         # (rebuilt later in the migration), where MAX(id) ranks e-9 over e-10.
@@ -148,6 +156,9 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
     count. Runs inside the caller's write txn (``recompute_ready``)."""
     from hermes_cli import kanban_db as _kb
 
+    # Legacy parks a rollout window left un-armed (column NULL, marker in the
+    # latest event): arm them first so an already-due one wakes on THIS tick.
+    rearm_unarmed_parks(conn)
     rows = conn.execute(
         "SELECT id, scheduled_until FROM tasks WHERE status = 'scheduled' "
         "AND scheduled_until <= ?", (now,),
