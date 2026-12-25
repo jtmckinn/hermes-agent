@@ -484,6 +484,23 @@ def _preservable(entry: dict[str, Any]) -> bool:
     )
 
 
+def _preserved_record(entry: dict[str, Any], profile_home: str = "") -> dict[str, Any]:
+    """What a receipt keeps about a surviving job: enough to prove later that a live process is
+    still that job, and which jobs were asked to outlive the session. ``members`` is its process
+    tree now, so a child stays provable after the job's own process has exited."""
+    return {
+        **{key: entry.get(key) for key in (
+            "pid", "start_ticks", "boot_id", "clock_ticks_per_second", "pgid", "kind")},
+        "proc_id": entry.get("proc_id", ""),
+        "profile_home": str(profile_home or ""),  # whose process checkpoint names the command
+        "systemd_unit": entry.get("systemd_unit", ""),
+        "scope_owned": bool(entry.get("scope_owned")),
+        "persist_on_release": bool(entry.get("persist_on_release")),
+        "handed_off": bool(entry.get("handed_off")),
+        "members": _job_members(entry),
+    }
+
+
 def release_worker_fence() -> bool:
     """Write a durable clean-release receipt before removing active state."""
     global _state
@@ -509,7 +526,7 @@ def release_worker_fence() -> bool:
                 "worker_identity": identity,
                 "released_at": time.time(),
                 "preserved": [
-                    {"pid": entry.get("pid"), "kind": entry.get("kind"), "proc_id": entry.get("proc_id", "")}
+                    _preserved_record(entry, data.get("profile_home", ""))
                     for entry in data.get("entries", {}).values()
                 ],
             }
@@ -686,6 +703,83 @@ def _terminate_entry(entry: dict[str, Any]) -> str:
             time.sleep(0.1)
     scope_stopped = _stop_owned_scope(entry) if unit else True
     return "survivor" if any_alive() or not scope_stopped else "fenced"
+
+
+def _job_members(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """Exact identities of everything below ``job``: its process tree plus its kernel session.
+
+    Both are read only while the job's own process is provably the recorded one. Its pid is then
+    its session id too (every managed job is started as a session leader), so a child that was
+    reparented is still found; with the leader gone, that number proves nothing.
+    """
+    if not _identity_matches(job):
+        return []
+    leader = int(job["pid"])
+    found = {child["pid"]: child for child in _snapshot_descendants(leader) if child.get("start_ticks")}
+    try:
+        import psutil  # health: allow PLC0415 -- optional dependency, lazy to avoid startup cost
+
+        pids = psutil.pids()
+    except ImportError:
+        pids = []
+    for pid in pids:
+        if pid == leader or pid in found:
+            continue
+        try:
+            if os.getsid(pid) != leader:
+                continue
+        except OSError:
+            continue
+        identity = _identity(pid)
+        if identity is not None:
+            found[pid] = identity
+    # Still the same leader: the session number was this job's for the whole scan.
+    return list(found.values()) if _identity_matches(job) else []
+
+
+def _ignores_term(pid: int) -> bool:
+    try:
+        status = Path(f"/proc/{int(pid)}/status").read_text(encoding="utf-8", errors="replace")
+        mask = int(re.search(r"^SigIgn:\s*([0-9a-f]+)", status, re.MULTILINE).group(1), 16)
+    except (OSError, AttributeError, ValueError):
+        return False
+    return bool(mask >> (signal.SIGTERM - 1) & 1)
+
+
+def job_alive(job: dict[str, Any]) -> bool:
+    """Whether a preserved job, or a recorded member of it, is provably still running."""
+    return _identity_matches(job) or any(_identity_matches(m) for m in job.get("members") or [])
+
+
+def stop_preserved_job(job: dict[str, Any]) -> list[int]:
+    """TERM, then KILL, one preserved job and its children; returns the pids still running.
+
+    Only exact identities are signalled: the job, the members its receipt recorded, and what is
+    found below it while it is still alive. A recycled pid is somebody else's and is left alone.
+    """
+    unit = str(job.get("systemd_unit") or "")
+    targets: dict[int, dict[str, Any]] = {}
+
+    def refresh() -> list[dict[str, Any]]:
+        for identity in [job, *(job.get("members") or []), *_job_members(job)]:
+            if _identity_matches(identity) and int(identity["pid"]) != os.getpid():
+                targets[int(identity["pid"])] = identity
+        return [identity for identity in targets.values() if _identity_matches(identity)]
+
+    for sig, grace in ((signal.SIGTERM, _TERM_GRACE_SECONDS), (signal.SIGKILL, _KILL_GRACE_SECONDS)):
+        # Parents first, and one that ignores TERM (the interactive shell every job runs in) is
+        # killed at once: left alive, it would go on to the next command of its script when the
+        # current one is terminated.
+        for identity in refresh():
+            _signal_exact(identity, signal.SIGKILL if _ignores_term(identity["pid"]) else sig)
+        deadline = time.monotonic() + grace
+        while (left := refresh()) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if not left:
+            break
+    if unit:
+        _stop_owned_scope(job)
+    return sorted(int(identity["pid"]) for identity in refresh())
 
 
 def _audit(summary: dict[str, Any]) -> None:
@@ -1021,10 +1115,7 @@ def fence_lost_worker(
                 summary["survivors"].append({"pid": None, "reason": "malformed entry"})
                 continue
             if _preservable(entry):
-                summary["preserved"].append({
-                    "pid": entry.get("pid"), "kind": entry.get("kind"),
-                    "proc_id": entry.get("proc_id", ""),
-                })
+                summary["preserved"].append(_preserved_record(entry, data.get("profile_home", "")))
                 continue
             outcome = _terminate_entry(entry)
             if outcome == "fenced":
@@ -1033,7 +1124,8 @@ def fence_lost_worker(
                 })
             else:
                 summary["survivors"].append({
-                    "pid": entry.get("pid"), "reason": "identity or scope death unproven",
+                    **{k: entry.get(k) for k in ("pid", "start_ticks", "boot_id", "clock_ticks_per_second")},
+                    "reason": "identity or scope death unproven",
                 })
                 remaining[key] = entry
 
