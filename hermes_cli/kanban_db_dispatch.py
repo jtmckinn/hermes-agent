@@ -2568,6 +2568,26 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
     Boards are matched by resolved DB path, so ``HERMES_KANBAN_DB`` (pins every
     board to one file) yields 0. Fails open per board.
     """
+    total = 0
+    for other in _iter_other_board_conns(board):
+        try:
+            total += count_running_tasks(other)
+        except Exception:
+            continue
+        finally:
+            with contextlib.suppress(Exception):
+                other.close()
+    return total
+
+
+def _iter_other_board_conns(board: Optional[str] = None):
+    """Yield one open connection per live board EXCEPT ``board`` (caller closes each).
+
+    The shared enumeration behind every cross-board host measurement: matched by
+    resolved DB path so ``HERMES_KANBAN_DB`` (pins every board to one file)
+    yields nothing, and fails open per board so one damaged store cannot blank
+    the host census.
+    """
     try:
         current_path = str(_kb.kanban_db_path(board=board).expanduser().resolve())
     except Exception:
@@ -2575,8 +2595,7 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
     try:
         boards = _kb.list_boards(include_archived=False)
     except Exception:
-        return 0
-    total = 0
+        return
     for meta in boards:
         slug = meta.get("slug") or _kb.DEFAULT_BOARD
         try:
@@ -2586,15 +2605,37 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
                 continue
             if not path.exists():
                 continue
-            other = _kbc.connect(board=slug)
-            try:
-                total += count_running_tasks(other)
-            finally:
-                with contextlib.suppress(Exception):
-                    other.close()
+            yield _kbc.connect(board=slug)
         except Exception:
             continue
-    return total
+
+
+def ready_queue_backlog_cross_boards(
+    conn: sqlite3.Connection, board: Optional[str] = None,
+) -> tuple[Optional[int], Optional[int]]:
+    """``(ready_depth, oldest_ready_age_seconds)`` summed across every board.
+
+    A ``host`` or ``lane`` hold bounds work across ALL boards (their running
+    census is summed the same way), so the queue such a hold blocks is also
+    cross-board. Board-scoped depth alone printed "0 ready waiting" on 699
+    consecutive capacity lines while 10+ cards waited on another board
+    (t_2c3f46a3 leg e, 2026-12-18) — the cap and the queue it held were read
+    from different stores, and a reader could not tell a frozen slot from an
+    idle board. Fails open per foreign board, exactly like the running census.
+    """
+    depth, oldest = _ready_queue_backlog(conn)
+    for other in _iter_other_board_conns(board):
+        try:
+            other_depth, other_oldest = _ready_queue_backlog(other)
+        except Exception:
+            continue
+        finally:
+            with contextlib.suppress(Exception):
+                other.close()
+        depth += other_depth
+        if other_oldest is not None:
+            oldest = other_oldest if oldest is None else min(oldest, other_oldest)
+    return depth, oldest
 
 
 def _slot_liveness(
@@ -3627,7 +3668,7 @@ def _tick_spawn_budget(
     if max_in_progress is not None:
         total_running = running_count + count_running_tasks_other_boards(board)
         if total_running >= max_in_progress:
-            depth, oldest = _ready_queue_backlog(conn)
+            depth, oldest = ready_queue_backlog_cross_boards(conn, board)
             result.capacity_hold = CapacityHold(
                 scope="host", running=total_running, cap=int(max_in_progress),
                 holders=running_slot_holders(conn, board),
@@ -3857,7 +3898,9 @@ def _dispatch_once_locked(
         # counter. Name those lanes' own holders, so "at capacity" stays a
         # measurement here too and a dead lane holder is still visible.
         capped_lanes = {lane for (_tid, lane, _n) in result.skipped_per_profile_capped}
-        depth, oldest = _ready_queue_backlog(conn)
+        # The lane cap counts running workers across every board, so the queue it
+        # blocks is cross-board too (t_2c3f46a3 leg e).
+        depth, oldest = ready_queue_backlog_cross_boards(conn, board)
         result.capacity_hold = CapacityHold(
             scope="lane",
             running=max(int(n) for (_tid, _lane, n) in result.skipped_per_profile_capped),

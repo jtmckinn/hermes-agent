@@ -485,3 +485,39 @@ def test_a_wedged_tick_under_the_cap_still_gets_the_profile_health_advice(
     assert stuck, stuck
     assert "Check profile health (venv, PATH, credentials)" in stuck[0], stuck[0]
     assert not [r for r in caplog.records if "dispatcher at capacity" in r.getMessage()]
+
+
+def test_a_cross_board_cap_reports_the_queue_waiting_on_another_board(kanban_home):
+    """A ``host``/``lane`` cap binds every board, so the queue it blocks is
+    cross-board too — but the hold line counted only its OWN store: 699
+    consecutive capacity lines read ``0 ready waiting`` while 10+ cards waited
+    on the default board (t_2c3f46a3 leg e, 2026-12-18). A tick holding on a
+    board whose own queue is empty must still print the depth and age of the
+    work the cap is actually blocking.
+    """
+    kb.create_board("idle-holder")
+    conn = kbc.connect(board="idle-holder")
+    try:
+        # Two live claims on the idle board pin the host cap of 2.
+        a = kb.create_task(conn, title="holder-a", assignee="alice")
+        b = kb.create_task(conn, title="holder-b", assignee="bob")
+        first = kbd.dispatch_once(conn, board="idle-holder",
+                                  spawn_fn=_spawn_returning(os.getpid()), max_in_progress=2)
+        assert len(first.spawned) == 2, first.spawned
+        # The waiting work sits on a DIFFERENT board; this board's queue is empty.
+        dconn = kbc.connect()
+        waiting = kb.create_task(dconn, title="waiting-elsewhere", assignee="carol")
+        dconn.close()
+        res = kbd.dispatch_once(conn, board="idle-holder",
+                                spawn_fn=_never_spawned(), max_in_progress=2)
+        assert res.spawned == []
+        hold = res.capacity_hold
+        assert hold is not None and hold.scope == "host", hold
+        assert hold.ready_depth == 1, (
+            hold.ready_depth, "the host hold must count the cross-board queue")
+        assert hold.ready_oldest_age_s is not None
+        benign, line = kbd.capacity_verdict([res])
+        assert "1 ready waiting (oldest " in line, line
+        assert a in line and b in line, line
+    finally:
+        conn.close()
