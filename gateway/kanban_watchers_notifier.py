@@ -483,13 +483,19 @@ def _fmt_gave_up(ev, n) -> tuple:
     return t("gateway.kanban.ping.gave_up", head=n.head, count=count, last=last, task_id=n.task_id), None, None
 
 
+def stop_is_final(ev: Any, events: list) -> bool:
+    """Whether a stopped attempt (``crashed``/``timed_out``) is final: the card is now blocked.
+    The event carries the answer (``will_retry``); one written before it did is read with the
+    ``gave_up`` that followed it, when both are in this batch. This is THE stopped-attempt rule —
+    every surface that words a stop (gateway ping/wake, tui poller) reads this, never a copy."""
+    return (ev.payload or {}).get("will_retry") is False or any(
+        other.kind == "gave_up" and other.id > ev.id for other in events)
+
+
 def _retry_key(ev: Any, events: list) -> str:
     """Catalog key for a stopped attempt: ``<kind>`` promises a retry, ``<kind>_final`` says the
-    card is blocked. The event carries the answer (``will_retry``); one written before it did is
-    read with the ``gave_up`` that followed it, when both are in this batch."""
-    final = (ev.payload or {}).get("will_retry") is False or any(
-        other.kind == "gave_up" and other.id > ev.id for other in events)
-    return f"{ev.kind}_final" if final else ev.kind
+    card is blocked (see ``stop_is_final``)."""
+    return f"{ev.kind}_final" if stop_is_final(ev, events) else ev.kind
 
 
 def _fmt_timed_out(ev, n) -> tuple:
