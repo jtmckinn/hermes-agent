@@ -526,10 +526,36 @@ def _result(authority, record):
             # Its admission aged out after the chat was deleted: the receipt's own answer stands.
             from bots.failure_reasons import UNKNOWN
             error, reason = record.get('error') or 'Bot Chat delivery failed', record.get('reason') or UNKNOWN
-    return {k: v for k, v in dict(status=status, delivery_id=record['delivery_id'],
+    return _stamp_transitions({k: v for k, v in dict(status=status, delivery_id=record['delivery_id'],
         profile_home=record['profile_home'], session_id=record['session_id'],
         admission_id=record['admission_id'], message=record['message'], reply=reply,
-        retry_admission_id=retry_id, error=error, reason=reason).items() if v is not None}
+        retry_admission_id=retry_id, error=error, reason=reason).items() if v is not None}, record)
+
+
+# Claim and settle stamps (t_2c3f46a3 leg b): receipts said ``ok: true`` while the
+# consumer state was still ``queued``, so a late-but-landing delivery and a lost one
+# looked identical on the instrument. ``created_at`` already dates the enqueue; the
+# two transition times make FIFO-late versus lost deterministic to read:
+# claimed + no settle = the worker died mid-run; claimed late = plain queueing;
+# settled without claimed = refused before any worker took it. Stamped once at the
+# first projection that observes the transition and never moved — the receipt file
+# is re-projected many times, but these are facts about the delivery, not about the
+# reader's clock. They are first-observation times: the admission row itself carries
+# no timestamps (``session_admissions`` has none), so this is the earliest moment
+# any process can prove, and it is monotone with the real transition.
+_CLAIMED_OBSERVED = frozenset({'claimed', 'ambiguous', 'settled', 'failed', 'cancelled'})
+_SETTLED_FINAL = frozenset({'settled', 'failed', 'cancelled'})
+
+
+def _stamp_transitions(result, record):
+    """*result* carrying ``claimed_at`` / ``settled_at`` the first time the derived
+    status passes each transition; existing stamps are never rewritten."""
+    status = result.get('status')
+    if status in _CLAIMED_OBSERVED and record.get('claimed_at') is None:
+        result['claimed_at'] = time.time()
+    if status in _SETTLED_FINAL and record.get('settled_at') is None:
+        result['settled_at'] = time.time()
+    return result
 
 
 def _failure(authority, admission_id):
