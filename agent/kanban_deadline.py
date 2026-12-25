@@ -38,8 +38,9 @@ class KanbanDeadline:
         fix = ("If a required fix is already proven, call kanban_request_changes with the findings and what "
                "you did not check. Otherwise ") if self.review else ""
         if self.parks >= DEADLINE_PARK_LIMIT:
-            step = (f'call kanban_block(kind="needs_input") with the measured cause: {self.parks} runs in a row '
-                    "already parked at this deadline, so another park is not allowed.")
+            step = (f'call kanban_block(kind="needs_input") with a reason starting "PARTIAL:" — what is '
+                    f"done (with paths), what was not checked, and the exact next step: {self.parks} runs in "
+                    "a row already parked at this deadline, so another park is not allowed.")
         else:
             until = datetime.fromtimestamp(time.time() + _WAKE_AFTER_SECONDS).astimezone().isoformat(timespec="seconds")
             step = (f'call kanban_schedule(reason="PARTIAL: <the same summary>", until="{until}"); the card then '

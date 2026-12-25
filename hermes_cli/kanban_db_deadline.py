@@ -95,6 +95,21 @@ def is_partial_block(conn: sqlite3.Connection, task_id: str, reason: Optional[st
     return says_partial(reason) and is_soft_deadline_park(conn, task_id, reason)
 
 
+def is_deadline_handover_block(conn: sqlite3.Connection, task_id: str, reason: Optional[str]) -> bool:
+    """True when the running, capped attempt blocks as a deadline hand-over: it carries the
+    PARTIAL label, or the park limit is already exhausted at this deadline.
+
+    The second arm is structural, not a wording test. Once ``DEADLINE_PARK_LIMIT`` soft-deadline
+    parks in a row have run, the deadline notice tells the worker to block instead of park, so a
+    needs_input block past the soft deadline is that instructed hand-over whichever words the
+    worker chose (t_af3915d6 run 3 wrote "Soft-deadline handover: ..." — no PARTIAL prefix —
+    and would otherwise re-arm the triage counter by the notice's own instruction). An unlabelled
+    late block with no park streak is still a real blocker and keeps counting."""
+    if not is_soft_deadline_park(conn, task_id, reason):
+        return False
+    return says_partial(reason) or park_streak(conn, task_id) >= DEADLINE_PARK_LIMIT
+
+
 def is_soft_deadline_park(conn: sqlite3.Connection, task_id: str, reason: Optional[str]) -> bool:
     """True when the running, capped attempt is handing over because of its cap: it is past the
     soft deadline, or its reason says PARTIAL. A park that waits for something else is neither."""

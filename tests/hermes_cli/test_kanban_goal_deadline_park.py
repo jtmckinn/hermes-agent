@@ -97,6 +97,50 @@ def test_partial_blocks_in_a_row_never_reach_triage(conn, tool):  # noqa: F811
         assert kb.unblock_task(conn, tid)
 
 
+def test_the_forced_block_after_the_park_limit_is_a_hand_over_whatever_its_words(conn, tool):  # noqa: F811
+    # t_af3915d6 run 3: the notice sent the worker to kanban_block and it wrote
+    # "Soft-deadline handover: ..." without the PARTIAL prefix. The notice's own instructed
+    # block must not arm the triage counter, and it must be marked on the event.
+    tid = _card(conn, goal_mode=True)
+    for cycle in (1, 2):
+        for n in (1, 2):
+            out, _ = tool(kt._handle_schedule, tid, reason=f"PARTIAL: cycle {cycle} park {n}", until=_past())
+            assert out.get("ok") is True, out
+            kb.recompute_ready(conn)
+        out, _ = tool(kt._handle_block, tid, reason="Soft-deadline handover: 33 of 60 lines done",
+                      kind="needs_input")
+        assert out.get("ok") is True, out
+        ev = _payload(conn, tid, "blocked")
+        assert _status(conn, tid) == "blocked", ev
+        assert ev["deadline_handover"] is True and ev["recurrences"] == 0, ev
+        assert kb.get_task(conn, tid).block_recurrences == 0
+        assert kb.unblock_task(conn, tid)
+
+
+def test_a_forced_block_after_the_park_limit_still_completes_the_third_arrival_path(conn, tool):  # noqa: F811
+    # Same shape as the live proof: two parks self-wake, the third arrival blocks. Then the
+    # worker's park attempt at the exhausted limit converts to the marked block as well.
+    tid = _card(conn, goal_mode=True)
+    for n in (1, 2):
+        assert tool(kt._handle_schedule, tid, reason=f"PARTIAL: {n} of 9", until=_past())[0].get("ok") is True
+        kb.recompute_ready(conn)
+        assert _status(conn, tid) == "ready"
+    out, _ = tool(kt._handle_schedule, tid, reason="PARTIAL: 3 of 9", until=_past())
+    assert out.get("ok") is True and _status(conn, tid) == "blocked"
+    assert _payload(conn, tid, "blocked")["deadline_handover"] is True
+    assert "block_loop_detected" not in [r["kind"] for r in conn.execute(
+        "SELECT kind FROM task_events WHERE task_id = ?", (tid,)).fetchall()]
+
+
+def test_an_unlabelled_late_block_without_a_park_streak_is_still_counted(conn, tool):  # noqa: F811
+    # Negative control: the exemption is the notice's forced-block case, not "any late block".
+    tid = _card(conn, goal_mode=True)
+    assert _block(tool, conn, tid, "Registry access denied", age=WARNED) == "blocked"
+    assert _payload(conn, tid, "blocked").get("deadline_handover") is None
+    assert kb.unblock_task(conn, tid)
+    assert _block(tool, conn, tid, "Registry access denied", age=WARNED) == "triage"
+
+
 @pytest.mark.parametrize("age", [5, WARNED])
 def test_a_real_unblock_loop_still_goes_to_triage(conn, tool, age):  # noqa: F811
     tid = _card(conn, goal_mode=True)
@@ -145,3 +189,13 @@ def test_a_hand_over_stops_the_goal_loop_and_leaves_the_card_open(conn, tool, mo
         task_status_fn=lambda: kb.goal_run_status(conn, tid, run_id), block_fn=blocks.append)
     assert (result["outcome"], judged, turns, blocks) == ("stopped", [], [], [])
     assert _status(conn, tid) == "scheduled"
+
+
+def test_the_forced_block_notice_asks_for_the_partial_label():
+    # The worker follows this sentence verbatim; it must produce the label the kernel exempts on
+    # even without the structural park-streak arm (agent.kanban_deadline, parks >= limit).
+    from hermes_cli.kanban_constants import DEADLINE_PARK_LIMIT
+    from agent.kanban_deadline import KanbanDeadline
+    text = KanbanDeadline(started_at=0.0, cap_seconds=300, budget_seconds=300,
+                          parks=DEADLINE_PARK_LIMIT).notice()
+    assert 'starting "PARTIAL:"' in text and "another park is not allowed" in text

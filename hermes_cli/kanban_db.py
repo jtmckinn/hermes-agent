@@ -3676,9 +3676,10 @@ def block_task(
     runs stay exactly as the breaker left them. A typed block, a card with a
     live run, or a kind-less call on a blocked card are still refused.
 
-    A capped worker's own PARTIAL block, or ``deadline_handover=True`` (the park
-    limit), does not count toward the loop breaker: the cap was too small for the
-    work, nobody was asked the same question twice.
+    A capped worker's own deadline hand-over block (PARTIAL-labelled, or the forced block the
+    deadline notice asks for once the park limit is exhausted), or ``deadline_handover=True``
+    (the park-limit conversion inside ``schedule_task``), does not count toward the loop breaker:
+    the cap was too small for the work, nobody was asked the same question twice.
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
@@ -3721,8 +3722,8 @@ def block_task(
             kind = "needs_input"
             rekind_reason = "no_open_parent"
         if kind == "needs_input" and expected_run_id is not None and not deadline_handover:
-            from hermes_cli.kanban_db_deadline import is_partial_block
-            deadline_handover = is_partial_block(conn, task_id, reason)
+            from hermes_cli.kanban_db_deadline import is_deadline_handover_block
+            deadline_handover = is_deadline_handover_block(conn, task_id, reason)
         new_status, event_kind, set_sql, params, payload = _route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
