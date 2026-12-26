@@ -21,7 +21,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-NON_RUNTIME_PREFIXES = ("tests/", "docs/", "apps/", "website/", "locales/", "scripts/", ".github/")
+NON_RUNTIME_PREFIXES = ("tests/", "docs/", "apps/", "website/", "locales/", "scripts/",
+                        ".github/", "fleet/")
 
 
 def sh(*args, cwd=None):
