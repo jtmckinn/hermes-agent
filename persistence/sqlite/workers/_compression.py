@@ -28,28 +28,36 @@ from ._context import worker_context
 # --- closed payload checks ------------------------------------------------------------------------
 
 
-def _require(valid, refusal='invalid_params'):
+def _require(valid, refusal='invalid_params', field=None, detail=None):
     if not valid:
-        raise AuthorityRefusal(refusal)
+        raise AuthorityRefusal(refusal, field=field, detail=detail)
 
 
 def _fields(payload, required, optional=()):
-    _require(isinstance(payload, dict) and set(required) <= set(payload) <= {*required, *optional})
+    """Closed-payload guard: every key is declared, no key is missing. A refusal names the key that
+    fired — an un-named ``invalid_params`` cannot be told apart from the family's other checks."""
+    if not isinstance(payload, dict):
+        raise AuthorityRefusal('invalid_params', field='payload', detail='must be an object')
+    unknown, missing = sorted(set(payload) - set(required) - set(optional)), sorted(set(required) - set(payload))
+    if unknown or missing:
+        raise AuthorityRefusal('invalid_params', field=f'payload.{unknown[0]}' if len(unknown) == 1 else 'payload',
+                               detail=f'unexpected={unknown} missing={missing}')
 
 
-def _number(value):
-    _require(type(value) in (int, float) and math.isfinite(value))
+def _number(value, field='value'):
+    _require(type(value) in (int, float) and math.isfinite(value), field=field,
+             detail='must be a finite number')
     return value
 
 
-def _ttl(value):
-    _require(0.1 <= _number(value) <= 3600)
+def _ttl(value, field='ttl_seconds'):
+    _require(0.1 <= _number(value, field) <= 3600, field=field, detail='must be within 0.1..3600 seconds')
     return value
 
 
-def _optional(value, check):
+def _optional(value, check, field=None):
     """``value``, which is None or passes ``check``."""
-    _require(value is None or check(value))
+    _require(value is None or check(value), field=field, detail='must be null or a valid value')
     return value
 
 
@@ -74,12 +82,17 @@ _is_uid_list = partial(_is_list_of, lambda item: isinstance(item, str) and bool(
 
 
 def _handoff_messages(conn, sid, messages):
-    _require(isinstance(messages, list))
-    for msg in messages:
-        _require(isinstance(msg, dict) and set(msg) <= HANDOFF_MESSAGE_FIELDS
-                 and msg.get('role') in ('user', 'assistant', 'system', 'tool'))
+    _require(isinstance(messages, list), field='messages', detail='must be a list')
+    for n, msg in enumerate(messages):
+        _require(isinstance(msg, dict), field=f'messages[{n}]', detail='must be an object')
+        unknown = sorted(set(msg) - HANDOFF_MESSAGE_FIELDS)
+        _require(not unknown, field=f'messages[{n}].{unknown[0]}' if unknown else f'messages[{n}]',
+                 detail=f'unknown message field{"s" if len(unknown) > 1 else ""} {unknown}')
+        _require(msg.get('role') in ('user', 'assistant', 'system', 'tool'), field=f'messages[{n}].role',
+                 detail=f'unsupported role {msg.get("role")!r}')
         _require('_row_id' not in msg or conn.execute('SELECT 1 FROM messages WHERE session_id=? AND id=?',
-                                                      (sid, msg['_row_id'])).fetchone(), 'permission_denied')
+                                                      (sid, msg['_row_id'])).fetchone(), 'permission_denied',
+                 field=f'messages[{n}]._row_id', detail='names a row outside this transcript')
 
 
 # --- lease, cooldown and counters -----------------------------------------------------------------
@@ -107,8 +120,9 @@ def worker_compression_lock(holder, conn, sid, payload, *, action):
 
 def worker_cooldown_record(holder, conn, sid, payload):
     _fields(payload, ('cooldown_until', 'error'))
-    deadline = _number(payload['cooldown_until'])
-    conn.execute(chains._RECORD_COOLDOWN_SQL, (deadline, deadline, _optional(payload['error'], _is_str), sid))
+    deadline = _number(payload['cooldown_until'], 'cooldown_until')
+    conn.execute(chains._RECORD_COOLDOWN_SQL,
+                 (deadline, deadline, _optional(payload['error'], _is_str, 'error'), sid))
     return {'value': None}
 
 
@@ -116,12 +130,12 @@ def worker_cooldown_restore(holder, conn, sid, payload):
     _fields(payload, ('snapshot',))
     snapshot = payload['snapshot']
     _fields(snapshot, ('session_exists', 'cooldown_until', 'error'))
-    _require(type(snapshot['session_exists']) is bool)
+    _require(type(snapshot['session_exists']) is bool, field='snapshot.session_exists', detail='must be a boolean')
     if not snapshot['session_exists']:
         raise CooldownRestoreRefused(sid, 'cannot restore absent compression cooldown row: session now exists')
-    deadline, error = snapshot['cooldown_until'], _optional(snapshot['error'], _is_str)
+    deadline, error = snapshot['cooldown_until'], _optional(snapshot['error'], _is_str, 'snapshot.error')
     if deadline is not None:
-        _number(deadline)
+        _number(deadline, 'snapshot.cooldown_until')
     conn.execute(chains._SET_COOLDOWN_SQL, (deadline, error, sid))
     actual = conn.execute(chains._COOLDOWN_ROW_SQL, (sid,)).fetchone()
     if actual is None or tuple(actual) != (deadline, error):
@@ -139,9 +153,9 @@ def worker_compression_counter(holder, conn, sid, payload, *, column):
     _fields(payload, ('value',))
     value = payload['value']
     if column != 'compression_recovery_deadline':
-        _require(_is_count(value))
+        _require(_is_count(value), field='value', detail=f'{column} takes a non-negative integer or null')
     elif value is not None:
-        _number(value)
+        _number(value, 'value')
     conn.execute(f'UPDATE sessions SET {column}=? WHERE id=?', (value, sid))
     return {'value': None}
 
@@ -212,7 +226,8 @@ def worker_boundary(holder, conn, sid, payload):
 def worker_history(holder, conn, sid, payload):
     _fields(payload, ('target', 'include_ancestors', 'include_inactive', 'repair_alternation',
                       'include_row_ids', 'include_compacted'))
-    _require(all(type(v) is bool for k, v in payload.items() if k != 'target'))
+    _require(all(type(v) is bool for k, v in payload.items() if k != 'target'),
+             field='payload', detail='the include_* flags must all be booleans')
     view, target = _ReceiptView(conn), payload['target']
     _authorize(view, sid, target)
     ids = transcripts._resume_lineage_ids(view, target) if payload['include_ancestors'] else [target]
@@ -255,17 +270,18 @@ def worker_archive(holder, conn, sid, payload):
             optional=('carried_messages', 'covered_ids', 'unresolved_held', 'held_for_cas', 'system_prompt'))
     commit = {**payload, 'carried_messages': payload.get('carried_messages') or []}
     messages = commit.pop('messages')
-    _optional(payload.get('system_prompt'), _is_str)
+    _optional(payload.get('system_prompt'), _is_str, 'system_prompt')
     _handoff_messages(conn, sid, messages)
     # ``held_for_cas`` is the lease-less CAS fence (#124102): dicts projected to the closed handoff fields plus
     # the persistence marker the owner's compare reads.
     for key in ('carried_messages', 'unresolved_held', 'held_for_cas'):
-        _optional(commit.get(key), _is_dict_list)
-    _optional(payload.get('covered_ids'), partial(_is_list_of, lambda i: type(i) is int and i > 0))
-    _optional(payload['watermark'], _is_count)
+        _optional(commit.get(key), _is_dict_list, key)
+    _optional(payload.get('covered_ids'), partial(_is_list_of, lambda i: type(i) is int and i > 0), 'covered_ids')
+    _optional(payload['watermark'], _is_count, 'watermark')
     _optional(payload['lock_holder'], _text)  # None: a proactive prune archives without a lease, like the owner path
-    _optional(payload['model_config_patch'], lambda patch: isinstance(patch, dict) and set(patch) <= SIDECAR_KEYS)
-    _require(_is_count(payload['tail_count']))
+    _optional(payload['model_config_patch'], lambda patch: isinstance(patch, dict) and set(patch) <= SIDECAR_KEYS,
+              'model_config_patch')
+    _require(_is_count(payload['tail_count']), field='tail_count', detail='must be a non-negative integer')
     value = archive_on_connection(holder, conn, sid, messages, **commit)
     return {'value': value, 'annotations': row_annotations(messages)}
 
@@ -307,18 +323,21 @@ def _checked_publication(holder, conn, sid, payload):
             optional=('excluded_tail_ids', 'excluded_tail_uids'))
     child = _text(payload['child_session_id'])
     _text(payload['compression_lock_holder'])
-    _optional(payload['watermark'], _is_count)
-    _optional(payload['watermark_ceiling'], _is_count)
-    _optional(payload.get('excluded_tail_ids'), partial(_is_list_of, _is_row_id))
-    _optional(payload.get('excluded_tail_uids'), _is_uid_list)
-    _require(payload['require_compression_lease'] is True and type(payload['require_lease_refresh']) is bool)
+    _optional(payload['watermark'], _is_count, 'watermark')
+    _optional(payload['watermark_ceiling'], _is_count, 'watermark_ceiling')
+    _optional(payload.get('excluded_tail_ids'), partial(_is_list_of, _is_row_id), 'excluded_tail_ids')
+    _optional(payload.get('excluded_tail_uids'), _is_uid_list, 'excluded_tail_uids')
+    _require(payload['require_compression_lease'] is True, field='require_compression_lease',
+             detail='a worker rotation must require the compression lease')
+    _require(type(payload['require_lease_refresh']) is bool, field='require_lease_refresh', detail='must be a boolean')
     _ttl(payload['lease_ttl_seconds'])
     _handoff_messages(conn, sid, payload['messages'])
     parent = worker_context(holder, conn, sid, {})['session']
-    _require(all(payload[key] in (None, parent[key]) for key in ('source', 'cwd', 'profile_name')), 'permission_denied')
-    _optional(payload['model'], _is_str)
-    _optional(payload['system_prompt'], _is_str)
-    _optional(payload['model_config'], lambda config: isinstance(config, dict))
+    _require(all(payload[key] in (None, parent[key]) for key in ('source', 'cwd', 'profile_name')), 'permission_denied',
+             detail='inheritance fields differ from the parent session row')
+    _optional(payload['model'], _is_str, 'model')
+    _optional(payload['system_prompt'], _is_str, 'system_prompt')
+    _optional(payload['model_config'], lambda config: isinstance(config, dict), 'model_config')
     config, prior = dict(payload['model_config'] or {}), sessions._parse_model_config(parent['model_config'])
     markers = ('_branched_from', '_delegate_from', '_reset_from')
     _require(all(config[key] == prior.get(key) for key in markers if key in config), 'permission_denied')
