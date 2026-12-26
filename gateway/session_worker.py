@@ -61,7 +61,8 @@ def _claim(connection, ref, params):
             or type(boot_id) not in (str, type(None))
             or type(clock_ticks_per_second) not in (int, type(None))
             or not isinstance(secret, str) or not 16 <= len(secret) <= 256):
-        raise AuthorityRefusal('invalid_params')
+        raise AuthorityRefusal('invalid_params', field='params',
+                               detail='worker identity must be a live pid with birth, start_ticks, boot_id and a 16..256-char secret')
     try:
         process = psutil.Process(pid)
         from gateway.status import get_process_start_time
@@ -104,7 +105,9 @@ async def worker_request(connection, ref, params, *, operation):
         return await worker_child_request(connection, ref, params)
     extra = {'register': {'kind'}, 'adopt': set(), 'persist': {'epoch', 'sequence', 'operation', 'payload'}}[operation]
     if set(params) != _SCOPE | extra:
-        raise AuthorityRefusal('invalid_params')
+        unexpected, missing = sorted(set(params) - (_SCOPE | extra)), sorted((_SCOPE | extra) - set(params))
+        raise AuthorityRefusal('invalid_params', field='params',
+                               detail=f'worker.{operation} expected={sorted(_SCOPE | extra)} unexpected={unexpected} missing={missing}')
     authority = connection.authority
     claim = await authority_persistence(authority).aio.call(_claim, connection, ref, params)
     if operation == 'register':
@@ -125,7 +128,7 @@ async def worker_request(connection, ref, params, *, operation):
         # A worker whose wait for a long write ran out asks before resending: never a receipt.
         target = params['payload'].get('sequence') if isinstance(params['payload'], dict) else None
         if type(target) is not int:
-            raise AuthorityRefusal('invalid_params')
+            raise AuthorityRefusal('invalid_params', field='payload.sequence', detail='receipt.status needs an integer sequence')
         await authority_persistence(authority).aio.call(
             _verify, connection, ref, {key: params[key] for key in _SCOPE}, claim)
         return {'in_flight': receipt_in_flight(_flight_key(authority.profile_id, params, target))}
