@@ -123,7 +123,7 @@ from agent.turn_facade import TurnFacadeMixin
 from agent.vision_message_prep import VisionMessagePrepMixin
 from agent.reasoning_params import ReasoningParamsMixin
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static
-from agent.session_activity import ActivityProvenance
+from agent.session_activity import ActivityProvenance, reset_session_activity_persist_window
 from agent.process_transport import implicit_non_stream_stale_timeout
 from agent.message_sanitization import (
     deterministic_call_id as _codex_deterministic_call_id,
@@ -373,6 +373,8 @@ class AIAgent(
                     else:
                         self._session_db.patch_session_model_config(self.session_id, patch)
             self._session_db_created = True
+            # The turn's first heartbeat found no row to stamp; let the next one write its clock now.
+            reset_session_activity_persist_window(self)
         except Exception as e:
             # Transient failure (e.g. SQLite lock): _session_db_created stays False so the next turn retries.
             logger.warning("Session DB creation failed (will retry next turn): %s", e)
@@ -997,7 +999,7 @@ class AIAgent(
         _quietly(self._close_codex_session)
         if getattr(self, "_memory_manager", None) is not None:
             _quietly(self._memory_manager.release_soft)
-        from agent.prepared_compaction import release_for_agent
+        from agent.compaction.prepared_compaction import release_for_agent
         _quietly(release_for_agent, self)
         _quietly(self._release_token_memo, getattr(self, "_session_messages", None))
 
@@ -1017,7 +1019,7 @@ class AIAgent(
         _quietly(cancel_prompt_cache_warming, self, "agent_close")
         self._close_task_resources(getattr(self, "session_id", None) or "")
         self._close_active_children(soft=False)
-        from agent.prepared_compaction import release_for_agent
+        from agent.compaction.prepared_compaction import release_for_agent
         _quietly(release_for_agent, self)
         _quietly(self._drop_shared_client, lambda c: self._close_openai_client(c, reason="agent_close", shared=True))
         self._close_request_clients("agent_close")
