@@ -514,9 +514,10 @@ def test_native_safe_mode_cli_executes_in_managed_worker(harness):
         rows = records(audit)
         # The gateway is an ANCESTOR, not necessarily the parent: the uv venv python.exe trampoline
         # sits between the daemon's Popen and the real worker interpreter on Windows.
+        from gateway.worker_spawn_entry import is_worker_spawn_argv
         workers = sorted({r['pid'] for r in rows if r['kind'] == 'start'
                           and gateway_pid in [r['ppid'], *(a[0] for a in r['ancestors'] if isinstance(a, list))]
-                          and r['argv'][-2:] == ['-m', 'agent.managed_worker']})
+                          and is_worker_spawn_argv(r['argv'])})
         assert len(workers) == 1 and workers[0] != gateway_pid, [(r['pid'], r['ppid'], r['argv'][-3:]) for r in rows if r['kind'] == 'start']
         worker = workers[0]
         # Positive control: the witness is live in the gateway, so worker silence is real.

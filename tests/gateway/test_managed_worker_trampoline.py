@@ -139,8 +139,9 @@ def test_managed_worker_completes_through_interpreter_trampoline(tmp_path):
             restored = await rpc(ws, 'session.resume', session_id=sid)
             assert 'RECOVERY_ACK_TRAMPOLINE_PROBE' in json.dumps(restored['result']['messages']), restored
             assert query('SELECT status FROM worker_executions WHERE session_id=?', (sid,)) == [('terminal',)], evidence
+            from gateway.worker_spawn_entry import is_worker_spawn_argv
             workers = [json.loads(l) for l in launches.read_text(encoding='utf-8').splitlines()
-                       if json.loads(l)['argv'][-2:] == ['-m', 'agent.managed_worker']]
+                       if is_worker_spawn_argv(json.loads(l)['argv'])]
             assert len(workers) == 1 and workers[0]['launcher'] != workers[0]['child'], evidence
             # The launcher chain is fully reaped: neither the launcher nor the real worker (nor
             # anything under them) survives the owner's close, which runs after the admission
@@ -160,7 +161,7 @@ def test_managed_worker_completes_through_interpreter_trampoline(tmp_path):
                 for pid in chain - {pid for pid, _ in alive}:
                     with suppress(psutil.NoSuchProcess):
                         p = psutil.Process(pid)
-                        if p.status() != psutil.STATUS_ZOMBIE and p.cmdline()[-2:] == ['-m', 'agent.managed_worker']:
+                        if p.status() != psutil.STATUS_ZOMBIE and is_worker_spawn_argv(p.cmdline()):
                             alive.append((pid, p.cmdline()))
                 return alive
             await async_wait_until(lambda: not leftovers(), timeout=15, interval=.1, what='the launcher chain to be reaped')

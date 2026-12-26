@@ -64,8 +64,11 @@ def owner():
 
         def wrap(*args, **kwargs):
             argv, env, detachable = launch(*args, **kwargs)
-            assert argv[-2:] == ['-m', 'agent.managed_worker']
-            return [*argv[:-2], str(Path(__file__)), 'worker'], env, detachable
+            from gateway.worker_spawn_entry import is_worker_spawn_argv
+            assert is_worker_spawn_argv(argv), argv
+            # The spawn is [interpreter, <-m|c>, tail]; both shapes have the worker's
+            # python args in argv[1:], so the daemon replaces exactly that tail.
+            return [argv[0], str(Path(__file__)), 'worker'], env, detachable
 
         session_managed_worker._worker_launch = wrap
     else:

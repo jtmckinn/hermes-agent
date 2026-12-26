@@ -110,7 +110,8 @@ def test_scoped_worker_env_adds_only_the_bus_to_the_profile_env(system_service_g
     monkeypatch.setenv('LAUNCH_ONLY_SETTING', 'launch')
     argv, env, detachable = managed._worker_launch(_owner(), {'admission_id': 'a' * 32}, DETACHED)
     assert detachable
-    assert argv[0].endswith('systemd-run') and argv[-2:] == ['-m', 'agent.managed_worker']
+    from gateway.worker_spawn_entry import is_worker_spawn_argv
+    assert argv[0].endswith('systemd-run') and is_worker_spawn_argv(argv)
     assert env == profile_env | {'DBUS_SESSION_BUS_ADDRESS': system_service_gateway.bus,
                                  'XDG_RUNTIME_DIR': system_service_gateway.runtime}
 
@@ -119,11 +120,12 @@ def test_scoped_worker_env_adds_only_the_bus_to_the_profile_env(system_service_g
 def test_unscoped_worker_keeps_its_env(monkeypatch):
     """Without opt-in, or outside a supervised gateway (detachable by its own session), the env is ``_worker_env``'s."""
     monkeypatch.setattr(managed, '_worker_env', lambda authority: None)
+    from gateway.worker_spawn_entry import managed_worker_spawn_argv
     assert managed._worker_launch(_owner(), {'admission_id': 'a' * 32}, None) == (
-        [managed.sys.executable, '-m', 'agent.managed_worker'], None, False)
+        managed_worker_spawn_argv(), None, False)
     monkeypatch.delenv('INVOCATION_ID', raising=False)
     assert managed._worker_launch(_owner(), {'admission_id': 'a' * 32}, DETACHED) == (
-        [managed.sys.executable, '-m', 'agent.managed_worker'], None, True)
+        managed_worker_spawn_argv(), None, True)
 
 
 @pytest.mark.platforms('linux')
