@@ -1,0 +1,6 @@
+name: fleet-core-shims
+version: 1.0.0
+description: "Fleet behavior bundle: KEEP core modules served from shimroot via the interpreter finder; plugin seam carries audit + status."
+author: hermes-worker
+kind: standalone
+provides_hooks: []
