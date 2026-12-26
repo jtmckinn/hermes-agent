@@ -131,14 +131,17 @@ def main():
     # census map: PLUGIN row -> candidate test files
     census_map = {}
     for h, r in plugin_rows.items():
+        own_tests = [f for f in (r.get("files") or [])
+                     if (f.startswith("tests/") or "/test_" in f or Path(f).name.startswith("test_"))
+                     and (tree / f).is_file()]
         leaves = []
         for f in r.get("files") or []:
-            if f in modules.get("", {}) or True:
-                leaf = Path(f).stem
-                if leaf not in ("__init__",) and not leaf.startswith("test_"):
-                    leaves.append(leaf)
+            leaf = Path(f).stem
+            if leaf not in ("__init__",) and not leaf.startswith("test_"):
+                leaves.append(leaf)
         hits = sorted(t for t, text in test_texts.items()
                       if h in text or any(l in text for l in leaves))
+        hits = sorted(set(own_tests) | set(hits))
         census_map[h] = {
             "subject": r.get("subject", ""),
             "seam": r.get("seam", ""),
@@ -166,6 +169,7 @@ def main():
             out.write_text(yaml.safe_dump(diff, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
     shutil.copy2(here.parent / "bootstrap.py", dest / "fleet_shims_bootstrap.py")
+    shutil.copy2(here.parent / "pytest_plugin.py", dest / "fleet_shims_pytest_plugin.py")
     shutil.copy2(here.parent / "plugin.yaml", dest / "plugin.yaml")
     shutil.copy2(here.parent / "plugin__init__.py", dest / "__init__.py")
 
