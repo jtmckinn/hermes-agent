@@ -56,24 +56,44 @@ def remove_pths():
 
 
 def enable_plugin():
-    """Add fleet-core-shims to plugins.enabled in the shared config (idempotent, PyYAML roundtrip)."""
+    """Add fleet-core-shims to plugins.enabled in the shared config.
+
+    TEXT surgery, not a YAML roundtrip: the shared config is fleet-critical and
+    carries comments a safe_dump would silently destroy. Idempotent.
+    """
     cfg = home() / "config.yaml"
-    try:
-        import yaml
-    except ImportError:
-        return f"PyYAML unavailable on {sys.executable}: add plugins.enabled entry '{PLUGIN_ID}' manually"
-    data = yaml.safe_load(cfg.read_text(encoding="utf-8")) or {}
-    plugins = data.setdefault("plugins", {})
-    enabled = plugins.setdefault("enabled", [])
-    changed = PLUGIN_ID not in enabled
-    if changed:
-        enabled.append(PLUGIN_ID)
-        plugins["enabled"] = [e for e in enabled]
-        backup = cfg.with_suffix(".yaml.bak-pre-fleet-shims")
-        if not backup.exists():
-            backup.write_text(cfg.read_text(encoding="utf-8"), encoding="utf-8")
-        cfg.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    return f"{'enabled' if changed else 'already enabled'} in {cfg}"
+    text = cfg.read_text(encoding="utf-8")
+    if PLUGIN_ID in text:
+        return f"already present in {cfg}"
+    lines = text.splitlines(keepends=True)
+    insert_at = None
+    i = 0
+    while i < len(lines):
+        if lines[i].rstrip("\n") == "plugins:":
+            j = i + 1
+            while j < len(lines) and (lines[j].startswith("  ") or lines[j].strip() == ""):
+                if lines[j].rstrip("\n") == "  enabled:":
+                    k = j + 1
+                    while k < len(lines) and lines[k].startswith("    - "):
+                        k += 1
+                    insert_at = k
+                    break
+                j += 1
+            if insert_at is not None:
+                break
+        i += 1
+    entry = "    - " + PLUGIN_ID + "\n"
+    if insert_at is not None:
+        lines.insert(insert_at, entry)
+    elif lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    if insert_at is None:
+        lines.extend(["plugins:\n", "  enabled:\n", entry])
+    backup = cfg.with_suffix(".yaml.bak-pre-fleet-shims")
+    if not backup.exists():
+        backup.write_text(text, encoding="utf-8")
+    cfg.write_text("".join(lines), encoding="utf-8")
+    return f"enabled in {cfg} (backup: {backup.name})"
 
 
 def apply_overlays():
