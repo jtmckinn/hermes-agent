@@ -9,6 +9,7 @@ under a shim means the bundle needs re-anchor (fleet/shim/reanchor.sh).
 """
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -20,6 +21,23 @@ def _status_path():
 
     base = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
     return Path(base) / "fleet-shims-status.json"
+
+
+def _pth_present():
+    """Does THIS interpreter's own site-packages carry the seam? A green status
+    file written by some other process says nothing about the gateway unless the
+    record names the interpreter it describes (t_87db23e5: the file read
+    ``finder_installed: true`` while the gateway and every kanban worker ran stock
+    bytes, because a CLI process on a seamed interpreter wrote it)."""
+    try:
+        import site
+
+        names = list(site.getsitepackages())
+    except (OSError, ValueError, RuntimeError):
+        names = []
+    plat = "site-packages" if os.name == "nt" else "lib/python%d.%d/site-packages" % sys.version_info[:2]
+    names.append(str(Path(sys.prefix) / plat))
+    return sorted(str(d) for d in dict.fromkeys(names) if (Path(d) / "fleet_core_shims.pth").is_file())
 
 
 def register(ctx):
@@ -46,6 +64,11 @@ def register(ctx):
         "drifted": audit.get("drifted", []),
         "missing_stock": audit.get("missing_stock", []),
         "modules": len(manifest.get("modules", {})),
+        # who this verdict is about: an audit of a CLI process is not an audit of
+        # the gateway. Compare interpreter against the unit's ExecStart target.
+        "interpreter": sys.executable,
+        "written_by_pid": os.getpid(),
+        "pth_present_in": _pth_present(),
     }
     if status["drifted"] or status["missing_stock"]:
         LOG.error("fleet-core-shims DRIFT: stock changed under %d module(s) since pin %s — "
