@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from run_agent import AIAgent
 
+from agent.compaction.turn_compaction_guard import TurnCompactionGuard
 from agent.turn_preflight import PreflightGateVerdict, run_preflight_compression
 
 # A payload big enough to be unmistakably "the un-summarised body" if it reaches the
@@ -133,6 +134,7 @@ def _run_gate(agent, v, *, pressure=96_370, provider_overflow_preflight=False):
             user_message="usr",
             max_compression_attempts=3,
             effective_task_id="t",
+            turn_compaction_guard=TurnCompactionGuard(),
         )
 
 
