@@ -69,9 +69,11 @@ print(json.dumps(out))
 """
 
 
-def _run_probe(prefix):
+def _run_probe(prefix, no_site=False):
+    # ``no_site`` (-S) hides site-packages from the probe — the interpreter state a
+    # re-provisioned toolchain leaves mid-boot (``fleet_core_shims.pth`` wiped, t_7c908f1b).
     try:
-        done = subprocess.run([sys.executable, "-c", prefix + _PROBE], cwd=CHECKOUT,
+        done = subprocess.run([sys.executable, *(["-S"] if no_site else []), "-c", prefix + _PROBE], cwd=CHECKOUT,
                               capture_output=True, text=True, timeout=60,
                               env={**os.environ, "FLEET_PROBE_HOME": CHECKOUT, "FLEET_SHIM_BUNDLE": BUNDLE})
     except (FileNotFoundError, NotADirectoryError):
@@ -136,3 +138,34 @@ def test_spawn_line_skips_a_missing_bundle_and_still_runs_the_worker(tmp_path):
     err = done.stderr.decode() if isinstance(done.stderr, bytes) else done.stderr
     assert "fleet_shims_bootstrap" not in err
     assert done.returncode == 1 and "managed_worker_pipe_closed" in err
+
+
+@pytest.mark.allow_real_home_io  # the fixture IS the live seam (bundle + pinned checkout)
+def test_no_anchor_spawn_runs_stock_and_the_seam_spawn_runs_keep():
+    """Death-parity pin for t_7c908f1b (2026-12-26 09:30, @webpresence): a toolchain
+    re-provision re-created the managed interpreter's site-packages at 09:25:02, wiping the
+    ``fleet_core_shims.pth`` the 08:43 apply had written, and the still-running gateway
+    (booted 06:55, pre-seam spawn code) kept launching the bare ``-m agent.managed_worker``.
+    Two workers died on ``invalid_managed_worker_bootstrap`` (checkout managed_worker.py:145)
+    before their first receipted verb and the owner terminalized their kanban executions with
+    zero ``worker_receipts`` rows; the anchor was re-written at 09:42:16. The red half probes
+    a site-less interpreter (``-S``): no ``.pth`` processing, no fleet finder, ``agent``
+    resolved from the checkout cwd — the exact 09:25-09:42 worker interpreter. There the bare
+    spawn MUST refuse the keep frame with the recorded death string. The green half then runs
+    both seam prefixes (builder snippet, production spawn-argv import prefix) on the full
+    interpreter — the keeper frame's identity check legitimately imports third-party modules
+    (gateway.status → utils → ruamel) that a fleet-serving production interpreter always
+    carries, so acceptance is pinned there, not under ``-S``.
+    """
+    entry = _entry()
+    _live_seam_or_skip(entry)
+    red = _run_probe("", no_site=True)
+    if red["serves_keep_validate"]:
+        pytest.skip("fleet finder visible even with site disabled (PYTHONPATH leak)")
+    assert red.get("refusal") == "invalid_managed_worker_bootstrap", \
+        "bare spawn on a site-less interpreter must die with the recorded 09:30/09:31 string: " + json.dumps(red)
+    for name, prefix in (("builder", entry.shim_import_snippet()),
+                         ("production", entry.managed_worker_spawn_argv()[2].split("import runpy")[0])):
+        green = _run_probe(prefix)
+        assert green["serves_keep_validate"] is True, name + ": " + json.dumps(green)
+        assert green["accepts_keep_frame"] is True, name + ": " + json.dumps(green)
