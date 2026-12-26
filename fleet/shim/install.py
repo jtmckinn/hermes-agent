@@ -32,11 +32,15 @@ def bundle_dir():
 
 
 def site_dirs():
-    """Consumer interpreters: the launcher tools-python, .venv (test suite), venv (gate tools)."""
+    """Consumer interpreters: the launcher tools-python, .venv (test suite), venv (gate
+    tools), and every uv-managed hermes environment under ~/.hermes/installs/*/environments/*/venv
+    (the platform/board bridges run there — t_c6822b1d found kanban_* dying on
+    hermes_cli.kanban_db_deadline because this class had no .pth)."""
     cands = []
     cands += glob.glob(str(home() / "tools" / "python-3.1*" / "lib" / "python3.1*" / "site-packages"))
     for v in (".venv", "venv"):
         cands += glob.glob(str(Path.home() / ".hermes/hermes-agent" / v / "lib" / "python3.1*" / "site-packages"))
+    cands += glob.glob(str(home() / "installs" / "*" / "environments" / "*" / "venv" / "lib" / "python3.1*" / "site-packages"))
     return [Path(c) for c in sorted(set(cands)) if Path(c).is_dir()]
 
 
