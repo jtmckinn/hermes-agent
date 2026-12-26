@@ -607,3 +607,26 @@ def test_a_park_that_ended_without_admission_is_not_in_flight(lane, status, stat
     assert saved['last_status'] == expected
     if state == 'held':
         assert 'refused for good' in saved['last_delivery_error']
+
+
+def test_settled_wake_gate_occurrence_records_the_ledger(lane):
+    """wake-gate (t_7e89faf3): the ledger must be booked where SETTLE is actually
+    observed — the async reconcile — not only on the sender's synchronous receipt
+    read, which sees 'queued/claimed' for recurring wakes and therefore never
+    recorded, leaving suppression permanently inert (live proof 2026-12-25 20:36)."""
+    home, lane_state = lane
+    lane_state['refuse'] = None
+    job = jobs.create_job(prompt='p', schedule='every 1d', deliver='bot-chat')
+    job['wake_gate'] = {'mode': 'ledger'}
+    scheduler.run_one_job(job)
+    assert scheduler.drain_delivery_queue({}, None) == 1
+    assert lane_state['sends'], 'gate must have let the first fresh line through'
+    ledger = home / 'cron' / 'wake_gate' / (job['id'] + '.ledger')
+    assert not ledger.exists(), 'no ledger before settle: record belongs to settle, not send'
+    for r in lane_state['receipts'].values():
+        r['status'] = 'settled'
+    from cron.bot_chat_occurrences import reconcile
+    reconcile()
+    assert rows(home)[0]['state'] == 'settled'
+    assert ledger.exists(), 'settled admitted wake must book the wake-gate ledger'
+    assert ledger.read_text(encoding='utf-8').split(), 'ledger must carry the digest lines'

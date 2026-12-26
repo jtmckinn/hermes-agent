@@ -84,7 +84,8 @@ def prepare(key, job, content, target_home, message, *, for_failure=False):
         return
     digest = hashlib.sha256(message.encode('utf-8')).hexdigest()
     category = 'diagnostic' if for_failure else 'result'
-    snapshot = {k: job[k] for k in ('id', 'name', 'execution_id', '_scheduled_instant', '_report_ran_at') if k in job}
+    snapshot = {k: job[k] for k in ('id', 'name', 'execution_id', '_scheduled_instant', '_report_ran_at',
+                                    'wake_gate') if k in job}
     if 'name' in snapshot:
         from cron.scheduler_delivery import _redact_cron_payload
         snapshot['name'] = _redact_cron_payload(snapshot['name'], 'job name')
@@ -329,6 +330,19 @@ def reconcile():
                                                        row['delivery_id'], row['attempts_spent']))
                         if not cur.rowcount:
                             continue  # a concurrent drain advanced the exact occurrence; re-observe next tick
+                    if state == 'settled':
+                        # wake-gate (t_7e89faf3): this is where settle is actually observed for
+                        # recurring wakes — the sender's synchronous receipt read sees
+                        # queued/claimed and never recorded, leaving suppression inert. Record
+                        # on the RECEIVER's home, exactly where evaluate() reads the ledger.
+                        # Failure is safe-direction: no record => same line may wake again.
+                        try:
+                            from cron.wake_gate import record as _wake_gate_record
+                            _wake_gate_record(json.loads(row['job_json']), row['content'],
+                                              Path(row['target_home']))
+                        except Exception:
+                            logger.warning('wake-gate record skipped for settled occurrence %s',
+                                           row['delivery_id'], exc_info=True)
                     row.update(state=state, winner_id=winner, error=error)
                 group_map.setdefault(row['execution_id'], []).append(row)
             except Exception:
