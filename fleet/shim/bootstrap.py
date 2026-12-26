@@ -106,8 +106,9 @@ def _init():
                 search = [str(Path(checkout) / rel).rsplit("/", 1)[0]]
             loader = _ShimLoader(fullname, stock, shim_path=shim_abs,
                                  key=hashlib.sha256(rel.encode("utf-8")).hexdigest()[:32])
-            spec = importlib.util.spec_from_loader(fullname, loader,
-                                                   submodule_search_locations=search)
+            spec = importlib.util.spec_from_loader(fullname, loader)
+            if spec is not None and search is not None:
+                spec.submodule_search_locations = search
             if spec is not None:
                 loaded.append(fullname)
             return spec
