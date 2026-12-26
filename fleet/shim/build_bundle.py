@@ -116,7 +116,6 @@ def main():
         shutil.copy2(src, dst)
         if rel.endswith(".py"):
             name, is_pkg = module_name(rel)
-            stock = Path(args.checkout) / rel
             entry = {
                 "shim": rel,
                 "package": is_pkg,
@@ -124,8 +123,9 @@ def main():
                 "rows": sorted(set(rows_by_file.get(rel, []))),
                 "fork_only": not _in_origin_main(tree, rel),
             }
-            if stock.is_file():
-                entry["stock_sha256"] = sha256(stock)
+            base_sha = origin_main_sha(tree, rel)
+            if base_sha:
+                entry["stock_sha256"] = base_sha
             modules[name] = entry
 
     # census map: PLUGIN row -> candidate test files
@@ -197,6 +197,17 @@ def _in_origin_main(tree, rel):
         return True
     except subprocess.CalledProcessError:
         return False
+
+
+def origin_main_sha(tree, rel):
+    """sha256 of the file AS OF origin/main (the pinned base), independent of any
+    checkout state — the live checkout may still be the old fork while building."""
+    try:
+        out = subprocess.run(["git", "show", f"origin/main:{rel}"], capture_output=True,
+                             cwd=tree, check=True).stdout
+        return hashlib.sha256(out).hexdigest()
+    except subprocess.CalledProcessError:
+        return None
 
 
 if __name__ == "__main__":
