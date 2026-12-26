@@ -378,3 +378,95 @@ async def test_a_lost_turn_nobody_resolved_pauses_the_queue_however_many_message
         assert statuses[head.admission_id][0] == 'unknown' and statuses[follower.admission_id][0] == 'queued'
     finally:
         store.close_all_db_handles()
+
+
+async def _full_automation_lane(tmp_path, monkeypatch, ran):
+    """An automation head with ``ADMISSION_QUEUE_MAX`` followers queued behind it: every further
+    admission is refused ``queue_full``, so only the drain itself can move the FIFO."""
+    from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
+    from persistence.core.errors import AuthorityRefusal
+    store, runner = _runner(tmp_path, monkeypatch, [])
+    db = store.persistence
+    seed_session(db, 's', 'telegram')
+    authority = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
+    authority.sessions['s'] = LiveSession(SessionSource(platform=Platform.TELEGRAM, chat_id='gw10'), 's')
+
+    def admit(request_id):
+        return db.admissions.admit(epoch=authority.epoch, principal_id='automation:probe', session_id='s',
+                                   request_id=request_id, payload={'text': request_id})[0].admission_id
+
+    async def execute(owner, ref, row):
+        text = row['payload']['text']
+        ran.append(text)
+        owner.pending_results[row['admission_id']] = {
+            'result': {'final_response': text + ' done', 'completed': True}, 'usage': {}}
+        return text + ' done'
+    monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
+    head = admit('head')
+    followers = [f'f{n}' for n in range(ADMISSION_QUEUE_MAX - 1)]
+    for request_id in followers:
+        admit(request_id)
+    with pytest.raises(AuthorityRefusal, match='queue_full'):
+        admit('refused')
+    return store, authority, head, followers
+
+
+@pytest.mark.asyncio
+async def test_failed_settlement_of_an_automation_turn_keeps_a_full_fifo_moving(tmp_path, monkeypatch, caplog):
+    """A finished automation turn whose settlement write keeps failing is fenced ``unknown``. The same
+    drain resolves it with the captured answer and runs the followers: at the queue cap no later
+    admission can be accepted, so nothing else would ever wake the FIFO."""
+    from gateway import session_results, session_settlement_recovery as recovery
+    from gateway.session_results import admission_result
+    ran, frames = [], []
+    store, authority, head, followers = await _full_automation_lane(tmp_path, monkeypatch, ran)
+    monkeypatch.setattr(recovery, '_SETTLE_RETRY_DELAYS_S', (0.01, 0.01))
+    original = session_results.finish_result
+
+    def head_write_fails(*args, **kwargs):
+        if kwargs['row']['admission_id'] == head:
+            raise OSError('settlement storage unavailable')
+        return original(*args, **kwargs)
+    monkeypatch.setattr(session_results, 'finish_result', head_write_fails)
+    try:
+        live = authority.sessions['s']
+        live.event_stream.observers.add(frames.append)
+        authority._schedule(SessionRef('p', 's'))
+        await async_wait_until(lambda: live.task.done(), what='drain finished')
+        assert ran == ['head', *followers]
+        assert set(_statuses(authority.persistence).values()) == {('terminal', 'completed')}
+        assert admission_result(authority.persistence, head)['result']['final_response'] == 'head done'
+        completions = [f['params']['payload'] for f in frames if f['params']['type'] == 'message.complete']
+        assert [c['text'] for c in completions if c['admission_id'] == head] == ['head done']
+        assert head not in authority.pending_results
+        assert f'Settlement or publication of admission {head} failed' in caplog.text
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_row_settled_behind_a_running_turn_refuses_its_late_settle_and_the_fifo_moves_on(tmp_path, monkeypatch):
+    """A live turn's row edited to terminal by hand: the turn's late settlement is refused (no result
+    is written over the edit) and the followers still run."""
+    from gateway.session_results import admission_result
+    ran = []
+    store, authority, head, followers = await _full_automation_lane(tmp_path, monkeypatch, ran)
+    import gateway.session_finite as finite
+    execute = finite.execute_finite_admission
+
+    async def edited(owner, ref, row):
+        if row['admission_id'] == head:
+            holder = authority.persistence.admissions._store.holder()
+            holder._execute_write(lambda conn: conn.execute(
+                "UPDATE session_admissions SET status='terminal',outcome='interrupted' WHERE admission_id=?", (head,)))
+        return await execute(owner, ref, row)
+    monkeypatch.setattr(finite, 'execute_finite_admission', edited)
+    try:
+        live = authority.sessions['s']
+        authority._schedule(SessionRef('p', 's'))
+        await async_wait_until(lambda: live.task.done(), what='drain finished')
+        assert ran == ['head', *followers]
+        assert _statuses(authority.persistence)[head] == ('terminal', 'interrupted')
+        assert admission_result(authority.persistence, head) is None
+    finally:
+        store.close_all_db_handles()

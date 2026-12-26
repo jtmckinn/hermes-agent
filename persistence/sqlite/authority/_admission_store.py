@@ -82,7 +82,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                         request_id: str, payload: Mapping[str, Any], intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
                         hosted=None, fold=None, resumes_hold=False, inherits_hold_from=None,
-                        hold_result=None) -> tuple[dict, bool]:
+                        hold_result=None, card=None) -> tuple[dict, bool]:
     """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
     attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
     existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay. Only the
@@ -96,6 +96,8 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
     stored_payload = _sqlite_payload_json(payload)
     if hold_result is not None:  # stamped only by the write that creates the row
         hold_result.held = hold_result.kept = False
+    if card is not None:
+        card.cancelled = card.pruned = ()
     retired = retry_terminal_admission(holder, epoch=epoch, principal_id=principal_id, session_id=session_id,
         request_id=request_id, payload=payload, intent=intent)
     if retired is not None:
@@ -104,6 +106,8 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
     def write(conn):
         if hold_result is not None:  # this attempt's outcome only: a retried write starts over
             hold_result.held = hold_result.kept = False
+        if card is not None:
+            card.cancelled = card.pruned = ()
         _epoch(conn, epoch)
         _session(conn, session_id)
         old = conn.execute('''SELECT * FROM session_admissions
@@ -128,9 +132,10 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         raise_gate(gate)
         authorize_admission(holder, conn, epoch=epoch, principal_id=principal_id, session_id=session_id,
                             request_id=request_id, replaces=replaces, supersedes=supersedes,
-                            api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold)
+                            api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold, card=card)
         # Every way of replacing a held row holds its replacement: the replacement carries its input.
-        for previous in (replaces and replaces.admission_id, supersedes, fold and fold.admission_id):
+        for previous in (replaces and replaces.admission_id, supersedes, fold and fold.admission_id,
+                         *(card.cancelled if card is not None else ())):
             if previous is not None:
                 inherit_hold(conn, session_id, previous, request_id)
         if inherits_hold_from is not None and request_id in held_requests(conn, inherits_hold_from):
@@ -547,6 +552,22 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
     """Never replay started work. Spare only the declared surviving worker for the same turn."""
     def write(conn):
         _epoch(conn, epoch)
+        # A queued Bot Chat delivery is for the bot's current chat, so it must not run in one
+        # that has ended. Keep its payload and retry identity: its receipt then reports the loss.
+        # Any other input (an app prompt, a goal or kanban continuation) has no receipt to report
+        # it, and boot recovery runs or settles it on the ended session: leave it queued.
+        ended_targets = conn.execute(
+            "SELECT DISTINCT a.target_session_id FROM session_admissions a "
+            "JOIN sessions s ON s.id=a.target_session_id "
+            "WHERE a.status='queued' AND a.request_id LIKE 'bot:%' AND s.ended_at IS NOT NULL").fetchall()
+        for target in ended_targets:
+            # Compression ends a physical segment, not its logical FIFO; nor does a local
+            # conversation's canonical reset: its FIFO stays on the creation id while the
+            # receipt's entry names the live segment (``local_lineage``).
+            leaf = _canonical_chain(conn, _local_entry(conn, target[0]))[-1]
+            if _session(conn, leaf)['ended_at'] is not None:
+                conn.execute("UPDATE session_admissions SET status='terminal',outcome='session_ended' "
+                             "WHERE status='queued' AND request_id LIKE 'bot:%' AND target_session_id=?", (target[0],))
         from ..workers._runtime_workers import retire_stale_children, transfer_detached_workers
         transfer_detached_workers(conn, epoch)
         retire_stale_children(conn, epoch)
@@ -556,6 +577,17 @@ def recover_session_inputs(holder, *, epoch: int) -> int:
                      "AND owner_epoch!=?", (STEERING, epoch))
         return conn.execute("UPDATE session_admissions SET status='unknown' WHERE status='started' AND owner_epoch!=?", (epoch,)).rowcount
     return holder._execute_write(write)
+
+
+def _local_entry(conn, session_id):
+    """The physical segment a local creation receipt for *session_id* currently routes to, while
+    that row exists; *session_id* itself for any other target or an unreadable receipt."""
+    from ..conversation._store.local import POLICY_PREFIX, _policy_target
+    saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + session_id,)).fetchone()
+    entry = _policy_target(saved[0]) if saved else None
+    if isinstance(entry, str) and conn.execute('SELECT 1 FROM sessions WHERE id=?', (entry,)).fetchone():
+        return entry
+    return session_id
 
 
 def _canonical_chain(conn, session_id):

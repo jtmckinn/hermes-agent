@@ -155,15 +155,20 @@ def _classify_failure_type(error: str) -> str:
 
 def upsert_incident(
     job_id: str, error: str, *, job_name: Optional[str] = None, failure_type: Optional[str] = None,
-    output_file: Optional[str] = None,
+    output_file: Optional[str] = None, error_key: Optional[str] = None,
 ) -> tuple[str, bool]:
     """Record (or refresh) the incident for ``job_id`` + ``error``; returns ``(incident_id,
     is_new)``. An existing row for the signature refreshes
     ``last_seen_at``/``error``/``failure_type``/``output_file`` and keeps its state — a ``closed`` incident stays
     closed, while a ``resolved`` one (job recovered, then broke the same way again) re-opens as
-    ``detected`` so the operator is alerted once more. A changed error text mints a new incident."""
+    ``detected`` so the operator is alerted once more. A changed error text mints a new incident.
+
+    ``error_key`` separates identity from evidence: when given, the dedup signature is derived
+    from it (a stable fingerprint with per-run identifiers masked) while the row still stores the
+    RAW ``error`` — coalescing repeats into one incident must never rewrite the operator-visible
+    error text."""
     job_id = str(job_id or "")
-    sig = _error_signature(job_id, error)
+    sig = _error_signature(job_id, error if error_key is None else error_key)
     stored_error = _redact_error(error)
     incident_id = _incident_id(job_id, sig)
     now = _hermes_now().isoformat()

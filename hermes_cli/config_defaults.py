@@ -566,6 +566,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # lower of the ratio threshold and this count. Clamped to the model's context length.
         # Off by default: no single count suits windows from 64K to 1M+, so the ratio decides.
         "threshold_tokens": None,
+        # threshold_tokens_scope: which main routes the threshold_tokens cap binds. "local" (fork
+        # default) = only a local/LAN inference server (is_local_server: loopback/RFC-1918, never a
+        # DirectSDK/ACP process:// provider); a cloud route compacts on the ratio of its own window, so
+        # a cap sized for a 262K local model does not fire every turn on a 1M cloud model. "all" =
+        # upstream behaviour (the cap binds every route).
+        "threshold_tokens_scope": "local",
         # "progress_notices": False,    # opt-in (#52995): when True, routine compression
         "target_ratio": 0.20,         # fraction of threshold to preserve as recent tail
         # tail_mode: "lean" = clamped 2.5%-of-window tail (10K floor / 25K cap) plus chunked
@@ -711,6 +717,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Each task is independent — main-agent provider_routing and openrouter.min_coding_score
     # do NOT propagate to aux calls by design.
     "auxiliary": {
+        # One process-wide ceiling on concurrent auxiliary LLM calls, shared across ALL tasks,
+        # both sync and async entry points, and every event loop (default 1 = one aux call in
+        # flight for the whole process; 0 or negative disables the shared ceiling). Per-task
+        # auxiliary.<task>.max_concurrency keys stay as inner caps; the effective limit is
+        # min(per-task, shared).
+        "max_concurrency": 1,
         # Same-provider retries for a transient blip (reset/timeout/5xx/408) on ANY aux call before
         # falling back; clamped [0,6]. Matters for pinned calls (MoA advisors) where provider
         # fallback is not meaningful recovery.
@@ -1854,6 +1866,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # fan-out workflows that would otherwise saturate one profile's local model / API quota / browser
         # pool while leaving other profiles idle. See #21582.
         "max_in_progress_per_profile": None,
+        # Per-profile exceptions to the cap above, e.g. {hermes-worker: 1}. A listed profile is counted across
+        # every board on this host. Same key as upstream PR #121098.
+        "max_in_progress_per_profile_overrides": {},
+        # Bounded urgent admission lane (t_4600783e): when the host cap above is
+        # full, cards explicitly marked urgent may start up to this many slots
+        # OVER kanban.max_in_progress. 0 = lane closed; ceiling 4 (clamped, never
+        # raised). One admission per tick, closed for the tick at critical memory
+        # pressure, per-profile cap / max_spawn / board caps / respawn guards all
+        # still enforced, and a running worker is never preempted. Visible as a
+        # distinct `urgent_burst_admitted` task event, a burst_used line in the
+        # capacity-held suppression summary, and the "urgent admission lane OPEN"
+        # line at dispatcher start. Default 1.
+        "urgent_burst": 1,
+        # Optional widening of the lane: also treat UNMARKED cards at or above
+        # this priority as urgent. Shipped default 0 = fallback OFF, explicit
+        # --urgent / kanban_create(urgent=true) only — because live priority values
+        # run 0-100 and 100 is routinely used for ordinary high-priority fan-out
+        # (fleet census 2026-12-10: 353 non-archived cards, 22 at exactly 100, none
+        # above), so a priority-only trigger would leave the lane permanently open.
+        "urgent_priority": 0,
         # Per-home claim allowlist for boards shared across Hermes homes (#110995): profile names
         # this home's dispatcher may claim (list or comma-separated string). None = any existing
         # profile is claimable. Set = fail-closed (an empty list claims nothing). Every home has a

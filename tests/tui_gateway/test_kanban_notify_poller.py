@@ -245,9 +245,40 @@ class TestFormatKanbanEventText:
 
 
     def test_timed_out_with_bad_payload_does_not_raise(self):
-        ev = SimpleNamespace(kind="timed_out", payload={"limit_seconds": "not-a-number"})
+        ev = SimpleNamespace(kind="timed_out", payload={"limit_seconds": "not-a-number"}, id=1)
         text = _format_kanban_event_text(self.SUB, self.TASK, ev, "")
         assert "timed out" in text
+
+    # Stop wording: "will retry" only when the dispatcher's event says a retry follows
+    # (t_faeb89d2 follow-up; the verdict is the gateway's kanban_watchers_notifier.stop_is_final).
+    def _stop(self, kind, payload, ev_id=1):
+        return SimpleNamespace(kind=kind, payload=payload, id=ev_id)
+
+    def test_timed_out_promises_retry_only_when_a_retry_follows(self):
+        ev = self._stop("timed_out", {"limit_seconds": 90, "will_retry": True})
+        text = _format_kanban_event_text(self.SUB, self.TASK, ev, "", [ev])
+        assert "timed out" in text and "will retry" in text and "blocked" not in text
+        ev = self._stop("timed_out", {"limit_seconds": 90, "will_retry": False})
+        text = _format_kanban_event_text(self.SUB, self.TASK, ev, "", [ev])
+        assert "timed out" in text and "blocked" in text and "will retry" not in text
+
+    def test_crashed_promises_retry_only_when_a_retry_follows(self):
+        ev = self._stop("crashed", {"will_retry": True})
+        text = _format_kanban_event_text(self.SUB, self.TASK, ev, "", [ev])
+        assert "crashed" in text and "will retry" in text and "blocked" not in text
+        ev = self._stop("crashed", {"will_retry": False})
+        text = _format_kanban_event_text(self.SUB, self.TASK, ev, "", [ev])
+        assert "crashed" in text and "blocked" in text and "will retry" not in text
+
+    def test_stop_without_will_retry_field_follows_the_batch_gave_up(self):
+        # Older events carry no will_retry; the shared rule reads the gave_up that followed in
+        # the same batch, exactly as the gateway notifier words it.
+        stop = self._stop("timed_out", {"limit_seconds": 90}, ev_id=7)
+        gave = self._stop("gave_up", {}, ev_id=8)
+        text = _format_kanban_event_text(self.SUB, self.TASK, stop, "", [stop, gave])
+        assert "blocked" in text and "will retry" not in text
+        text = _format_kanban_event_text(self.SUB, self.TASK, stop, "", [stop])
+        assert "will retry" in text and "blocked" not in text
 
 
 class TestNotificationPollerLoopKanbanWiring:

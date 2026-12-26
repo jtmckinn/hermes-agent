@@ -13,6 +13,7 @@ from persistence.core.errors import AuthorityRefusal
 
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_deadline import park_streak
     from hermes_cli.profiles import resolve_profile_env
     authority, actor = connection.authority, connection.actor
     if not connection.native_owner or 'session:create' not in actor.capabilities:
@@ -42,7 +43,9 @@ def build_kanban_policy(connection, params, config):
                 raise AuthorityRefusal('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
             skills = list(task.skills or ())
-            if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
+            phase = kb._retry_status_for_run(conn, task.id, task.current_run_id)
+            deadline = {'started_at': kb._to_epoch(run['started_at']), 'phase': phase, 'parks': park_streak(conn, task.id)}
+            if phase == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads sdlc-review.
                 skills = list(dict.fromkeys([*skills, 'sdlc-review']))
     except (ValueError, OSError, sqlite3.Error) as exc:
@@ -54,12 +57,79 @@ def build_kanban_policy(connection, params, config):
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
         goal_text='\n\n'.join(p for p in (task.title, task.body) if p), context=context,
-        max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True)
+        max_runtime_seconds=task.max_runtime_seconds, deadline=deadline, no_fallback=task.no_fallback, accept_hooks=True)
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
     return replace(policy, source='kanban', platform='cli', toolsets=tuple(sorted(set(policy.toolsets) | {'kanban'})),
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
+
+
+def _kanban_named_provider_config(task, config):
+    """Freeze the launch owner's exact shared named route into a routed profile's Kanban policy.
+
+    Profile config stays standalone. The one host-owned exception is an explicit ``custom:<name>``
+    Kanban route: the launch profile's provider registry owns that shared endpoint and credential,
+    while the managed worker may read only its frozen policy. Copy only the selected entry (never the
+    provider table), once at admission; bare custom, built-ins, profile-owned entries, collisions and
+    unknown names stay unchanged. This preserves exact-attempt retries and prevents child-side global
+    config or cross-profile credential lookup.
+    """
+    from copy import deepcopy
+    from pathlib import Path
+    from hermes_constants import get_hermes_home, get_process_hermes_home
+    from hermes_cli.runtime_provider_custom import _get_named_custom_provider, named_custom_provider_config_path
+
+    model = config.get('model') if isinstance(config.get('model'), dict) else {}
+    provider = str(task.provider_override or model.get('provider') or '').strip()
+    if not provider.lower().startswith('custom:') or named_custom_provider_config_path(provider, config) is not None:
+        return config
+    launch_home, profile_home = Path(get_process_hermes_home()), Path(get_hermes_home())
+    if launch_home.resolve() == profile_home.resolve():
+        return config
+
+    from gateway.run import _load_gateway_config
+    from tui_gateway.launch_profile_policy import profile_config_scope
+    with profile_config_scope(launch_home):
+        shared = _load_gateway_config(launch_home / 'config.yaml')
+        path = named_custom_provider_config_path(provider, shared)
+        resolved = _get_named_custom_provider(provider, config=shared) if path is not None else None
+    if path is None or resolved is None:
+        return config
+
+    section, key = path
+    source = shared.get(section)
+    if not isinstance(source, (dict, list)):
+        return config
+    try:
+        entry = deepcopy(source[key])
+    except (KeyError, IndexError, TypeError):
+        return config
+    if not isinstance(entry, dict):
+        return config
+    # ``key_env`` is resolved in the launch owner's secret scope above. Freeze that one value through
+    # build_policy's existing private-secret path; it never enters request JSON or another entry.
+    if resolved.get('api_key'):
+        entry['api_key'] = resolved['api_key']
+
+    frozen = deepcopy(config)
+    if section == 'providers':
+        entries = frozen.get(section)
+        if entries is None:
+            entries = frozen[section] = {}
+        if not isinstance(entries, dict) or key in entries:
+            return config
+        entries[key] = entry
+    elif section == 'custom_providers':
+        entries = frozen.get(section)
+        if entries is None:
+            entries = frozen[section] = []
+        if not isinstance(entries, list):
+            return config
+        entries.append(entry)
+    else:
+        return config
+    return frozen
 
 
 def kanban_launch_policy(task, cwd, config, private=None):
@@ -68,6 +138,7 @@ def kanban_launch_policy(task, cwd, config, private=None):
     can name one, before a receipt or a worker exists."""
     from gateway.session_policy import build_policy
     from hermes_cli.kanban_worker_preflight import missing_model_detail, task_model
+    config = _kanban_named_provider_config(task, config)
     params = {'source': 'cli', 'cwd': cwd}
     for name, value in (('model', task.model_override), ('provider', task.provider_override), ('reasoning', task.reasoning_effort)):
         if value:
@@ -165,7 +236,7 @@ async def run_task(connection, params):
     return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
 
 
-def bind_worker_context(frame):
+def bind_worker_context(frame, *, fence_identity=None):
     """Only the adopted private exec calls this, before tool discovery imports."""
     import os
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
@@ -201,8 +272,19 @@ def bind_worker_context(frame):
             # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
             from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
             fingerprint = _process_fingerprint(os.getpid()) or UNVERIFIED_WORKER_FINGERPRINT
-            kb._append_event(conn, task.id, 'worker_bound', {'pid': os.getpid(), 'claim_lock': context['claim_lock'],
-                             'started_at': fingerprint}, run_id=context['run_id'])
+            bound = {
+                'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'started_at': fingerprint,
+            }
+            from tools import worker_terminal_fence
+            if worker_terminal_fence.is_supported_platform():
+                if not isinstance(fence_identity, dict) or fence_identity.get('pid') != os.getpid():
+                    raise AuthorityRefusal('managed_worker_fence_unbound')
+                bound.update(
+                    fence_version=2, start_ticks=fence_identity.get('start_ticks'),
+                    boot_id=fence_identity.get('boot_id'),
+                    clock_ticks_per_second=fence_identity.get('clock_ticks_per_second'),
+                )
+            kb._append_event(conn, task.id, 'worker_bound', bound, run_id=context['run_id'])
             claimed = conn.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' ORDER BY id DESC LIMIT 1",
                                    (task.id, context['run_id'])).fetchone()
     # Heartbeats extend the claim by the TTL the dispatcher claimed it with (a spawned worker
@@ -278,6 +360,26 @@ def _worker_workspace(frame):
         clear_session_vars(tokens)
 
 
+# The provider turned the request away on quota or credit. An outage is not a refusal and still requeues.
+_ROUTE_REFUSED_REASONS = frozenset({'billing', 'rate_limit', 'upstream_rate_limit'})
+
+
+def _card_exit_code(context, result=None, exc=None):
+    """``turn_exit_code`` for one card attempt. A ``no_fallback`` card has nowhere else to go, so a refusal
+    of its route is terminal: the dispatcher blocks it on this run with the provider's error, where a
+    quota wall would requeue it on a cooldown indefinitely and never surface."""
+    from hermes_cli.turn_exit import (
+        TERMINAL_PROVIDER_REASONS, TRANSIENT_PROVIDER_REASONS, credential_failure_flags, turn_exit_code)
+    flags = credential_failure_flags(exc) if exc is not None else {}
+    if not context.get('no_fallback'):
+        return turn_exit_code(result, kanban_worker=True, **flags)
+    if flags.pop('credentials_rate_limited', False):
+        flags['credentials_terminal'] = True
+    return turn_exit_code(result, kanban_worker=True, **flags,
+                          transient_reasons=TRANSIENT_PROVIDER_REASONS - _ROUTE_REFUSED_REASONS,
+                          terminal_reasons=TERMINAL_PROVIDER_REASONS | _ROUTE_REFUSED_REASONS)
+
+
 def _run_worker_turns(agent, frame, history):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
@@ -297,11 +399,12 @@ def _run_worker_turns(agent, frame, history):
                                           **persist, **display,
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output, steer = 1, '', None
+    from agent.kanban_deadline import deadline_from_context
+    agent._kanban_deadline = deadline_from_context(context, getattr(agent, 'run_budget_seconds', None))
     try:
         result = _run_task_turns(agent, frame, history, context)
-        code = turn_exit_code(result, kanban_worker=True)
+        code = _card_exit_code(context, result)
         if isinstance(result, dict):
             # Redact before the tail cut: a cut through a PEM header or a token prefix
             # leaves a body the redactor no longer recognises.
@@ -312,7 +415,7 @@ def _run_worker_turns(agent, frame, history):
             steer = kb.redact_review_value(str(result.get('pending_steer') or '').strip()) or None
         return result
     except Exception as exc:
-        code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
+        code = _card_exit_code(context, exc=exc)
         raise
     finally:
         _record_worker_result(context, code, last_output, steer)
@@ -324,8 +427,10 @@ def record_start_failure(frame, exc):
     context = json.loads(frame['policy'].get('kanban_json') or 'null')
     if context is None:
         return
-    from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
-    _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
+    from hermes_cli import kanban_db as kb
+    # The provider's own words reach the card through the worker log; without them a spent quota reads
+    # as a bad credential. Redact before the tail cut, as for a reply.
+    _record_worker_result(context, _card_exit_code(context, exc=exc), kb.redact_review_value(str(exc))[-500:])
 
 
 def _record_worker_result(context, code, last_output, pending_steer=None):
@@ -434,7 +539,8 @@ def _run_card_turn(agent, context, prompt, history, **author):
     task, as the person's literal text, while this frame's bound claim is live. Taken off the result
     before its turn runs, so a turn that raises never delivers it twice. With the claim gone the
     steer stays on the returned result: never run under an unprovable claim, never overwritten."""
-    result = agent.run_conversation(prompt, conversation_history=history, **author)
+    from agent.kanban_deadline import with_due_notice
+    result = agent.run_conversation(with_due_notice(agent, prompt), conversation_history=history, **author)
     while _holds_steer(result):
         if not _bound_claim_is_live(context):
             return result

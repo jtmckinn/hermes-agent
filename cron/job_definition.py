@@ -25,6 +25,7 @@ JOB_DEFINITION_FIELDS = frozenset({
     "schedule", "schedule_display", "deliver", "origin", "enabled_toolsets", TOOLSETS_DEFAULTED,
     "workdir", "attach_to_session", "reasoning_effort", "failure_deliver",
     "timezone", "grace_minutes", "jitter_seconds", "catch_up", "wrap_response",
+    "wake_gate",
 })
 
 

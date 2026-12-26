@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import kanban_db_dispatch
+from hermes_cli.kanban_db import Task
 from terminal_backends.terminal_scope import get_terminal_scope
 
 
@@ -20,9 +21,57 @@ class _StopSpawn(Exception):
     """Abort ``_default_spawn`` after the env is built so no worker process is created."""
 
 
+def _isolate_spawn(monkeypatch) -> None:
+    """Keep the spawn-env builder off host facts these credential-scoping assertions don't own.
+
+    Two ambient host details reach ``_default_spawn`` and decide nothing about whose credentials
+    a worker gets:
+
+    * The install-bin resolver first asks whether the checkout is a sealed payload by probing
+      ``manifest.json`` BESIDE the checkout. On a default install (``install.sh`` puts the repo
+      at ``$HERMES_HOME/hermes-agent``) that probe reads inside the REAL home, which the suite's
+      HomeIOGuard refuses by design. Stubbing the resolver to ``None`` is "no managed install
+      found" — the same isolation tests/tools/test_persist_on_release.py and
+      tests/tools/test_worker_terminal_fence.py apply for the same documented reason.
+    * The secret scrub's PYTHONPATH pass asks the same question a second time, one layer down:
+      ``_get_hermes_site_packages`` → ``_validated_runtime_venv`` → ``pm.environments.payload_venv``
+      reads ``<repo>/../manifest.json`` to decide whether the tree ships its own venv. Same probe,
+      same refusal (its ``except`` covers ``RuntimeError``/``OSError``, not the guard's
+      ``AssertionError``). ``None`` is that function's honest answer for a plain checkout — no PM
+      runtime facts, no payload manifest, and a ``.venv`` that is not the legacy ``<repo>/venv``
+      layout — so pinning it removes the read, never the behaviour under test.
+    * ``INVOCATION_ID`` is what tells a spawn it is a child of a managed systemd gateway. A
+      fixture worker is not one, so without it the restart-safe wrap resolves to the
+      ``in_process`` no-op instead of whatever scope the dispatching host happens to run in.
+    """
+    from terminal_backends import local as local_env, local_pythonpath
+
+    monkeypatch.setattr(local_env, "_resolve_hermes_bin_dir", lambda: None)
+    monkeypatch.setattr(local_pythonpath, "_validated_runtime_venv", lambda env: None)
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+
+
+def _claimed_task(task_id: str = "t1", assignee: str = "b") -> "Task":
+    """A task exactly as ``claim_task`` leaves it, which is the only shape a spawn ever sees.
+
+    ``current_run_id`` is not decoration: the claim mints the run row and pins it on the task
+    before any spawn, and the run guard in ``_restart_safe_worker_argv`` refuses to scope a
+    worker it cannot attribute to a run whenever the host is under systemd. A fixture Task that
+    omits it is not a claimed task, and the guard rightly refuses it.
+    """
+    from hermes_cli.kanban_db import Task
+
+    return Task(
+        id=task_id, title="t", body=None, assignee=assignee, status="claimed", priority=0,
+        created_by=None, created_at=0, started_at=None, completed_at=None,
+        workspace_kind="dir", workspace_path=None, claim_lock="dispatcher-1:1",
+        claim_expires=None, tenant=None, current_run_id=1)
+
+
 @pytest.fixture
 def profile_b(tmp_path, monkeypatch):
     """A fake HOME so ``profiles/`` never resolves to the live install (see hermes-agent-dev)."""
+    _isolate_spawn(monkeypatch)
     launch = tmp_path / "fakehome" / ".hermes"
     served = launch / "profiles" / "b"
     served.mkdir(parents=True)
@@ -47,9 +96,9 @@ def test_worker_profile_scope_installs_the_assigned_profiles_terminal_policy(pro
 
 def _spawn_env_for_profile_b(monkeypatch, tmp_path):
     """Run ``_default_spawn`` far enough to capture the worker env, never spawning anything."""
-    from hermes_cli.kanban_db import Task
     from gateway import systemd_scope
 
+    _isolate_spawn(monkeypatch)
     captured: list[dict] = []
 
     def _capture(env):
@@ -58,13 +107,8 @@ def _spawn_env_for_profile_b(monkeypatch, tmp_path):
 
     monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", _capture)
 
-    task = Task(
-        id="t1", title="t", body=None, assignee="b", status="claimed", priority=0,
-        created_by=None, created_at=0, started_at=None, completed_at=None,
-        workspace_kind="dir", workspace_path=None, claim_lock=None, claim_expires=None,
-        tenant=None)
     with pytest.raises(_StopSpawn):
-        kanban_db_dispatch._default_spawn(task, str(tmp_path / "ws"))
+        kanban_db_dispatch._default_spawn(_claimed_task(), str(tmp_path / "ws"))
     assert captured, "_default_spawn never built a worker env"
     return captured[0]
 
@@ -82,11 +126,11 @@ def test_launch_profiles_own_worker_keeps_its_credentials(tmp_path, monkeypatch)
     """Control: a worker for the LAUNCH profile is not acting for another tenant."""
     launch = tmp_path / "fakehome" / ".hermes"
     (launch / "profiles").mkdir(parents=True)
+    _isolate_spawn(monkeypatch)
     monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
     monkeypatch.setenv("HERMES_HOME", str(launch))
     monkeypatch.setenv("OPENAI_API_KEY", "dispatcher-launch-key")
 
-    from hermes_cli.kanban_db import Task
     from gateway import systemd_scope
 
     captured: list[dict] = []
@@ -96,15 +140,39 @@ def test_launch_profiles_own_worker_keeps_its_credentials(tmp_path, monkeypatch)
         raise _StopSpawn
 
     monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", _capture)
-    task = Task(
-        id="t1", title="t", body=None, assignee="default", status="claimed", priority=0,
-        created_by=None, created_at=0, started_at=None, completed_at=None,
-        workspace_kind="dir", workspace_path=None, claim_lock=None, claim_expires=None,
-        tenant=None)
     with pytest.raises(_StopSpawn):
-        kanban_db_dispatch._default_spawn(task, str(tmp_path / "ws"))
+        kanban_db_dispatch._default_spawn(
+            _claimed_task(assignee="default"), str(tmp_path / "ws"))
 
     assert captured and captured[0].get("OPENAI_API_KEY") == "dispatcher-launch-key"
+    # The claim's run id is pinned into the worker env: it is what makes the worker and its
+    # scoped cgroup attributable to this attempt (see _restart_safe_worker_argv below).
+    assert captured[0].get("HERMES_KANBAN_RUN_ID") == "1"
+
+
+def test_spawn_refuses_a_worker_that_no_run_can_be_attributed_to(tmp_path, monkeypatch):
+    """The run guard the fixtures must satisfy: under a systemd topology a worker with no run
+    id is refused rather than silently scoped to an unattributable cgroup suffix.
+
+    ``current_run_id`` is pinned by ``claim_task`` before any spawn, so this is a contract the
+    spawn path may rely on — a fixture Task without it is not a claimed task.
+    """
+    from gateway import systemd_scope
+
+    launch = tmp_path / "fakehome" / ".hermes"
+    (launch / "profiles").mkdir(parents=True)
+    _isolate_spawn(monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
+    monkeypatch.setenv("HERMES_HOME", str(launch))
+    # A managed gateway: under systemd, and the user scope is what makes the wrap possible.
+    monkeypatch.setenv("INVOCATION_ID", "11111111111111111111111111111111")
+    monkeypatch.setattr(systemd_scope, "_systemd_run_user_scope_available", lambda: True)
+    monkeypatch.setattr(systemd_scope, "systemd_user_bus_env", lambda env: env)
+
+    unclaimed = _claimed_task(assignee="default")
+    object.__setattr__(unclaimed, "current_run_id", None)
+    with pytest.raises(RuntimeError, match="no current run id"):
+        kanban_db_dispatch._default_spawn(unclaimed, str(tmp_path / "ws"))
 
 
 def test_worker_for_another_profile_can_still_import_hermes(profile_b, tmp_path, monkeypatch):
@@ -115,7 +183,6 @@ def test_worker_for_another_profile_can_still_import_hermes(profile_b, tmp_path,
     monkeypatch.setenv("PYTHONPATH", str(repo_root))
     env = _spawn_env_for_profile_b(monkeypatch, tmp_path)
     assert str(repo_root) in env.get("PYTHONPATH", "").split(os.pathsep)
-
 
 
 def test_worker_for_another_profile_keeps_the_instance_config_deployment(profile_b, tmp_path, monkeypatch):

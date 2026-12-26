@@ -12,7 +12,9 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, List, Optional
@@ -774,21 +776,138 @@ def _get_standalone_send_timeout() -> int:
         return 60
 
 
-def bot_chat_message(job: dict, content: str) -> str:
+def park_age_note(age_s) -> Optional[str]:
+    """The park-age stamp a park/redrive hand-off puts into the admitted envelope, or None.
+
+    A parked output that lands an hour late must not arrive wearing fresh-receipt freshness
+    (card t_0a2a9f05: a one-shot ``in ~1 minute`` announce was redriven four times, byte-identical,
+    ~70 min after the change it announced had already completed, and receipt-watching readers took
+    each fresh receipt file as fresh signal). None means ``no note``: an undated payload is never
+    dressed in an age that was not measured for it, and a sub-minute wait has no age to state.
+    The stamp is envelope-header text only — never a rewrite of the payload body — and every
+    durable identity comparison reads receipts back through :func:`strip_park_note`.
+    """
+    if age_s is None or age_s < 60:
+        return None
+    return f"parked {int(age_s // 60)}m, re-delivered {time.strftime('%H:%M %z')}"
+
+
+# The exact segment ``park_age_note`` inserts between the occurrence stamp and the fixed
+# ``— scheduled job`` suffix. The lookahead pins it inside the envelope header, so payload body
+# text that merely resembles a note can never be stripped away.
+_PARK_NOTE_RE = re.compile(
+    r" — parked \d+m, re-delivered \d{2}:\d{2}(?: [+\-]\d{4})?(?= — scheduled job)"
+)
+
+
+def strip_park_note(message: str) -> str:
+    """The envelope as it was BEFORE a park hand-off annotated it.
+
+    The parked payload's identity is its ORIGINAL envelope: the occurrence ledger's digest and the
+    delivery leg's receipt comparison are both computed before any redrive happens, so each one
+    re-reads an annotated receipt through this strip to recognise it as the same delivery. Stripping
+    is header-scoped (text before the blank line); a body that contains a lookalike segment is
+    returned byte-identical.
+    """
+    head, sep, rest = message.partition("\n\n")
+    return _PARK_NOTE_RE.sub("", head, count=1) + sep + rest
+
+
+def bot_chat_message(job: dict, content: str, *, park_note: Optional[str] = None) -> str:
     """The inbound Bot Chat turn text for one cron output.
 
     Outward lane: this text becomes an inbound turn in another profile's Bot Chat through the
     live owner's durable admission record, so it gets the same fail-closed scrub as the chat
     message and the session mirror; the admitted record carries the scrubbed copy, never the raw
-    output.
+    output. ``park_note`` (see :func:`park_age_note`) is inserted into the header only at a park
+    hand-off; the payload body and every stored identity digest keep the un-annotated envelope.
     """
     content = _redact_cron_payload(content, "bot-chat payload")
     job_name = _redact_cron_payload(job.get("name", job.get("id", "?")), "job name")
+    # The authority coalesces byte-identical envelopes inside its pin-grace
+    # window. Distinct report occurrences must remain distinct even when an
+    # older identical report settled late. Parks retain this execution stamp.
+    # The run time lets a reader (and ``gateway.late_report``) tell a queued copy from a live one.
+    ran_at = f", run at {job['_report_ran_at']}" if job.get("_report_ran_at") else ""
+    occurrence = (f" (execution {job['execution_id']}){ran_at}" if job.get("execution_id") else "")
+    note = f" — {park_note}" if park_note else ""
     return (
-        f'[Cronjob "{job_name}" output — '
-        f"scheduled job, not the user. Review it, act on anything that needs action, and "
-        f"summarize for the chat.]\n\n{content}"
+        f'[Cronjob "{job_name}" output{occurrence}{note} — '
+        f"scheduled job, not the user. Review it and act on anything that needs action. "
+        f"Write a chat reply only when something needs action or changed; when nothing does, "
+        f"reply with exactly NO_REPLY (the gateway delivers it silently).]\n\n{content}"
     )
+
+
+def _report_ran_at(job: dict) -> Optional[str]:
+    """When this output's run was claimed, from its ledger row: the same value on every hand-off of
+    one execution, so it never changes the message (and so the delivery id). None when unknown."""
+    if not job.get("execution_id"):
+        return None
+    from datetime import datetime
+    try:
+        from cron.executions import get_execution
+        row = get_execution(str(job["execution_id"]))
+        return datetime.fromisoformat(row["claimed_at"]).isoformat(timespec="seconds") if row else None
+    except Exception:  # a missing stamp must never cost the report itself
+        logger.warning("Job '%s': run time unavailable for its Bot Chat report", job.get("id", "?"), exc_info=True)
+        return None
+
+
+def _owner_state_refusals() -> frozenset:
+    """The gateway's own set of refusals that promise a same-id resend.
+
+    Single semantic owner: ``gateway.session_bot.OWNER_STATE_REFUSALS`` is what makes the authority
+    withdraw its pin and re-admit this delivery id later, so cron must not keep its own opinion of
+    which refusals are retryable. The literal below is only a fallback for an environment where the
+    gateway module is not importable (a cron-only harness), and the contract test keeps the two in
+    step so drift is caught by a test rather than by a lost alert.
+    """
+    try:
+        from gateway.session_bot import OWNER_STATE_REFUSALS
+        return OWNER_STATE_REFUSALS
+    except Exception:  # noqa: BLE001 - an unimportable gateway must not break delivery reporting
+        return _OWNER_STATE_REFUSALS_FALLBACK
+
+
+_OWNER_STATE_REFUSALS_FALLBACK = frozenset({
+    "queue_full", "runtime_draining", "runtime_retired", "stale_epoch", "stale_generation",
+    "storage_unavailable", "runtime_coordination_required", "session_busy", "not_found",
+})
+
+
+def _wire_reason_code(exc: BaseException, vocabulary=None) -> str:
+    """The bounded wire code of an owner refusal, from whichever side of the boundary it arrived.
+
+    Inside the gateway process the authority refuses with ``AuthorityRefusal`` and carries the code
+    on ``.reason``. A cron producer is a CLIENT: the refusal crosses the RPC boundary as
+    ``GatewayRPCError``, whose documented contract is that ``str(exc)`` IS the bounded reason code
+    (``.code`` is the JSON-RPC number, ``.data`` the scalar extras). Reading only ``.reason`` was the
+    follow-up defect found by the first live saturation proof (2026-12-11, 32/32 pinned Bot Chat):
+    the caller saw ``GatewayRPCError('queue_full')`` with no such attribute, took the terminal
+    fallthrough, and the alert was still booked ``delivery_failed`` with nothing parked.
+
+    Only a code in the authority's own closed vocabulary is ever returned, so arbitrary exception
+    text can never turn a real rejection into a park. ``vocabulary`` widens that set (the quarantine
+    lane classifies ``admission_conflict`` / ``admission_started``, which the parking set omits by
+    design because the same id will NOT admit later).
+    """
+    allowed = _owner_state_refusals() if vocabulary is None else frozenset(vocabulary)
+    data = getattr(exc, "data", None)
+    for value in (getattr(exc, "reason", None),
+                  data.get("reason") if isinstance(data, dict) else None,
+                  str(exc)):
+        text = str(value or "").strip()
+        if text and text in allowed:
+            return text
+    return ""
+
+
+def _refusal_cause(exc: BaseException) -> str:
+    """``": <detail>"`` when the refusal names its cause (in process or over RPC), for the log line only."""
+    data = getattr(exc, "data", None)
+    detail = getattr(exc, "detail", None) or (data.get("detail") if isinstance(data, dict) else None)
+    return f": {detail}" if detail else ""
 
 
 def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
@@ -813,10 +932,38 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
 
     job_id = job.get("id", "?")
     profile_label = profile or "(own)"
+    # Every durable recovery copy must contain the same scrubbed body as the
+    # admitted envelope, not a second unredacted copy of script/model output.
+    content = _redact_cron_payload(content, "bot-chat recovery payload")
+    # Recovery copies keep this stamp with the job; a copy stored without one renders as it was sent.
+    ran_at = _report_ran_at(job)
+    if ran_at:
+        job["_report_ran_at"] = ran_at  # in place: callers read the receipts back from this dict
+    else:
+        job.pop("_report_ran_at", None)
     message = bot_chat_message(job, content)
+    # Bound before the try: the transient-refusal handler below parks under the SAME id it was
+    # refused with, and an exception raised earlier must not invent an unbound one.
+    key = home = target = None
+    tracked = False
     try:
         source_home = get_hermes_home().resolve()
         home = (get_profile_dir(profile) if profile else source_home).resolve()
+        # Opt-in wake gate (t_7e89faf3): an exact-repeat of a previously ADMITTED line is a
+        # durable suppressed disposition, never a send. Anything the gate cannot fully see
+        # (no block, unreadable ledger, write failure, empty output) wakes — see
+        # cron/wake_gate.py. The ledger records only after settled admission, so a parked
+        # payload that never admitted can never be suppressed as a "repeat" on its redrive.
+        from cron.wake_gate import evaluate as _wake_gate_evaluate
+        _gate_wake, _gate_reason = _wake_gate_evaluate(job, content, home)
+        if not _gate_wake:
+            job.setdefault("_bot_chat_delivery_receipts", {})[
+                f"bot-chat:{profile_label}"] = {
+                "status": "wake_gate_suppressed", "reason": _gate_reason}
+            job["_notification_all_targets_suppressed"] = True
+            logger.info("Job '%s': wake-gate suppressed Bot Chat %s delivery (%s)",
+                        job_id, profile_label, _gate_reason)
+            return None
         from gateway.warning_notifications import warning_notifications_enabled
         from hermes_cli.config_effective import load_user_config_effective
         suppress_notification = for_failure and not warning_notifications_enabled(
@@ -828,9 +975,14 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
         if not run_id:
             run_id = job.setdefault("_bot_chat_run_id", uuid.uuid4().hex)
         key = hashlib.sha256(json.dumps(
-            [str(source_home), job_id, str(run_id), str(home)],
+            [str(source_home), job_id, str(run_id), str(home),
+             "diagnostic" if for_failure else "result",
+             hashlib.sha256(message.encode("utf-8")).hexdigest()],
             ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8")).hexdigest()
+        from cron.bot_chat_occurrences import prepare
+        prepare(key, job, content, home, message, for_failure=for_failure)
+        tracked = True
         # Read BEFORE discovery: the previous owner may have exited after accepting.
         receipt = read_delivery_result(home, key)
         target = f"bot-chat:{profile_label}"
@@ -856,21 +1008,91 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
                 if (why := deferrable_failure(exc)) is None:
                     raise  # possibly admitted: keeps the unverified outcome
                 return park(job, key, content, home, target, for_failure=for_failure, why=why)
-        if (receipt["message"] != message
+        if ((receipt["message"] != message
+             and strip_park_note(str(receipt["message"])) != message)
                 or receipt.get("notification_category", "result") != ("diagnostic" if for_failure else "result")):
-            raise ValueError("delivery id already belongs to a different payload")
+            # The id is already pinned to another payload. Before 2026-12-15 this raised, fell
+            # through to the terminal branch below, and the alert was booked ``delivery_failed``
+            # with nothing kept (measured: llmops ``bd0d8cdc4fc2``, the paiton-ghcr image-tag
+            # watch, died on exactly this string). The payload is now quarantined explicitly: a
+            # durable record, bounded fresh-id redelivery, and an unverified status that names the state.
+            from cron.bot_chat_legacy import quarantine
+            quarantined = quarantine(key, job, content, home, for_failure=for_failure,
+                                     reason="payload_conflict")
+            job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
+                "status": "quarantined", "delivery_id": key, "reason": "payload_conflict",
+                "replay": True}
+            logger.warning("Job '%s': Bot Chat %s delivery id %s belongs to a different payload — "
+                           "payload %s under the same id", job_id, profile_label, key,
+                           "quarantined for bounded redelivery" if quarantined else "already quarantined")
+            return (f"{target} quarantined (receipt {key}): delivery id already belongs to a "
+                    "different payload; the alert is held in cron/bot_chat_quarantine for "
+                    "bounded fresh-id redelivery")
         status = receipt["status"]
         receipts = job.setdefault("_bot_chat_delivery_receipts", {})
         receipts[target] = {"status": status, "delivery_id": key}
         logger.info("Job '%s': Bot Chat %s receipt=%s status=%s",
                     job_id, profile_label, key, status)
         if status == "settled":
+            from cron.wake_gate import record as _wake_gate_record
+            _wake_gate_record(job, content, home)
             return None
         detail = ("completion unverified; do not resend" if status in ("queued", "claimed")
                   else receipt.get("error") or receipt.get("reason") or "not completed")
         return f"{target} {status} (receipt {key}): {detail}"
     except Exception as exc:
+        # A refusal about the TARGET's state (its inbound FIFO at the admission cap, a drain for a
+        # restart/update, a fenced epoch, storage) commits nothing under this id: the authority
+        # withdraws the pin precisely so the same id admits later. Until 2026-12-11 cron called that
+        # terminal, so every alert aimed at a busy Bot Chat was lost with no retry (measured: two
+        # real Facebook auth-drift alerts plus this lane's own watch pages, FIFO pinned 32/32). Park
+        # it under the same id like the not-running case and let a later tick hand it off. A refusal
+        # marked ``admitted=False`` keeps its explicit unverified string: its outcome is unknown, so
+        # parking it could double-send, and only ``settle`` can tell a no-send from an admission.
+        reason = _wire_reason_code(exc)
+        # A CONFLICT is not a busy target. ``admission_conflict`` / ``admission_started`` say this
+        # delivery id is spent or bound to another payload, so the parking lane's promise ("the
+        # same id admits later") cannot hold and re-offering it would spin forever. Book the payload
+        # into the quarantine lane: a durable explicit state, bounded fresh-id redelivery for the refusals
+        # that prove no wake exists, with no replay of uncertain admissions.
+        from cron.bot_chat_legacy import (
+            QUARANTINE_REFUSALS, QUARANTINE_REPLAY_REFUSALS,
+            quarantine as quarantine_payload)
+        conflict = _wire_reason_code(exc, QUARANTINE_REFUSALS)
+        if conflict and key and home and target:
+            unconfirmed = getattr(exc, "admitted", True) is False
+            quarantine_payload(key, job, content, home, for_failure=for_failure, reason=conflict,
+                               replay=False if unconfirmed else None)
+            # A quarantine with a replay still outstanding is a HELD delivery; one whose allowed
+            # attempt is spent (or refused as ``admission_started``) is terminal and must book as
+            # the failed delivery it is, with the record kept as evidence.
+            replay_pending = not unconfirmed and conflict in QUARANTINE_REPLAY_REFUSALS
+            job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
+                "status": "quarantined", "delivery_id": key, "reason": conflict,
+                "replay": replay_pending}
+            logger.warning("Job '%s': Bot Chat %s refused (%s%s) — payload quarantined under "
+                           "receipt %s (%s)", job_id, profile_label, conflict,
+                           _refusal_cause(exc), key,
+                           "no replay: outcome unconfirmed" if unconfirmed
+                           else "bounded fresh-id redelivery pending")
+            return (f"{target} quarantined (receipt {key}): target Bot Chat refused ({conflict}); "
+                    + ("the outcome is unconfirmed, so the alert is held as evidence without a replay"
+                       if unconfirmed else
+                       "the alert is held in cron/bot_chat_quarantine for bounded fresh-id redelivery"))
+        if (reason and getattr(exc, "admitted", True) is not False and key and home and target):
+            from cron.bot_chat_legacy import defer
+            defer(key, job, content, home, for_failure=for_failure)
+            job.setdefault("_bot_chat_delivery_receipts", {})[target] = {
+                "status": "queued", "delivery_id": key}
+            logger.warning("Job '%s': Bot Chat %s refused (%s%s) — parked under receipt %s for a later "
+                           "tick", job_id, profile_label, reason, _refusal_cause(exc), key)
+            return f"{target} queued (receipt {key}): target Bot Chat refused ({reason}); admitted once it clears"
+        logger.warning("Job '%s': Bot Chat %s delivery unverified: %s", job_id, profile_label, exc)
         return f"bot-chat delivery to profile '{profile_label}' unverified: {exc}"
+    finally:
+        if tracked and key and job.get("execution_id"):
+            from cron.bot_chat_occurrences import note_result
+            note_result(key, job.get("_bot_chat_delivery_receipts", {}).get(target))
 
 
 def _normalize_deliver_value(deliver) -> str:
@@ -1129,9 +1351,15 @@ def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
     queued = {target: receipt for target, receipt in
               job.get("_bot_chat_delivery_receipts", {}).items()
               if receipt["status"] in ("queued", "claimed")} or None
+    # A quarantine is neither queued nor settled: it is an explicit held state that the operator
+    # (and the cron drop-watch) must be able to see on the job without reading logs.
+    quarantined = {target: receipt for target, receipt in
+                   job.get("_bot_chat_delivery_receipts", {}).items()
+                   if receipt["status"] == "quarantined"} or None
     reached_none = job.pop("_delivery_reached_none", None) or None
     values = {key: value for key, value in {
         "last_delivery_unverified": new_value, "last_delivery_queued": queued,
+        "last_delivery_quarantined": quarantined,
         "last_delivery_reached_none": reached_none,
         "last_delivery_reached_none_execution_id": job.get("execution_id") if reached_none else None,
     }.items() if (job.get(key) or None) != value}
@@ -1936,15 +2164,23 @@ def _deliver_result(
             bot_chat_error = _deliver_to_bot_chat(job, content, target["chat_id"], for_failure=for_failure)
             suppressed_targets += job.pop("_notification_all_targets_suppressed", False)
             receipt = None
+            held = False
             if bot_chat_error:
                 receipt_target = f"bot-chat:{target['chat_id'] or '(own)'}"
                 receipt = job.get("_bot_chat_delivery_receipts", {}).get(receipt_target)
-                if not receipt or receipt["status"] not in ("queued", "claimed"):
+                # A quarantined payload with its single replay still outstanding is HELD, like a
+                # queued send: booking the run ``delivery_failed`` — which means "nothing will
+                # happen" — would be the lie that hid 39-41 stuck alert legs on 2026-12-14. A
+                # spent-replay quarantine is terminal and books as failed, with the record kept.
+                held = bool(receipt) and (receipt["status"] in ("queued", "claimed")
+                                          or (receipt["status"] == "quarantined"
+                                              and receipt.get("replay")))
+                if not held:
                     delivery_errors.append(bot_chat_error)
                 if receipt and receipt["status"] == "ambiguous":
                     unverified_targets.append(bot_chat_error)
             # A queued, claimed or ambiguous send may still arrive; anything else reached nobody.
-            reached += not bot_chat_error or bool(receipt and receipt["status"] in ("queued", "claimed", "ambiguous"))
+            reached += not bot_chat_error or held
             continue
         if target["platform"] in (ROOM_PLATFORM, _inbox.INBOX_PLATFORM):  # local stores, no adapter
             store_error = (deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
@@ -1983,6 +2219,9 @@ def _deliver_result(
         delivery_errors.extend(policy_drop_errors)
     job["_delivery_reached_none"] = bool(delivery_errors) and not reached
     _record_delivery_verification(job, unverified_targets)
+    from cron.bot_chat_occurrences import finalize_targets
+    finalize_targets(job, targets, skipped=bool(skipped or policy_drop_errors),
+                     errors=bool(delivery_errors), unverified=bool(unverified_targets))
     return "; ".join(delivery_errors) if delivery_errors else None
 
 

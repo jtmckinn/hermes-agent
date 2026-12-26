@@ -314,6 +314,11 @@ KANBAN_RATE_LIMIT_EXIT_CODE = 75
 # the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
 KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
 
+# Worker exit "provider content policy rejected this exact context": repeating the unchanged
+# whole card is not useful, so preserve a typed terminal outcome and park it after one attempt.
+# 77 == BSD EX_NOPERM.
+KANBAN_CONTENT_POLICY_EXIT_CODE = 77
+
 
 def _resolve_crash_grace_seconds() -> int:
     """``HERMES_KANBAN_CRASH_GRACE_SECONDS`` (0 = immediate, for tests) else default."""
@@ -626,6 +631,7 @@ class Task:
     skills: Optional[list] = None            # None = defaults only; [] = explicitly none
     model_override: Optional[str] = None
     provider_override: Optional[str] = None  # provider ``model_override`` belongs to
+    no_fallback: bool = False                # pinned route only: the worker gets no fallback chain
     reasoning_effort: Optional[str] = None   # VALID_REASONING_EFFORTS | "none"; NULL = profile's
     # Breaker trip count; None -> ``kanban.failure_limit`` -> DEFAULT_FAILURE_LIMIT.
     max_retries: Optional[int] = None
@@ -638,6 +644,8 @@ class Task:
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
     completion_contract: Optional[str] = None
+    # Explicit urgent mark for the bounded urgent admission lane (SCHEMA_SQL).
+    urgent: bool = False
     scheduled_until: Optional[int] = None    # epoch wake deadline of a ``scheduled`` park
 
     @classmethod
@@ -657,6 +665,8 @@ class Task:
             skills=skills_value,
             goal_mode=bool(g("goal_mode")),
             block_recurrences=int(g("block_recurrences") or 0),
+            urgent=bool(g("urgent")),
+            no_fallback=bool(g("no_fallback")),
         )
 
 
@@ -835,6 +845,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- worker resolves the model against the right backend instead of the
     -- profile's configured provider. NULL = profile provider.
     provider_override    TEXT,
+    -- 1 = the pinned route or nothing: the worker gets no fallback chain, so a
+    -- refused route blocks the card instead of moving to the profile's
+    -- ``fallback_providers``. Requires model_override; 0 = profile chain applies.
+    no_fallback          INTEGER NOT NULL DEFAULT 0,
     -- Per-task reasoning effort for the worker (minimal|low|medium|high|
     -- xhigh|max|ultra, or 'none' for thinking off). When set, the dispatcher
     -- passes --reasoning <level> so the worker runs at that depth regardless
@@ -876,6 +890,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
     block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Explicit per-card urgent mark for the bounded urgent admission lane.
+    -- The dispatcher may let urgent work exceed kanban.max_in_progress by
+    -- kanban.urgent_burst slots (never kanban.max_spawn, never a profile cap,
+    -- never by preempting a running worker). Deliberately SEPARATE from
+    -- ``priority``: priority orders the ready queue and is set casually by
+    -- orchestrators and by the dispatcher itself (retry bumps), while ``urgent``
+    -- is an explicit "this one must start now" claim made by the creator.
+    urgent               INTEGER NOT NULL DEFAULT 0,
     -- Wake deadline (epoch) set by ``schedule_task`` from ``--until`` / a
     -- SCHEDULED_UNTIL marker; the dispatcher tick wakes due parks. NULL =
     -- event-park, woken only by unblock.
@@ -996,14 +1018,171 @@ def _new_task_id() -> str:
     return "t_" + secrets.token_hex(4)
 
 
-def _claimer_id() -> str:
-    """Return a ``host:pid`` string that identifies this claimer."""
+def _hostname() -> str:
     import socket
     try:
-        host = socket.gethostname() or "unknown"
+        return socket.gethostname() or "unknown"
     except Exception:
-        host = "unknown"
-    return f"{host}:{os.getpid()}"
+        return "unknown"
+
+
+# --- Session claim identity (t_3ac9eb79, 2026-12-09 decision) ---------------
+# A ``hermes kanban claim`` issued from inside an agent session used to lock
+# the card to ``host:<cli-pid>`` of a process that exits immediately. Every
+# later heartbeat / completion from that session arrives from a different pid,
+# can never match the lock, and is refused; with ``worker_pid`` NULL as well,
+# ``release_stale_claims`` cannot take the ``_extend_live_stale_claim`` path
+# and reclaims at TTL, re-dispatching a card that is actively being worked
+# (t_3f9e7a83, ~5 h lost). An in-session claim therefore binds to the SESSION:
+#
+#   claim_lock  = <host>:session:<HERMES_SESSION_ID>
+#   worker_pid  = the long-lived owner process (gateway / CLI chat host) that
+#                 publishes HERMES_SESSION_OWNER_PID, with its start fingerprint
+#
+# so heartbeat/complete from the same session present the same lock, the live
+# owner keeps the claim through TTL via the existing extension path, and the
+# 1 h ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` backstop (fed by
+# ``_touch_activity`` → ``heartbeat_session_claims_from_ctx``) plus owner death
+# remain the reclaim routes. The session identity engages only for a *child* of
+# the session host (a transient CLI) or for a call bound to a session inside
+# the host; the host itself (dispatcher ticks, plain shell) keeps the
+# historical ``host:pid`` claim, and dispatcher workers always pass their
+# explicit ``HERMES_KANBAN_CLAIM_LOCK``.
+
+def bound_session_id() -> str:
+    """Session id bound to THIS context (gateway ContextVar), else "".
+
+    Imported lazily and defensively: kanban_db must not hard-depend on the
+    gateway for CLI / daemon use."""
+    try:
+        from gateway.session_context import bound_session_env
+        return str(bound_session_env("HERMES_SESSION_ID") or "").strip()
+    except Exception:
+        return ""
+
+
+def _session_claim_context() -> Optional[tuple[str, int]]:
+    """``(session_id, owner_pid)`` when this call runs as a session, else None.
+
+    * Inside the session host with the session bound to the current context
+      (gateway kanban tool call): id from the ContextVar, owner = this process.
+    * A transient child of the host (``hermes`` CLI spawned by the terminal
+      tool): id from ``HERMES_SESSION_ID`` and owner from the
+      ``HERMES_SESSION_OWNER_PID`` the host publishes next to it — the owner
+      differing from us is exactly what marks this process as transient.
+    * Plain shell / dispatcher tick inside the host with only leftover env:
+      None — the historical ``host:pid`` claim is kept.
+    """
+    if os.environ.get("HERMES_KANBAN_CLAIM_LOCK"):
+        # Explicit worker claimer wins; the caller passes it through the
+        # ``claimer=`` parameter anyway, this is belt-and-braces for the
+        # default path of a dispatcher worker whose env leaked a session id.
+        return None
+    owner_raw = (os.environ.get("HERMES_SESSION_OWNER_PID") or "").strip()
+    owner = int(owner_raw) if owner_raw.isdigit() else 0
+    sid = bound_session_id()
+    if sid:
+        # Context-bound call inside the host: this process IS the owner.
+        return sid, owner if owner > 0 else os.getpid()
+    sid = (os.environ.get("HERMES_SESSION_ID") or "").strip()
+    if sid and owner > 0 and owner != os.getpid():
+        return sid, owner
+    return None
+
+
+def session_claim_lock(session_id: str) -> str:
+    """The lock string the session ``session_id`` presents from any process."""
+    return f"{_hostname()}:session:{session_id}"
+
+
+def is_session_claim(claim_lock) -> bool:
+    """True when ``claim_lock`` is a session-bound lock from any session."""
+    return ":session:" in str(claim_lock or "")
+
+
+def _session_claims_supported() -> bool:
+    """Mixed-version fence (t_3e31d272): may NEW session claims be written right now?
+
+    Session claims outlive the CLI that writes them, but their reclaim and
+    max-runtime enforcement run in the long-lived dispatcher — the gateway's
+    resident loop, which keeps the module versions loaded at boot. While a
+    gateway that predates the session-owner guard is live, an unguarded
+    ``enforce_max_runtime`` / reclaim in it SIGTERM+SIGKILLs any session claim's
+    ``worker_pid`` it finds: the gateway itself or an operator's CLI chat. So a
+    NEW session claim is written only when the dispatcher that would reap it
+    provably carries the guard:
+
+    * ``HERMES_KANBAN_SESSION_CLAIMS`` is the operator kill-switch: ``0/off``
+      forces the legacy ``host:pid`` claim, ``1/on`` forces the session claim
+      (both override the automatic check);
+    * no live gateway (no ``gateway_state.json``, dead/stale pid) → the board is
+      dispatched standalone from this checkout — the very code writing the
+      claim, which carries the guard → allow;
+    * live gateway → allow only when the ``code_sha`` it stamped into
+      ``gateway_state.json`` at boot equals this process's own code identity
+      (self-heals at the restart that adopts the guard; a checkout that moved
+      ahead of the running gateway conservatively closes the fence until then);
+    * anything unprovable (missing stamp, unknown own identity) fails closed to
+      the legacy claim: a session claim that can be killed by an unguarded
+      enforcer is worse than no session claim.
+
+    The gate applies to claim-time identity selection only. A session claim
+    already held keeps its lock and lifecycle (``heartbeat_session_claims`` keys
+    on the session id directly; completion matches through the session-run
+    matcher), so a closing fence can never orphan one.
+    """
+    raw = (os.environ.get("HERMES_KANBAN_SESSION_CLAIMS") or "").strip().lower()  # health: allow HX002 -- mixed-version kill-switch required by t_3e31d272: it must be reachable from every already-running host (CLI chats, gateways) with no restart and no config migration, which config.yaml reload semantics cannot promise
+    if raw in ("0", "off", "false", "no"):
+        return False
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    try:
+        from hermes_constants import get_default_hermes_root
+        data = json.loads(
+            (get_default_hermes_root() / "gateway_state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True  # no readable state file: no resident gateway to mis-kill us
+    except Exception:
+        _log.debug("kanban session-claim fence: gateway-state probe failed", exc_info=True)
+        return False  # unexpected dependency failure: legacy claim (fail closed)
+    if not isinstance(data, dict):
+        return False
+    pid = data.get("pid")
+    if not isinstance(pid, int) or pid <= 0 or not _pid_alive(pid):
+        return True  # retained record of a dead process: nothing resident reaps here
+    running = str(data.get("code_sha") or "").strip().lower()
+    if not running:
+        return False  # predates code-identity stamping: cannot prove the guard
+    try:
+        from hermes_cli.version_info import get_code_identity
+        own = str((get_code_identity() or {}).get("sha") or "").strip().lower()
+    except Exception:
+        _log.debug("kanban session-claim fence: own code identity unavailable", exc_info=True)
+        own = ""
+    return bool(own) and running == own
+
+
+def _claimer_id() -> str:
+    """Default claim identity: ``host:session:<sid>`` from inside an agent
+    session while the mixed-version fence (:func:`_session_claims_supported`) is
+    open, else the historical ``host:pid``. A session claim already taken keeps
+    presenting its session lock regardless of the fence."""
+    ctx = _session_claim_context()
+    if ctx is not None and _session_claims_supported():
+        return session_claim_lock(ctx[0])
+    return f"{_hostname()}:{os.getpid()}"
+
+
+def pid_claimer_id() -> str:
+    """The historical ``host:pid`` claim identity, ignoring session context.
+
+    The dispatcher's tick claims ON BEHALF of a worker process it is about to
+    spawn; a session-bound lock would misroute the reclaim kill (a session
+    claim's worker_pid is the shared gateway host, never signalled). A
+    dispatcher tick launched from a session terminal inherits the session env,
+    so the default claimer would be a session lock here — spawn lanes pass
+    this explicitly (t_3ac9eb79)."""
+    return f"{_hostname()}:{os.getpid()}"
 
 
 def _host_prefix() -> str:
@@ -1022,6 +1201,13 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     if provider and not model:
         raise ValueError("provider_override requires a model_override")
     return model, provider
+
+
+def _validate_no_fallback(no_fallback: bool, model: Optional[str]) -> bool:
+    """A route restriction needs a route: unpinned, the card would follow whatever the profile runs."""
+    if no_fallback and not model:
+        raise ValueError("no_fallback requires a model_override")
+    return bool(no_fallback)
 
 
 def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
@@ -1127,6 +1313,8 @@ def create_task(
     project_source_task_id: Optional[str] = None,
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
+    urgent: bool = False,
+    no_fallback: bool = False,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1135,7 +1323,8 @@ def create_task(
     ``idempotency_key``: an existing non-archived task with the key is returned
     instead of a duplicate. ``max_runtime_seconds``: cap before the dispatcher
     SIGTERMs and re-queues. ``model_override``/``provider_override`` pin the
-    worker model (provider requires model); ``reasoning_effort`` is independent.
+    worker model (provider requires model); ``no_fallback`` also denies the worker
+    the profile's fallback chain; ``reasoning_effort`` is independent.
     ``creator_task_id``: inherit durable session/subscriptions independently of
     dependency edges; an explicit ``session_id`` still wins.
     ``project_source_task_id``: cross-profile fallback when ``project_id`` is not
@@ -1149,6 +1338,7 @@ def create_task(
 
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
+    no_fallback = _validate_no_fallback(no_fallback, model_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
@@ -1225,8 +1415,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract,
+                        urgent, no_fallback
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1236,6 +1427,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract,
+                        1 if urgent else 0, 1 if no_fallback else 0,
                     ),
                 )
                 for pid in parents:
@@ -1258,6 +1450,7 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
+                        "no_fallback": no_fallback or None,
                     },
                 )
                 if task_status == "blocked":
@@ -1317,6 +1510,111 @@ def _missing_task_ids(conn: sqlite3.Connection, ids: Iterable[str]) -> list[str]
     rows = conn.execute(f"SELECT id FROM tasks WHERE id IN ({placeholders})", ids).fetchall()
     present = {r["id"] for r in rows}
     return [p for p in ids if p not in present]
+
+
+def _raw_board_db_path(board: Optional[str]) -> Path:
+    """Physical location of a board's ``kanban.db`` ignoring env pins and
+    fences (``default`` -> ``<root>/kanban.db``, else ``board_dir(slug)``):
+    the pin-free mirror of :func:`kanban_db_path`'s no-pin branch, used by
+    the read-only cross-board probes below."""
+    slug = _slug_or_default(board)
+    if slug == DEFAULT_BOARD:
+        return kanban_home() / "kanban.db"
+    return board_dir(slug) / "kanban.db"
+
+
+def _board_slugs(*, include_archived: bool = True) -> list[str]:
+    """Every board slug in this Hermes home (``default`` first). Advisory:
+    enumeration failure yields whatever was collected, never a raise."""
+    slugs = [DEFAULT_BOARD]
+    try:
+        from hermes_cli import kanban_db_boards
+        for meta in kanban_db_boards.list_boards(include_archived=include_archived):
+            slug = str(meta.get("slug") or "")
+            if slug and slug not in slugs:
+                slugs.append(slug)
+    except Exception:  # health: allow BLE001 -- advisory enumeration; callers degrade, never break
+        _log.debug("board enumeration failed", exc_info=True)
+    return slugs
+
+
+def board_slug_for_db_path(path: os.PathLike[str] | str) -> Optional[str]:
+    """Which board slug physically owns the DB at ``path``; ``None`` when no
+    board's raw path matches (e.g. a staging-home pin outside the board
+    root)."""
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except OSError:
+        return None
+    for slug in _board_slugs():
+        try:
+            if _raw_board_db_path(slug).resolve() == resolved:
+                return slug
+        except OSError:
+            continue
+    return None
+
+
+def _conn_db_path(conn: sqlite3.Connection) -> Optional[Path]:
+    """File backing ``conn``'s main database; ``None`` for in-mem/temp or a
+    failed PRAGMA."""
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        raw = (row[2] or "") if row and len(row) > 2 else ""
+        return Path(raw).expanduser().resolve() if raw else None
+    except sqlite3.Error:
+        _log.debug("PRAGMA database_list failed", exc_info=True)
+        return None
+
+
+def find_task_on_other_boards(
+    task_id: str, *, exclude_db_path: Optional[Path] = None,
+) -> list[str]:
+    """Slugs of every board EXCEPT ``exclude_db_path``'s whose ``tasks``
+    table holds ``task_id``.
+
+    Read-only ``mode=ro`` probes so a fenced flow — a worker's
+    ``kanban_show`` miss message, the completion-time phantom scan — can
+    tell "real, but on another board" from "hallucinated" WITHOUT crossing
+    the board fence: nothing is created, migrated, or written, and a
+    missing/locked/uninitialised board DB is simply skipped. Advisory: any
+    enumeration or probe failure yields whatever was found, never a raise.
+    """
+    found: list[str] = []
+    excluded: Optional[Path] = None
+    if exclude_db_path is not None:
+        try:
+            excluded = Path(exclude_db_path).expanduser().resolve()
+        except OSError:
+            excluded = None
+    for slug in _board_slugs():
+        path = _raw_board_db_path(slug)
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if excluded is not None and resolved == excluded:
+            continue
+        if not path.is_file():
+            continue  # a probe never creates another board's DB
+        try:
+            probe = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True)
+        except sqlite3.Error:
+            _log.debug("cross-board probe open failed for %s", slug, exc_info=True)
+            continue
+        try:
+            if probe.execute(
+                "SELECT 1 FROM tasks WHERE id = ? LIMIT 1", (task_id,)
+            ).fetchone():
+                found.append(slug)
+        except sqlite3.Error:
+            _log.debug("cross-board probe read failed for %s", slug, exc_info=True)
+        finally:
+            try:
+                probe.close()
+            except sqlite3.Error:
+                _log.debug("cross-board probe close failed for %s", slug, exc_info=True)
+    return found
 
 
 def _inherit_notify_subs(
@@ -1432,16 +1730,28 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
 
 def set_model_override(
     conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str] = None,
+    *, no_fallback: Optional[bool] = None,
 ) -> bool:
     """Set (empty ``model`` clears BOTH) the per-task model/provider override.
     Allowed while ``running``: it applies on the NEXT dispatch, which is the
-    rate-limit-recovery flow (set, then reclaim/retry)."""
+    rate-limit-recovery flow (set, then reclaim/retry). ``no_fallback=None`` keeps
+    the card's mark, so a re-pin never silently re-opens the fallback chain;
+    clearing the pin clears the mark with it."""
     model, provider = _validate_model_override(model, provider)
+    if no_fallback is not None:
+        no_fallback = _validate_no_fallback(no_fallback, model)
+    elif not model:
+        no_fallback = False
+    payload = {"model": model, "provider": provider}
+    if no_fallback is not None:
+        payload["no_fallback"] = no_fallback
     return _set_task_override(
         conn, task_id,
-        "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),
-        "model_override_set", {"model": model, "provider": provider},
-        ("model_override", "provider_override"), archived_msg="cannot set model override",
+        "UPDATE tasks SET model_override = ?, provider_override = ?, "
+        "no_fallback = COALESCE(?, no_fallback) WHERE id = ?",
+        (model, provider, None if no_fallback is None else int(no_fallback)),
+        "model_override_set", payload,
+        ("model_override", "provider_override", "no_fallback"), archived_msg="cannot set model override",
     )
 
 
@@ -1689,6 +1999,45 @@ def _collision_free_path(dest_dir: Path, safe_name: str) -> Path:
     return dest_dir / candidate
 
 
+def _require_existing_board_for_attachment_write(path: Path) -> None:
+    """Refuse an attachment write that would silently mkdir a phantom board.
+
+    Only a path that resolves under ``boards_root()`` implies a named board:
+    the ``default`` board's root and env-pinned roots (``HERMES_KANBAN_*``)
+    sit elsewhere and are left alone. The DB side already refuses to
+    resurrect a dead board in ``connect()`` (cae57adfa0), but the attachments
+    path had no mirror — and unlike ``kanban_db_path`` the attachments pin
+    (``HERMES_KANBAN_ATTACHMENTS_ROOT``) is not injected into workers, so a
+    fenced session's explicit ``board=`` wrote blobs under
+    ``boards/<slug>/`` while the metadata row went to the pinned DB. An
+    attachments-only dir with no ``kanban.db`` is not a board: it breaks
+    board-scanning tools (observed: one stray ``boards/ops/`` dir blinded the
+    fleet board detector for 30+ minutes, t_72316ab4).
+    """
+    root = boards_root()
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return
+    if not rel.parts:
+        return
+    slug = rel.parts[0]
+    if slug == DEFAULT_BOARD:
+        return
+    if not _dir_holds_board(board_dir(slug)):
+        raise ValueError(
+            f"kanban board {slug!r} does not exist; create it with "
+            f"`hermes kanban boards create {slug}` (refusing to mkdir "
+            f"{root / slug} for an attachment write)"
+        )
+    # An archived board leaves a tombstone board.json at the original slug;
+    # it is dead for writes exactly as for connect() (#43243).
+    if read_board_metadata(slug).get("archived"):
+        raise ValueError(
+            f"kanban board {slug!r} is archived; refusing the attachment write"
+        )
+
+
 def store_attachment_bytes(
     conn: sqlite3.Connection, task_id: str, filename: str, data: bytes, *,
     content_type: Optional[str] = None, uploaded_by: Optional[str] = None,
@@ -1696,14 +2045,21 @@ def store_attachment_bytes(
 ) -> int:
     """Single attachment write path (dashboard, tools, CLI): size cap, safe
     basename, collision-free blob under :func:`task_attachments_dir`, then the
-    metadata row. Raises :class:`AttachmentTooLarge` / ``ValueError``; a blob
-    whose row insert fails is removed before re-raising. Returns the new id."""
+    metadata row. Raises :class:`AttachmentTooLarge` / ``ValueError`` (unknown
+    task, unknown board — validated BEFORE the first mkdir, t_72316ab4); a
+    blob whose row insert fails is removed before re-raising. Returns the new id."""
     if max_bytes is None:
         max_bytes = KANBAN_ATTACHMENT_MAX_BYTES
     if len(data) > max_bytes:
         raise AttachmentTooLarge(f"attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
     safe_name = _safe_attachment_name(filename)
+    # Validate before touching the filesystem (t_72316ab4): mkdir-first left
+    # orphan per-task/per-board dirs whenever the metadata insert failed, and
+    # an explicit board= naming no real board silently created a phantom
+    # board dir instead of refusing.
+    _require_task(conn, task_id)
     dest_dir = task_attachments_dir(task_id, board=board)
+    _require_existing_board_for_attachment_write(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_path = _collision_free_path(dest_dir, safe_name)
     dest_path.write_bytes(data)
@@ -1792,12 +2148,14 @@ def _insert_comment(
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
     run_id: Optional[int] = None,
-) -> None:
-    """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped)."""
-    conn.execute(
+) -> int:
+    """Insert an event row inside the caller's txn and return its id; ``run_id`` groups it by
+    attempt (NULL = task-scoped)."""
+    cur = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
         "VALUES (?, ?, ?, ?, ?)", (task_id, run_id, kind, _json_or_null(payload), int(time.time())),
     )
+    return int(cur.lastrowid or 0)
 
 
 def _end_run(
@@ -1969,7 +2327,7 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
         "WHERE task_id = ? AND kind IN ("
         "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
         "'unblocked', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
-        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited'"
+        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited', 'scheduled'"
         ") ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
     payload = _json_dict(_row_get(row, "payload"))
@@ -1992,6 +2350,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     1. The most recent block event was a worker-initiated ``kanban_block`` — those stay blocked until an
     explicit ``kanban_unblock`` (#28712).
     """
+    from hermes_cli.kanban_db_deadline import overrun_limit, overrun_streak
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     promoted = 0
@@ -2027,6 +2386,9 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                     )
                     if failures >= effective_limit:
                         continue
+                    # An overrun trip leaves ``consecutive_failures`` alone; judge its own streak.
+                    if overrun_streak(conn, task_id) >= overrun_limit(task_limit)[0]:
+                        continue
                     conn.execute(
                         "UPDATE tasks SET status = ? "
                         "WHERE id = ? AND status = 'blocked'", (resume_status, task_id),
@@ -2054,6 +2416,31 @@ def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
         "WHERE l.child_id = ? "
         "AND p.status NOT IN ('done', 'archived') LIMIT 1", (task_id,),
     ).fetchone() is None
+
+
+# Statuses complete_task's UPDATE accepts; keep in step with its WHERE clause.
+COMPLETABLE_STATUSES = ("running", "ready", "blocked", "review")
+
+
+def completion_status_refusal(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    """Name a status-based completion refusal, or None when status is not the reason.
+
+    complete_task refuses every non-completable status with bare False. Callers used
+    to echo an earlier run's last_failure_error (e.g. a quota wall) or claim
+    "terminal state" for a parked ``scheduled``/``todo`` card, so the operator chased
+    the wrong cause. This names the actual status and the verb that moves it.
+    """
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        return f"cannot complete {task_id}: unknown task id"
+    status = row["status"]
+    if status in COMPLETABLE_STATUSES:
+        return None
+    if status in ("done", "archived"):
+        return f"cannot complete {task_id}: already {status}"
+    return (f"cannot complete {task_id}: status is '{status}', which completion does not "
+            f"accept (needs one of {', '.join(COMPLETABLE_STATUSES)}); move it first "
+            f"(e.g. `hermes kanban unblock {task_id}` for a scheduled/parked card), then complete")
 
 
 def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, str]]:
@@ -2117,6 +2504,44 @@ def _claim_and_open_run(
     return run_id
 
 
+def _bind_session_claim_owner(
+    conn: sqlite3.Connection, task_id: str, run_id: Optional[int], lock: str,
+) -> None:
+    """Record the session's owner process on a just-taken session claim.
+
+    Only called inside the claim transaction when the lock is a session lock.
+    ``worker_pid`` becomes the long-lived session host (gateway / CLI chat),
+    so ``_worker_alive`` keeps the claim through TTL via the existing
+    live-worker extension and owner death reclaims it; the fingerprint makes a
+    recycled owner pid fail closed. Mirrored onto the run row like a spawned
+    worker's identity."""
+    ctx = _session_claim_context()
+    if ctx is None:
+        return
+    _sid, owner = ctx
+    started = None
+    try:
+        from hermes_cli.kanban_db_dispatch import _process_fingerprint
+        started = _process_fingerprint(owner)
+    except Exception:
+        started = None
+    conn.execute(
+        "UPDATE tasks SET worker_pid = ?, worker_started_at = ?, session_id = COALESCE(session_id, ?) "
+        "WHERE id = ? AND claim_lock = ?",
+        (owner, started, _sid, task_id, lock),
+    )
+    if run_id is not None:
+        conn.execute(
+            "UPDATE task_runs SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+            (owner, started, run_id),
+        )
+    _append_event(
+        conn, task_id, "session_owner_bound",
+        {"owner_pid": owner, "session_id": _sid, "fingerprint": started is not None},
+        run_id=run_id,
+    )
+
+
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
@@ -2147,6 +2572,8 @@ def claim_task(
         run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
         if run_id is None:
             return None
+        if is_session_claim(lock):
+            _bind_session_claim_owner(conn, task_id, run_id, lock)
         claimed = get_task(conn, task_id)
     _fire_task_hook("kanban_task_claimed", claimed, task_id, run_id)
     return claimed
@@ -2179,6 +2606,8 @@ def claim_review_task(
             expect_assignee=expect_assignee)
         if run_id is None:
             return None
+        if is_session_claim(lock):
+            _bind_session_claim_owner(conn, task_id, run_id, lock)
         return get_task(conn, task_id)
 
 
@@ -2244,15 +2673,57 @@ def heartbeat_claim(
     """Extend a running claim; True if we still own it."""
     expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
     lock = claimer or _claimer_id()
+    now = int(time.time())
     with write_txn(conn):
         cur = conn.execute(
-            "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
+            "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? "
+            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, now, task_id, lock),
         )
         if cur.rowcount != 1:
             return False
-        _extend_run_claim(conn, task_id, expires)
+        run_id = _extend_run_claim(conn, task_id, expires)
+        if run_id is not None:
+            conn.execute("UPDATE task_runs SET last_heartbeat_at = ? WHERE id = ?", (now, run_id))
         return True
+
+
+def heartbeat_session_claims(
+    conn: sqlite3.Connection, *, session_id: Optional[str] = None,
+    ttl_seconds: Optional[int] = None,
+) -> int:
+    """Refresh every ``running`` claim this session holds on THIS board.
+
+    The liveness stamp for cards claimed from inside an agent session: they
+    have no dispatcher worker loop, so ``_touch_activity`` →
+    ``heartbeat_session_claims_from_ctx`` is their only recurring heartbeat.
+    Stamps ``last_heartbeat_at`` (what the 1 h wedge backstop measures) and
+    extends ``claim_expires`` while the session stays active. Returns the
+    number of task rows refreshed (0 when the session owns nothing here — a
+    cheap no-op safe to call on every board)."""
+    sid = (session_id or "").strip() or (os.environ.get("HERMES_SESSION_ID") or "").strip()
+    if not sid:
+        return 0
+    lock = session_claim_lock(sid)
+    now = int(time.time())
+    expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
+    with write_txn(conn):
+        rows = conn.execute(
+            "SELECT id, current_run_id FROM tasks WHERE status = 'running' AND claim_lock = ?",
+            (lock,),
+        ).fetchall()
+        if not rows:
+            return 0
+        conn.execute(
+            "UPDATE tasks SET claim_expires = ?, last_heartbeat_at = ? "
+            "WHERE status = 'running' AND claim_lock = ?", (expires, now, lock),
+        )
+        for r in rows:
+            if r["current_run_id"] is not None:
+                conn.execute(
+                    "UPDATE task_runs SET claim_expires = ?, last_heartbeat_at = ? WHERE id = ?",
+                    (expires, now, r["current_run_id"]),
+                )
+        return len(rows)
 
 
 def _extend_run_claim(conn: sqlite3.Connection, task_id: str, expires: int) -> Optional[int]:
@@ -2564,11 +3035,26 @@ class LiveClaimError(ValueError):
     that is still executing. A ``ValueError`` so tool error handlers treat it
     as recoverable."""
 
-    def __init__(self, task_id: str):
+    def __init__(self, task_id: str, *, claim_lock=None, run_id=None, worker_pid=None):
+        # Actionable by default (t_3ac9eb79): the silent refusal cost ~5 h of
+        # blind completion retries on t_3f9e7a83. Name the current lock, the
+        # holder, the run that holds it, and the exact recovery commands.
+        holder = []
+        if claim_lock:
+            holder.append(f"claim_lock={claim_lock!r}")
+        if worker_pid:
+            holder.append(f"holder pid {int(worker_pid)}")
+        if run_id is not None:
+            holder.append(f"run {int(run_id)}")
+        detail = (" Currently: " + ", ".join(holder) + ".") if holder else ""
         super().__init__(
             f"{task_id} is running under a live worker claim; pass expected_run_id "
             "(worker ownership) or force=True (explicit operator override) instead "
             "of closing the live run"
+            + detail
+            + f" Recovery: wait for the holder, or take the card over with "
+              f"`hermes kanban reclaim {task_id} --reason '<why>'`, or as an operator "
+              f"complete through the claim with `hermes kanban complete {task_id} --force`."
         )
 
 
@@ -2584,6 +3070,34 @@ def _claim_is_live(trow) -> bool:
         and trow["worker_pid"]
         and _worker_alive(trow["worker_pid"], trow["worker_started_at"])
     )
+
+
+def _session_claim_ownership(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """The task's current run id when THIS call context is the session that
+    owns its live claim, else ``None`` (t_3ac9eb79).
+
+    A card claimed from inside an agent session stores the stable lock
+    ``host:session:<sid>`` and the session host as ``worker_pid``. A later
+    heartbeat / completion from the same session presents the same lock —
+    identity proven by the lock itself — so it receives the current run id to
+    pass as ``expected_run_id``: the same CAS binding a worker gets from its
+    spawn-time run, keeping the duplicate-writer race closed (the rejected
+    expired-lock bypass would have re-opened it). A different session
+    presents a different lock and gets ``None`` — the live-claim refusal
+    stands, now with an actionable error."""
+    trow = conn.execute(
+        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if trow is None or not _claim_is_live(trow):
+        return None
+    lock = str(trow["claim_lock"] or "")
+    if not is_session_claim(lock):
+        return None
+    ctx = _session_claim_context()
+    if ctx is None or session_claim_lock(ctx[0]) != lock:
+        return None
+    return _current_run_id(conn, task_id)
 
 
 def complete_task(
@@ -2620,6 +3134,11 @@ def complete_task(
         conn, task_id, metadata, summary=summary, result=result,
     )
     handoff_summary = summary if summary is not None else result
+    # t_3ac9eb79: a card this SESSION claimed presents the same session lock
+    # as proof of ownership — bind its run so the acceptance gate and the CAS
+    # below behave exactly as for a worker's spawn-time expected_run_id.
+    if expected_run_id is None and not force:
+        expected_run_id = _session_claim_ownership(conn, task_id)
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
@@ -2637,9 +3156,14 @@ def complete_task(
         prior_status = trow["status"] if trow else None
         # Refuse to close a LIVE worker's run without proof of ownership
         # (expected_run_id) or an explicit human override (force=True); see
-        # _claim_is_live for what "live" means.
+        # _claim_is_live for what "live" means. The refusal names the current
+        # lock, the holder and the run, plus the recovery command — a bare
+        # stale_lock cost ~5 h of blind retries on t_3f9e7a83.
         if expected_run_id is None and not force and trow and _claim_is_live(trow):
-            raise LiveClaimError(task_id)
+            raise LiveClaimError(
+                task_id, claim_lock=trow["claim_lock"],
+                run_id=_current_run_id(conn, task_id), worker_pid=trow["worker_pid"],
+            )
         sql = """
                 UPDATE tasks
                    SET status       = 'done',
@@ -2815,17 +3339,45 @@ def _flag_phantom_prose_refs(
 ) -> None:
     """Advisory post-commit scan of summary+result for unresolvable ``t_<hex>``
     references; emits ``suspected_hallucinated_references`` in its own txn so
-    the completion is already durable. Never blocks."""
+    the completion is already durable. Never blocks.
+
+    A miss on the completing board is re-checked against the other boards
+    before it is called a phantom (t_04c33aa8): an id that exists on another
+    board is REAL, so it lands in ``off_board_refs`` context instead of
+    ``phantom_refs``, and a completion whose off-board references all resolve
+    emits no event at all. ``phantom_refs`` therefore means "no board of this
+    Hermes home holds it" — over-flagging real cross-board references trains
+    reviewers to ignore the check."""
     scan_text = " ".join(filter(None, [summary, result]))
     if not scan_text:
         return
-    phantom_refs = [p for p in _scan_prose_for_phantom_ids(conn, scan_text) if p not in set(verified_cards)]
-    if phantom_refs:
-        with write_txn(conn):
-            _append_event(
-                conn, task_id, "suspected_hallucinated_references",
-                {"phantom_refs": phantom_refs, "source": "completion_summary"}, run_id=run_id,
-            )
+    missing = [
+        p for p in _scan_prose_for_phantom_ids(conn, scan_text)
+        if p not in set(verified_cards)
+    ]
+    if not missing:
+        return
+    current_db = _conn_db_path(conn)
+    phantom_refs: list[str] = []
+    off_board_refs: dict[str, str] = {}
+    for ref in missing:
+        elsewhere = find_task_on_other_boards(ref, exclude_db_path=current_db)
+        if elsewhere:
+            off_board_refs[ref] = ", ".join(elsewhere)
+        else:
+            phantom_refs.append(ref)
+    if not phantom_refs:
+        return
+    with write_txn(conn):
+        _append_event(
+            conn, task_id, "suspected_hallucinated_references",
+            {
+                "phantom_refs": phantom_refs,
+                "off_board_refs": off_board_refs,
+                "source": "completion_summary",
+            },
+            run_id=run_id,
+        )
 
 
 def _merge_completion_prose_artifacts(
@@ -2994,13 +3546,45 @@ def _unique_attachment_path(directory: Path, filename: str, used: set[Path]) -> 
     return candidate
 
 
+def set_task_urgent(
+    conn: sqlite3.Connection, task_id: str, *, urgent: bool = True,
+    reason: Optional[str] = None,
+) -> bool:
+    """Mark/unmark a card for the bounded urgent admission lane (t_4600783e).
+
+    This is the lane's abuse-resistant gate: with ``kanban.urgent_priority``
+    left at its shipped 0, an explicit mark is the ONLY way a card reaches a
+    slot above ``kanban.max_in_progress``, so it is deliberate, per-card, and
+    recorded on the task's event history for later census. Returns False for an
+    unknown id (the mark never silently creates a phantom).
+    """
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET urgent = ? WHERE id = ?",
+            (1 if urgent else 0, str(task_id)),
+        )
+        if cur.rowcount == 0:
+            return False
+        _append_event(conn, str(task_id), "urgent_marked", {
+            "urgent": bool(urgent), "reason": reason,
+        })
+    return True
+
+
 def edit_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
     metadata: Optional[dict] = None, board: Optional[str] = None,
+    max_runtime_seconds: Optional[int] = None, max_retries: Optional[int] = None,
 ) -> bool:
-    """Edit task fields, optionally backfilling a completed task's result."""
+    """Edit task fields, optionally backfilling a completed task's result.
+
+    ``max_runtime_seconds`` / ``max_retries`` re-budget a card without recreating it. They are
+    refused while it runs: the enforcer reads the cap live, so a worker could lift its own.
+    """
+    limits = {k: int(v) for k, v in (
+        ("max_runtime_seconds", max_runtime_seconds), ("max_retries", max_retries)) if v is not None}
     changed_fields = [
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
@@ -3009,8 +3593,11 @@ def edit_task(
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
-        assignments = []
-        params = []
+        if limits and (status == "running" or min(limits.values()) < 1):
+            return False
+        assignments = [f"{field} = ?" for field in limits]
+        params: list = list(limits.values())
+        changed_fields.extend(limits)
         for field, value in (("title", title), ("body", body), ("priority", priority)):
             if value is not None:
                 assignments.append(f"{field} = ?")
@@ -3030,7 +3617,7 @@ def edit_task(
         if result is None:
             non_priority_fields = [field for field in changed_fields if field != "priority"]
             if non_priority_fields:
-                _append_event(conn, task_id, "edited", {"fields": non_priority_fields})
+                _append_event(conn, task_id, "edited", {"fields": non_priority_fields, **limits})
         else:
             handoff_summary = summary if summary is not None else result
             changed_fields.append("summary")
@@ -3073,7 +3660,7 @@ def edit_task(
 
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    kind: Optional[str] = None, expected_run_id: Optional[int] = None, deadline_handover: bool = False,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3088,6 +3675,11 @@ def block_task(
     audit event is appended, while status, failure evidence and the terminal
     runs stay exactly as the breaker left them. A typed block, a card with a
     live run, or a kind-less call on a blocked card are still refused.
+
+    A capped worker's own deadline hand-over block (PARTIAL-labelled, or the forced block the
+    deadline notice asks for once the park limit is exhausted), or ``deadline_handover=True``
+    (the park-limit conversion inside ``schedule_task``), does not count toward the loop breaker:
+    the cap was too small for the work, nobody was asked the same question twice.
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
@@ -3129,9 +3721,13 @@ def block_task(
         if kind == "dependency" and _parents_satisfied(conn, task_id):
             kind = "needs_input"
             rekind_reason = "no_open_parent"
+        if kind == "needs_input" and expected_run_id is not None and not deadline_handover:
+            from hermes_cli.kanban_db_deadline import is_deadline_handover_block
+            deadline_handover = is_deadline_handover_block(conn, task_id, reason)
         new_status, event_kind, set_sql, params, payload = _route_block(
             kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
+            deadline_handover=deadline_handover,
         )
         if rekind_reason:
             payload["requested_kind"] = requested_kind
@@ -3163,7 +3759,7 @@ def block_task(
 
 def _route_block(
     kind: Optional[str], reason: Optional[str], source_status: str, *,
-    prev_kind: Optional[str], prev_recurrences: int,
+    prev_kind: Optional[str], prev_recurrences: int, deadline_handover: bool = False,
 ) -> tuple[str, str, str, tuple, dict]:
     """``(new_status, event_kind, set_sql, params, payload)`` for :func:`block_task`.
 
@@ -3176,15 +3772,19 @@ def _route_block(
     returned the task to the pool), so a stored ``block_kind`` equal to the
     incoming one means blocked -> unblocked -> re-block for the same cause
     (un-typed None compares equal to a prior un-typed block). At
-    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human.
+    ``BLOCK_RECURRENCE_LIMIT`` the task routes to ``triage`` for a human. A
+    ``deadline_handover`` adds nothing to a count of its own kind and never
+    routes to ``triage``.
     """
     payload = {"reason": reason, "kind": kind, "source_status": source_status}
     if kind == "dependency":
         return "todo", "dependency_wait", "block_kind    = ?", (kind,), payload
-    recurrences = prev_recurrences + 1 if prev_kind == kind else 1
+    recurrences = (prev_recurrences if prev_kind == kind else 0) + (0 if deadline_handover else 1)
     set_sql = "block_kind    = ?,\n                       block_recurrences = ?"
     payload = {"reason": reason, "kind": kind, "recurrences": recurrences, "source_status": source_status}
-    if recurrences >= BLOCK_RECURRENCE_LIMIT:
+    if deadline_handover:
+        payload["deadline_handover"] = True
+    elif recurrences >= BLOCK_RECURRENCE_LIMIT:
         payload["limit"] = BLOCK_RECURRENCE_LIMIT
         return "triage", "block_loop_detected", set_sql, (kind, recurrences), payload
     return "blocked", "blocked", set_sql, (kind, recurrences), payload
@@ -3253,13 +3853,23 @@ def request_review(
                 return _ret(False, "task not found")
             # Refuse to clear a live worker's claim without proof of ownership
             # (expected_run_id) or an explicit human override (force=True);
-            # the same fence as complete_task (_claim_is_live).
+            # the same fence as complete_task (_claim_is_live). A same-session
+            # request proves ownership through the session lock (t_3ac9eb79);
+            # the refusal names lock/holder/run and the recovery command.
             if expected_run_id is None and not force and _claim_is_live(trow):
-                return _ret(
-                    False, "task is running under a live claim; pass expected_run_id "
-                    "(worker ownership) or force=True (explicit operator "
-                    "override) instead of clearing the live run's claim",
-                )
+                owned_run = _session_claim_ownership(conn, task_id)
+                if owned_run is not None:
+                    expected_run_id = owned_run
+                else:
+                    return _ret(
+                        False,
+                        "task is running under a live claim (claim_lock="
+                        f"{trow['claim_lock']!r}, run {trow['current_run_id']}, "
+                        f"holder pid {trow['worker_pid']}); pass expected_run_id "
+                        "(worker ownership) or force=True (explicit operator "
+                        "override), or take the card over with "
+                        f"`hermes kanban reclaim {task_id} --reason '<why>'`",
+                    )
             if reviewer is None:
                 reviewer = _prior_reviewer(conn, task_id)
                 if reviewer is False:
@@ -3511,7 +4121,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if _task_status(conn, task_id) == "blocked"
-            else "ready"
+            else parked_resume_status(conn, task_id)
         )
         _reclaim_dangling_run(
             conn, task_id, statuses=("blocked", "scheduled"), now=now,
@@ -4125,7 +4735,7 @@ from hermes_cli.kanban_db_workspace import (
     _managed_scratch_path_info,
     _scratch_workspace,
 )
-from hermes_cli.kanban_db_schedule import schedule_task, wake_due_scheduled
+from hermes_cli.kanban_db_schedule import parked_resume_status, schedule_task, wake_due_scheduled
 from hermes_cli.kanban_db_dispatch import (
     DEFAULT_FAILURE_LIMIT,
     DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,

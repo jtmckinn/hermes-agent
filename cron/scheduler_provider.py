@@ -192,7 +192,7 @@ class CronScheduler(ABC):
 
     def fire_due(
         self, job_id: str, *, adapters: Any = None, loop: Any = None, force: bool = False,
-        manual: bool = False,
+        manual: bool = False, caller: str = "",
     ) -> bool:
         """Run one job NOW (inbound fire webhook entry). Store CAS claim (multi-machine
         at-most-once) then shared ``run_one_job``. True if THIS caller claimed and processed the
@@ -202,13 +202,16 @@ class CronScheduler(ABC):
         misfire fires arriving at/after the due instant run that slot and keep the stamp; a fire
         arriving BEFORE the stored instant is off-tick like ``manual`` and stays occurrence-free
         (it cannot be the tick that owns a future slot)."""
-        claimed_job = self.claim_fire(job_id, force=force, manual=manual)
+        # A subclass's ``claim_fire`` may predate ``caller``, which only labels the audit line.
+        audit = {"caller": caller} if caller and _accepts_keyword(self.claim_fire, "caller") else {}
+        claimed_job = self.claim_fire(job_id, force=force, manual=manual, **audit)
         if claimed_job is None:
             return False
         return self.fire_claimed(claimed_job, adapters=adapters, loop=loop)
 
     def claim_fire(
         self, job_id: str, *, force: bool = False, manual: bool = False, occurrence: str | None = None,
+        caller: str = "",
     ) -> dict | None:
         """Durably claim one fire + create its audit attempt. Transports call this synchronously
         before acknowledging, then pass the exact snapshot to ``fire_claimed`` off-thread. Nothing
@@ -231,6 +234,8 @@ class CronScheduler(ABC):
             claim_kwargs["manual"] = True
         if occurrence:
             claim_kwargs["occurrence"] = occurrence
+        if caller:
+            claim_kwargs["caller"] = caller
         try:
             claimed_job = claim_job_for_fire(job_id, **claim_kwargs)
             if isinstance(claimed_job, dict):
@@ -270,8 +275,18 @@ def provider_supports_force_fire(provider: Any) -> bool:
 
 def provider_fire_due_accepts(provider: Any, name: str) -> bool:
     """Whether ``provider.fire_due`` takes keyword ``name`` (third-party providers may predate it)."""
+    return _accepts_keyword(provider.fire_due, name)
+
+
+def provider_claim_fire_accepts(provider: Any, name: str) -> bool:
+    """Whether ``provider.claim_fire`` takes keyword ``name``: ask about the method being called, since a
+    provider can override ``claim_fire`` alone and inherit a newer ``fire_due``."""
+    return _accepts_keyword(provider.claim_fire, name)
+
+
+def _accepts_keyword(method: Any, name: str) -> bool:
     try:
-        parameters = inspect.signature(provider.fire_due).parameters.values()
+        parameters = inspect.signature(method).parameters.values()
     except (TypeError, ValueError):
         return False
     return any(

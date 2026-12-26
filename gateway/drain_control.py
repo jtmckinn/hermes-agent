@@ -149,20 +149,39 @@ def drain_request_path(home: Optional[Path] = None) -> Path:
     return Path(home if home is not None else get_hermes_home()) / _DRAIN_REQUEST_FILENAME
 
 
+# Marker scopes. ``full`` (default, and every marker written before this field existed)
+# engages the gateway-wide external drain: new turns refused and cron dispatch held in
+# every store. ``kanban_only`` exists for census-style holds (measured 2026-12-24,
+# kanban t_29324d1b: a scope-less marker armed for a kanban-admission census held cron
+# dispatch across ALL 21 stores and refused chat turns for 82 minutes while the gateway
+# stayed alive): the marker keeps holding new Kanban claims/spawns via
+# ``hermes_cli.kanban_db_dispatch.gateway_admission_hold``, while the gateway's
+# external-drain state machine — chat-turn refusal + in-process cron ticker hold —
+# never engages.
+DRAIN_SCOPES = frozenset({"full", "kanban_only"})
+
+
 def write_drain_request(
-    *, principal: str = "drain-control", suppress_notification: bool = False, home: Optional[Path] = None
+    *, principal: str = "drain-control", suppress_notification: bool = False,
+    scope: str = "full", home: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Write the begin-drain marker atomically; returns the payload.
 
     Re-writing refreshes ``requested_at`` (keep-alive past the max-age).
     ``suppress_notification`` skips ONLY the home-channel "gateway shutting down"
     broadcast (the per-session interrupt ping is never suppressed); which drains
-    are quiet is the caller's policy.  Stamped with the instantiation epoch so a
-    copy surviving a machine restart on the durable volume reads as stale.
+    are quiet is the caller's policy.  ``scope`` says what the drain must hold
+    (see :data:`DRAIN_SCOPES`); unknown values are rejected at the writer so a
+    typo can never silently widen or narrow a hold.  Stamped with the
+    instantiation epoch so a copy surviving a machine restart on the durable
+    volume reads as stale.
     """
+    if scope not in DRAIN_SCOPES:
+        raise ValueError(f"scope must be one of {sorted(DRAIN_SCOPES)}")
     payload = {
         "action": "drain", "requested_at": datetime.now(UTC).isoformat(), "principal": principal,
         "epoch": current_instantiation_epoch(), "suppress_notification": bool(suppress_notification),
+        "scope": scope,
     }
     atomic_json_write(drain_request_path(home), payload)
     return payload
@@ -181,11 +200,13 @@ def clear_drain_request(*, home: Optional[Path] = None) -> bool:
 
 
 def request_drain(
-    *, principal: str = "drain-control", suppress_notification: bool = False, home: Optional[Path] = None,
+    *, principal: str = "drain-control", suppress_notification: bool = False,
+    scope: str = "full", home: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Write the drain marker and return the canonical response shared by HTTP and socket callers."""
     payload = write_drain_request(
-        principal=principal, suppress_notification=bool(suppress_notification), home=home,
+        principal=principal, suppress_notification=bool(suppress_notification),
+        scope=scope, home=home,
     )
     return {
         "ok": True,
@@ -203,7 +224,7 @@ def cancel_drain(*, home: Optional[Path] = None) -> dict[str, Any]:
 
 DRAIN_REQUEST_VERB = "drain-request"
 DRAIN_CANCEL_VERB = "drain-cancel"
-_DRAIN_REQUEST_PARAMS = frozenset({"principal", "suppress_notification"})
+_DRAIN_REQUEST_PARAMS = frozenset({"principal", "suppress_notification", "scope"})
 _DRAIN_CANCEL_PARAMS = frozenset({"principal"})
 _MAX_PRINCIPAL_CHARS = 128
 
@@ -238,7 +259,12 @@ def drain_control_handlers(home: Optional[Path] = None) -> dict[str, Any]:
         suppress = params.get("suppress_notification", False)
         if not isinstance(suppress, bool):
             raise ValueError("suppress_notification must be a boolean")
-        result = request_drain(principal=principal, suppress_notification=suppress, home=target_home)
+        scope = params.get("scope", "full")
+        if scope not in DRAIN_SCOPES:
+            raise ValueError(f"scope must be one of {sorted(DRAIN_SCOPES)}")
+        result = request_drain(
+            principal=principal, suppress_notification=suppress, scope=scope, home=target_home,
+        )
         _log.info(
             "Gateway drain BEGIN requested via control socket by %s (peer=%s, suppress_notification=%s)",
             principal, peer_subject, result["suppress_notification"],
@@ -324,6 +350,34 @@ def drain_notification_suppressed(*, home: Optional[Path] = None) -> bool:
     """
     body = _active_drain_body(home)
     return bool(body and body.get("suppress_notification"))
+
+
+def drain_marker_verdict(*, home: Optional[Path] = None) -> tuple[bool, bool]:
+    """Single-read ``(requested, kanban_only)`` verdict for the watcher's 1 s poll.
+
+    Same activeness rules as :func:`drain_requested`; one marker read decides both,
+    so a scope flip on the live marker (kanban_only → full or back) takes effect on
+    the next tick without a restart. A malformed-but-present body (reads ``{}``)
+    stays drain-active with the wider ``full`` verdict, as before.
+    """
+    body = _active_drain_body(home)
+    if body is None:
+        return False, False
+    return True, body.get("scope") == "kanban_only"
+
+
+def drain_scope_is_kanban_only(*, home: Optional[Path] = None) -> bool:
+    """True iff an ACTIVE marker scopes the hold to Kanban admission only.
+
+    Same activeness rule as :func:`drain_requested` (present, same epoch, unexpired):
+    a marker with no ``scope`` field (written before the field existed, or by an older
+    writer) reads ``full`` — fail toward the wider hold, never silently narrow.
+    Consumers: the gateway drain-control watcher skips entering the external drain for
+    a kanban-only marker (chat turns and cron dispatch keep running); Kanban admission
+    holds on ``drain_requested`` regardless of scope.
+    """
+    body = _active_drain_body(home)
+    return bool(body) and body.get("scope") == "kanban_only"
 
 
 def read_drain_request(*, home: Optional[Path] = None) -> Optional[dict[str, Any]]:

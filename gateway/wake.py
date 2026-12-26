@@ -133,7 +133,7 @@ def _local_receipt(source: Any, display_text: str) -> dict:
 
 async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source: Any = None,
                        notification_category: str = "result", profile: Optional[str] = None,
-                       display_text: str = "") -> None:
+                       display_text: str = "", notice: Optional[dict] = None) -> None:
     """Deliver a wake turn to the session behind ``adapter``. ``session_id`` is the RAW session id
     (``X-Hermes-Session-Id`` / state.db key) — required for non-push adapters. ``source`` is the
     ``SessionSource`` for the synthetic event — required for push-capable adapters. ``profile``
@@ -141,6 +141,8 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
     delivered in-process under the caller's profile scope (see ``_self_post_chat_completion``).
     ``display_text`` (collapsed to one line of at most 200 characters; blank means none) becomes the
     card on a LOCAL source's authority-admitted wake, which an idle classic CLI needs to open the turn.
+    ``notice`` (``session_rules.automation.kanban_notice``) is the Kanban event *text* renders: it names the
+    wake, so a busy session's queued wakes fold into one turn and a card's ending retires its interim ones.
     Raises on failure so the caller can rewind/retry."""
     if adapter_supports_push(adapter):
         if source is None:
@@ -151,9 +153,12 @@ async def deliver_wake(adapter: Any, *, text: str, session_id: str = "", source:
             from gateway.session_automation import admit_route_wake
             from persistence.core.errors import AuthorityRefusal
             category = {"notification_category": notification_category} if notification_category != "result" else {}
+            # The event id keeps a card's next wake a new admission: its earlier ones are settled rows.
+            named = {} if notice is None else {
+                "notice": notice, "request_id": f"{notice['board']}:{notice['task']}:{notice['event']}"}
             try:
                 if await admit_route_wake(runner, adapter, source, text, "kanban-wake",
-                                          category | _local_receipt(source, display_text)):
+                                          category | _local_receipt(source, display_text), **named):
                     return  # committed to the session FIFO: never interrupts the admitted turn
             except AuthorityRefusal as exc:
                 raise WakeNotAccepted(str(exc), reason=exc.reason) from exc

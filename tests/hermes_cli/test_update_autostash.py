@@ -21,6 +21,9 @@ def test_update_preserves_local_work_and_rescues_orphan_before_reset(
     update_tree, monkeypatch, capsys, history, failure, keep,
 ):
     t = update_tree
+    # The default refuses a local-ahead branch (test_update_local_ahead_guard.py); this test owns the
+    # accepted reset, which must still park the local work first.
+    monkeypatch.setenv('HERMES_UPDATE_ALLOW_LOCAL_AHEAD', '1')
     git(t.clone, 'checkout', '-q', 'main')
     if history == 'orphan':
         git(t.clone, 'checkout', '--orphan', 'fresh')

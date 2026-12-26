@@ -149,6 +149,41 @@ async def test_a_refusal_after_the_owner_may_have_admitted_stays_ambiguous(held,
     assert _admissions(held) == ['bot:' + result['delivery_id']]
 
 
+@pytest.mark.asyncio
+async def test_a_drain_refusing_the_runners_redial_never_replays_an_admitted_dm(held, capsys):
+    """The sender's DM is admitted and its runner re-dials the pinned intent while the owner drains
+    for a restart. ``runtime_draining`` is about the owner, not the id: the runner must not report
+    'NOT sent', drop the intent and park a fresh-id replay, which would deliver the DM twice."""
+    from bots import dm_delivery as bot_mode_dm
+    from cron.bot_chat_legacy import list_quarantined
+    held.release()
+    held.authority._schedule = lambda ref: None
+    sent = await _send(held, 'ping')
+    [intent] = held.dm_dir.glob('*.live.json')
+    dm_file = str(intent)[:-len('.live.json')]
+    held.authority.retiring = True
+    assert await asyncio.to_thread(_runner, held, dm_file) == 1
+    answer = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert answer.get('status') == 'ambiguous' and 'NOT sent' not in answer['error'], answer
+    assert intent.exists(), 'an admitted DM keeps its intent'
+    assert [record['replay'] for record in list_quarantined()] == [False]
+    assert _admissions(held) == ['bot:' + sent['delivery_id']]
+
+
+@pytest.mark.asyncio
+async def test_a_drain_refusing_the_first_dial_parks_one_replay(held):
+    """Nothing was admitted under the id (no receipt before or after the refusal), so the DM is a
+    definite no-send that the drain replays once."""
+    from cron.bot_chat_legacy import list_quarantined
+    held.release()
+    held.authority.retiring = True
+    refused = await _send(held, 'ping')
+    assert refused.get('reason') == 'runtime_draining' and 'was NOT sent' in refused['error'], refused
+    assert refused['admission_parked'] == {'reason': 'runtime_draining', 'replay': 'scheduled_once'}
+    assert sorted(path.name for path in held.dm_dir.iterdir()) == []
+    assert [record['replay'] for record in list_quarantined()] == [True] and _admissions(held) == []
+
+
 def _resubmit(held, delivery_id, text):
     """A second attempt under the SAME delivery id and payload (the runner retrying the pinned
     intent), straight at the owner's door."""

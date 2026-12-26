@@ -956,25 +956,11 @@ def restore_primary_runtime(agent) -> bool:
     rt = agent._primary_runtime
     primary_provider = str((rt or {}).get("provider") or "").strip().lower()
     primary_model = str((rt or {}).get("model") or "").strip()
-    from agent.fallback_cooldown import _is_entitlement_rejected
-    from hermes_cli.chat_catalog import is_known_non_chat_model
-    if primary_model and (
-        _is_entitlement_rejected(agent, primary_provider, primary_model)
-        or is_known_non_chat_model(primary_model)
-    ):
-        # Unentitled (#106475) or already known non-chat: restoring would announce a recovery
-        # that was never verified and re-fail every turn. Stay on the fallback.
+    from agent.primary_return import primary_model_rejected, primary_pool_access
+    if primary_model_rejected(agent, primary_provider, primary_model):
         return False
     primary_runtime_base_url = str((rt or {}).get("base_url") or "")
-
-    def _matches_primary(candidate) -> bool:
-        return snapshot_pool_matches(candidate, rt)
-
-    def _load_primary_pool():
-        """The primary's pool (entry-scoped for a custom entry); None when absent or provider-mismatched."""
-        from agent.custom_entry_pool import load_runtime_pool
-        loaded = load_runtime_pool(primary_provider, primary_runtime_base_url, (rt or {}).get("requested_provider"), rt or {})
-        return loaded if loaded is not None and _matches_primary(loaded) else None
+    _matches_primary, _load_primary_pool = primary_pool_access(rt or {})
     if _primary_quota_reopened_early(agent, primary_provider, primary_model, _matches_primary, _load_primary_pool, primary_runtime_base_url or None):
         agent._rate_limited_until = 0
     if getattr(agent, "_rate_limited_until", 0) > hermes_time.deadline_clock():
@@ -2599,11 +2585,12 @@ def looks_like_codex_intermediate_ack(
 ) -> bool:
     """Detect a planning/ack message that should continue instead of ending the turn.
     ``require_workspace=False`` (opt-in for all api_modes) drops the filesystem/repo reference
-    requirement; short-content + no-tool-results-this-turn guardrails always apply (every row after this
-    turn's own user row: ``messages`` is the whole session, #69778, and a nudge row starts no new turn).
-    A response then needs a future ack + action marker, or a bounded pronounless clause + transition cue."""
+    requirement; every row after this turn's user row counts (#69778; a nudge starts no new turn).
+    A response needs a future ack + action marker, or a bounded pronounless clause + transition cue."""
     from agent.turn_context import reanchor_current_turn_user_idx as turn_user_idx
-    if any(isinstance(m, dict) and m.get("role") == "tool" for m in messages[turn_user_idx(messages, user_message, getattr(agent, "_current_turn_message_uid", None)) + 1:]):
+    _turn_idx = turn_user_idx(messages, user_message, getattr(agent, "_current_turn_message_uid", None)
+                              or getattr(agent, "_persist_user_message_platform_id", None))
+    if any(isinstance(m, dict) and m.get("role") == "tool" for m in messages[_turn_idx + 1:]):
         return False
     assistant_text = agent._strip_think_blocks(assistant_content or "").strip().lower()
     if not assistant_text or len(assistant_text) > 1200:

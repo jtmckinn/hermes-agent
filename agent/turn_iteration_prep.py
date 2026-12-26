@@ -217,9 +217,8 @@ def prepare_iteration(
     _deliver_pending_steer_at_tool_tail(agent, messages)
 
     # One-shot run-budget wrap-up notice at 80% of agent.run_budget_seconds, appended to the
-    # newest tool result; off with no budget.
-    if getattr(agent, "run_budget_seconds", None):
-        _maybe_inject_run_budget_wrapup(agent, messages)
+    # newest tool result; off with no budget. A capped Kanban run's soft deadline rides here too.
+    _maybe_inject_run_budget_wrapup(agent, messages)
 
     # Appended to the newest tool result; never a synthetic user/system row.
     _maybe_inject_iteration_budget_warning(agent, messages)

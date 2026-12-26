@@ -71,6 +71,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
 from scripts.run_tests import slots
 from scripts.run_tests.split import plan_chunks
+from scripts.run_tests.reports import read_partial_report
 from scripts.run_tests_launch import start_pytest
 
 
@@ -110,7 +111,21 @@ def _runner_scratch_root() -> str:
     back that does not need root. Keying by uid means no run is blocked by another's leftovers.
     """
     name = "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
-    if os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
+    # HERMES_TEST_SCRATCH_ROOT relocates the parent on hosts where /var/tmp shares a small
+    # root filesystem: a parallel upgrade-e2e wave writes ~2.8 GiB per live sandbox and an
+    # ENOSPC on root is a fleet outage, not a slow test (VM108, 2026-12-05). Unset keeps the
+    # /var/tmp default above; the override must be absolute and short enough that sockets
+    # under <root>/r-*/pytest-of-<user>/ stay inside sun_path (108).
+    override = os.environ.get("HERMES_TEST_SCRATCH_ROOT", "").strip()
+    if override:
+        if not os.path.isabs(override):
+            raise RuntimeError("HERMES_TEST_SCRATCH_ROOT must be an absolute path")
+        root = os.path.join(override, name)
+        if len(root) > 80:
+            raise RuntimeError(
+                f"HERMES_TEST_SCRATCH_ROOT fixture root is too long for AF_UNIX sockets: {root}"
+            )
+    elif os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
         root = os.path.join(tempfile.gettempdir(), name)
     else:
         root = f"/var/tmp/{name}"  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
@@ -696,12 +711,19 @@ def _run_one_file_once(
     env[slots.WORKER_SLOT_ENV] = "1"
 
     subproc_start = time.monotonic()
-    proc, pgid = start_pytest(file, pytest_args, repo_root, env, _runner_scratch_root())
+    report_path = Path(temproot) / 'reports.jsonl'
+    end = pytest_args.index('--') if '--' in pytest_args else len(pytest_args)
+    reported_args = [*pytest_args[:end], '-p', 'scripts.run_tests.reports',
+                     '-o', f'hermes_runner_report={report_path}', *pytest_args[end:]]
+    proc, pgid = start_pytest(file, reported_args, repo_root, env, _runner_scratch_root())
+    partial_summary = {}
+    timed_out = False
 
     try:
         output, _ = proc.communicate(timeout=file_timeout)
         rc = proc.returncode
     except subprocess.TimeoutExpired:
+        timed_out = True
         _kill_tree(proc, pgid=pgid)
         try:
             output, _ = proc.communicate(timeout=10)
@@ -724,6 +746,8 @@ def _run_one_file_once(
 
         output +=  "\n"
     finally:
+        if timed_out:
+            partial_summary = read_partial_report(report_path)
         _kill_detached_leftovers(temproot)
         # Delete the temp root for this attempt. Nothing reads it after the
         # subprocess exits. More than 3000 of them fill the disk of the
@@ -747,6 +771,11 @@ def _run_one_file_once(
         # (venv without pytest, -k that matches nothing) can't report green.
         rc = 0
     summary = _parse_pytest_summary(output)
+    if rc == 124:
+        summary = {'timed_out': 1, **partial_summary}
+        output += '\n(file TIMED OUT; partial hook reports only; interrupted/unreported assertions remain unproven)\n'
+        if summary.get('report_unavailable'):
+            output += '(structured progress unavailable or corrupt; completed counts unknown)\n'
     if rc != 0 and _COLLECTION_ERROR_RE.search(output):
         summary["collect_error"] = 1
     crash = _describe_interpreter_crash(rc, output) if rc != 0 else None
@@ -1223,7 +1252,9 @@ def _pytest_flag_error(tokens: list[str]) -> Optional[str]:
     missing value (``--tb`` alone) makes that parser raise ``UsageError``;
     it is reported the same way instead of once per discovered file. Only
     if the parser cannot be built is the check skipped and tokens forwarded
-    as before.
+    as before. External plugins can pass configuration through supported
+    ``-p plugin -o key=value`` and ``parser.addini``; plugin-specific flags
+    are not loaded by this pre-parser and must not be assumed accepted.
     """
     try:
         from _pytest.config import UsageError, get_config
@@ -1286,6 +1317,8 @@ def _collection_error_reason(output: str) -> str:
 
 def _failure_cause(summary: dict[str, int]) -> str:
     """Bucket key for one failing file, most specific diagnosis first."""
+    if summary.get("timed_out"):
+        return "timeout"
     if summary.get("crashed"):
         return "crashed"
     if summary.get("collect_error"):
@@ -1302,6 +1335,11 @@ def _failure_cause(summary: dict[str, int]) -> str:
 # cause -> (header after "=== N file(s) ", per-file detail(output, summary)),
 # printed in this order.
 _FAILURE_BUCKETS: dict[str, tuple[str, Callable[[str, dict[str, int]], str]]] = {
+    "timeout": (
+        "that TIMED OUT (partial results; interrupted/unreported assertions remain unproven)",
+        lambda _o, s: "(completed counts unknown)" if s.get('report_unavailable')
+        else f"({s.get('passed', 0)} observed passed, {s.get('failed', 0)} failed, {s.get('errors', 0)} errors; collected={s.get('collected', 'unknown')})",
+    ),
     "crashed": (
         "where the interpreter CRASHED mid-run (native fault — a real bug, not a "
         "collection error; the tests that did run are not counted)",
@@ -1376,6 +1414,9 @@ def _summary_notes(
     if tests_skipped:
         notes += f", {tests_skipped} skipped"
     if failures:
+        timed_out = sum(1 for _f, _o, s in failures if s.get('timed_out'))
+        if timed_out:
+            notes += f", {_plural(timed_out, 'file')} TIMED OUT (partial results)"
         collect = sum(1 for _f, _o, s in failures if s.get("collect_error"))
         notes += f"; FAILED: {len(failures)} of {_plural(total_files, 'file')}"
         if collect:
@@ -1782,7 +1823,8 @@ def main() -> int:
         nonlocal tests_collected, files_crashed, tests_errored
         with lock:
             files_done += 1
-            tests_done += test_counts.get(fpath, 0)
+            tests_done += (sum(summary.get(k, 0) for k in ('passed', 'failed', 'skipped', 'xfailed', 'xpassed'))
+                           if summary.get('timed_out') else test_counts.get(fpath, 0))
             tests_passed += summary.get("passed", 0)
             tests_failed += summary.get("failed", 0)
             tests_skipped += summary.get("skipped", 0)
@@ -1851,7 +1893,8 @@ def main() -> int:
     # The summary line above reads green at a glance ("0 failed ... 100%
     # complete"), which has been misread as a successful verification, so say
     # it plainly AND fail the exit code.
-    no_tests_ran_at_all = bool(files) and tests_collected == 0 and not files_crashed
+    no_tests_ran_at_all = (bool(files) and tests_collected == 0 and not files_crashed
+                         and not any(s.get('timed_out') for _f, _o, s in failures))
     if no_tests_ran_at_all:
         print()
         print(

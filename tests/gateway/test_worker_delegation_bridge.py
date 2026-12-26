@@ -16,6 +16,7 @@ from persistence_assembly import open_persistence, profile_scope
 from persistence.core.errors import AuthorityRefusal
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
+from tests.fixtures.worker_identity import exact_identity
 from gateway.session_contract import SessionRef
 from gateway.session_worker import _claim
 
@@ -37,7 +38,8 @@ def test_bridge_publishes_committed_completion_and_rejects_another_principal(tmp
         connection = SimpleNamespace(authority=authority, actor=actor)
         ref = SessionRef('profile', 'parent')
         scope = dict(profile_id='profile', session_id='parent', execution_id='worker', generation=0,
-                     pid=worker.pid, birth=worker_birth(psutil.Process(worker.pid)), secret='private-worker-secret')
+                     pid=worker.pid, birth=worker_birth(psutil.Process(worker.pid)), secret='private-worker-secret',
+                     **exact_identity(worker.pid))
         claim = _claim(connection, ref, scope)
         handle.worker_executions.register(epoch=epoch, execution_id='worker', session_id='parent', generation=0,
                                           kind='compute', adoption_secret=claim)

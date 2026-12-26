@@ -113,7 +113,11 @@ def test_managed_worker_bootstrap_leaves_runtime_imports_unloaded(tmp_path):
 
     env = {
         k: v for k, v in os.environ.items()
-        if k not in ("HERMES_DISABLE_LAZY_INSTALLS", "HERMES_CONFIG_BACKEND", "HERMES_INSTALL_STATE_DIR")
+        # PYTEST_CURRENT_TEST: the probe is a standalone process whose prepare_launch is redirected
+        # to the staged root under a tmp home; inheriting the marker would trip the fork's
+        # _pytest_owns_live_checkout bootstrap guard (f557d24c425) and skip the path under test.
+        if k not in ("HERMES_DISABLE_LAZY_INSTALLS", "HERMES_CONFIG_BACKEND", "HERMES_INSTALL_STATE_DIR",
+                     "PYTEST_CURRENT_TEST")
     }
     env.update({
         "HOME": str(tmp_path),

@@ -17,6 +17,7 @@ from persistence.authority.admissions import (
     AdmissionHold,
     AdmissionRecord,
     ApiTargetClaim,
+    CardSupersede,
     CarrierRewind,
     QueuedFold,
     QueuedReplacement,
@@ -29,7 +30,7 @@ from persistence.conversation.messages import NewMessage, ReplaceMode, RewindPla
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, CapabilityUnsupported
 from persistence.core.identity import MessageId, SessionId
-from session_rules.automation import folded_payload
+from session_rules.automation import folded_payload, kanban_notices, without_superseded
 
 from . import admissions_rows as rows
 from .admissions_rows import _identity_key, _terminal_key
@@ -75,7 +76,9 @@ class AdmitMixin:
     def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: str = "queue", gate: AdmissionGate = None,
               replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None,
               rewrite: TranscriptRewrite | None = None, hosted: Any = None, fold: QueuedFold | None = None, resumes_hold: bool = False,
-              inherits_hold_from: str | None = None, hold_result: AdmissionHold | None = None) -> tuple[AdmissionRecord, bool]:
+              inherits_hold_from: str | None = None, hold_result: AdmissionHold | None = None, card: CardSupersede | None = None) -> tuple[AdmissionRecord, bool]:
+        if card is not None:
+            card.cancelled = card.pruned = ()
         if hold_result is not None:  # stamped only by the write that creates the row
             hold_result.held = hold_result.kept = False
         for value in (principal_id, session_id, request_id):
@@ -104,10 +107,10 @@ class AdmitMixin:
             if sum(1 for row in rows.session_rows(authority, session_id) if row["status"] == "queued") >= ADMISSION_QUEUE_MAX:
                 raise AuthorityRefusal("queue_full")
             raise_gate(gate)
-            self._run_extras(authority, principal_id, session_id, request_id, replaces, supersedes, api_target, rewrite, hosted, fold)
+            self._run_extras(authority, principal_id, session_id, request_id, replaces, supersedes, api_target, rewrite, hosted, fold, card)
             authority = state.snapshot
             held = rows.held_requests(authority, session_id)
-            for previous in (replaces and replaces.admission_id, supersedes, fold and fold.admission_id):
+            for previous in (replaces and replaces.admission_id, supersedes, fold and fold.admission_id, *(card.cancelled if card is not None else ())):
                 if previous is not None and rows.admission(authority, previous)["request_id"] in held:
                     rows.add_held(authority, session_id, (request_id,))
             if inherits_hold_from is not None and request_id in rows.held_requests(authority, inherits_hold_from):
@@ -130,7 +133,7 @@ class AdmitMixin:
             return rows.record(row), True
 
     def _run_extras(self, authority: dict[str, Any], principal_id: str, session_id: str, request_id: str, replaces: QueuedReplacement | None, supersedes: str | None,
-                    api_target: ApiTargetClaim | None, rewrite: TranscriptRewrite | None, hosted: Any, fold: QueuedFold | None = None) -> None:
+                    api_target: ApiTargetClaim | None, rewrite: TranscriptRewrite | None, hosted: Any, fold: QueuedFold | None = None, card: CardSupersede | None = None) -> None:
         if replaces is not None:
             replaced = rows.admission(authority, replaces.admission_id)
             if replaced["status"] != "queued":
@@ -149,6 +152,19 @@ class AdmitMixin:
             self._rewrite(rewrite)
         if hosted is not None:
             self._hosted_check(hosted)
+        if card is not None:
+            for row in rows.session_rows(authority, session_id):
+                if row["status"] != "queued" or row["principal_id"] != principal_id:
+                    continue
+                payload = without_superseded(copy.deepcopy(row["payload"]), card.notice)
+                if payload is None:
+                    continue
+                if kanban_notices(payload):
+                    row.update(payload=payload, digest=rows.digest(session_id, payload, row["intent"]))
+                    card.pruned += (row["admission_id"],)
+                else:
+                    row.update(status="terminal", outcome="cancelled")
+                    card.cancelled += (row["admission_id"],)
         if fold is not None:
             # The folded completion must still be the queued tail on this target, but for the skipped ticks.
             row = authority["admissions"].get(fold.admission_id)

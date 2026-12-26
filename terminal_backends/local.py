@@ -1734,6 +1734,24 @@ class LocalEnvironment(HostEnvShell):
             proc._hermes_pgid_start = get_process_start_time(proc.pid)
         if scope_unit:
             proc._hermes_scope_unit = scope_unit
+        # Fallback only: the primary owner-death supervisor still owns this
+        # foreground group. A managed worker also leaves durable identity for
+        # owner/dispatcher settlement if that primary layer is unavailable.
+        from tools import worker_terminal_fence  # health: allow PLC0415 -- lazy import avoids a tools<->terminal_backends cycle and keeps spawn paths working when the fence module is absent
+        registered = worker_terminal_fence.register_terminal(
+            proc.pid, kind="foreground", pgid=proc.pid,
+            start_ticks=getattr(proc, "_hermes_pgid_start", None),
+            systemd_unit=scope_unit or "",
+        )
+        if not registered:
+            try:
+                self._kill_process(proc)
+                proc.wait(timeout=5)
+            finally:
+                if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
+                    proc._hermes_owned_pgid = None
+                    release_process_groups([owned_pgid])
+            raise RuntimeError(worker_terminal_fence.registration_rejection_message())
         if stdin_data is not None:
             _pipe_stdin(proc, stdin_data)
         return proc
@@ -1754,9 +1772,16 @@ class LocalEnvironment(HostEnvShell):
                     os.unlink(command_file)
             if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
                 reader.join(timeout=2)
-            if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
-                proc._hermes_owned_pgid = None
-                release_process_groups([owned_pgid])
+            try:
+                if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
+                    proc._hermes_owned_pgid = None
+                    release_process_groups([owned_pgid])
+            finally:
+                from tools import worker_terminal_fence  # health: allow PLC0415 -- lazy import avoids a tools<->terminal_backends cycle and keeps spawn paths working when the fence module is absent
+                if getattr(proc, "_hermes_fence_background", False):
+                    worker_terminal_fence.mark_background(proc.pid)
+                else:
+                    worker_terminal_fence.unregister_terminal(proc.pid)
 
     def _spawn_long_lived(self, argv: list[str], child_env: dict | None) -> subprocess.Popen:
         """A long-lived process on this host: the same run environment as a command, owned so it and

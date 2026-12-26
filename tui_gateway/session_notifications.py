@@ -615,27 +615,43 @@ def _kb_completed(task, payload: dict, title: str) -> str:
     return f" done — {title}{handoff}"
 
 
-def _kb_timed_out(task, payload: dict, title: str) -> str:
+def _kb_retry_tail(ev, events, retry: str) -> str:
+    """Suffix for a stopped attempt: ``retry`` only when one actually follows, else the card is
+    blocked. The verdict is the gateway's own rule (``kanban_watchers_notifier.stop_is_final``),
+    including its fallback for older events without ``will_retry`` — never a second copy of it.
+    Lazy import like the poller's ``diagnostic_event``."""
+    from gateway.kanban_watchers_notifier import stop_is_final
+    return "card is now blocked and needs a decision" if stop_is_final(ev, events) else retry
+
+
+def _kb_timed_out(task, payload: dict, title: str, ev, events) -> str:
+    tail = _kb_retry_tail(ev, events, "will retry")
     with contextlib.suppress(TypeError, ValueError):
-        return f" timed out (max_runtime={int(payload.get('limit_seconds') or 0)}s); will retry"
-    return " timed out (max_runtime=0s); will retry"
+        return f" timed out (max_runtime={int(payload.get('limit_seconds') or 0)}s); {tail}"
+    return f" timed out (max_runtime=0s); {tail}"
+
+
+def _kb_crashed(task, payload: dict, title: str, ev, events) -> str:
+    return f" worker crashed (pid gone); {_kb_retry_tail(ev, events, 'dispatcher will retry')}"
 
 
 # kind -> (glyph, suffix after "Kanban <id>"); silent kinds (archived/unblocked) are absent → None.
+# The stop kinds share the gateway's retry verdict via ``_kb_retry_tail``.
 _KANBAN_EVENT_FORMATTERS = {
-    "completed": ("✔", _kb_completed),
-    "blocked": ("⏸", lambda t, p, title: " blocked" + (f": {str(p.get('reason'))[:160]}" if p.get("reason") else "")),
-    "gave_up": ("✖", lambda t, p, title: " gave up after repeated spawn failures"
+    "completed": ("✔", lambda t, p, title, ev, events: _kb_completed(t, p, title)),
+    "blocked": ("⏸", lambda t, p, title, ev, events: " blocked" + (f": {str(p.get('reason'))[:160]}" if p.get("reason") else "")),
+    "gave_up": ("✖", lambda t, p, title, ev, events: " gave up after repeated spawn failures"
                 + (f"\n{str(p.get('error'))[:200]}" if p.get("error") else "")),
-    "crashed": ("✖", lambda t, p, title: " worker crashed (pid gone); dispatcher will retry"),
+    "crashed": ("✖", _kb_crashed),
     "timed_out": ("⏱", _kb_timed_out),
-    "status": ("🔄", lambda t, p, title: f" → {p.get('status') or ''}"),
+    "status": ("🔄", lambda t, p, title, ev, events: f" → {p.get('status') or ''}"),
 }
 
 
-def _format_kanban_event_text(sub: dict, task, ev, board_slug: str) -> Optional[str]:
-    """Single-line notification text for one kanban event; wording mirrors gateway/kanban_watchers.py (reads the same
-    as on Telegram). None for silent kinds."""
+def _format_kanban_event_text(sub: dict, task, ev, board_slug: str, events=()) -> Optional[str]:
+    """Single-line notification text for one kanban event; wording mirrors the gateway notifier
+    (reads the same as on Telegram). ``events`` is the claimed batch, which the shared
+    stopped-attempt rule reads for older events without ``will_retry``. None for silent kinds."""
     if (entry := _KANBAN_EVENT_FORMATTERS.get(getattr(ev, "kind", ""))) is None:
         return None
     glyph, fmt = entry
@@ -643,7 +659,7 @@ def _format_kanban_event_text(sub: dict, task, ev, board_slug: str) -> Optional[
     title = (getattr(task, "title", None) or task_id)[:120]
     who = getattr(task, "assignee", None) or ""
     prefix = f"{glyph} " + (f"[{board_slug}] " if board_slug else "") + (f"@{who} " if who else "")
-    return f"{prefix}Kanban {task_id}{fmt(task, getattr(ev, 'payload', None) or {}, title)}"
+    return f"{prefix}Kanban {task_id}{fmt(task, getattr(ev, 'payload', None) or {}, title, ev, events)}"
 
 
 def _kb_board_key(_kb, board_meta) -> tuple[str, str]:
@@ -726,7 +742,7 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
             from gateway.kanban_watchers_notifier import diagnostic_event
             from gateway.warning_notifications import DiagnosticText
             for ev in events:
-                text = _format_kanban_event_text(sub, task, ev, slug)
+                text = _format_kanban_event_text(sub, task, ev, slug, events)
                 if text:
                     texts.append(DiagnosticText(text) if diagnostic_event(ev) else text)
             # Unsubscribe only on archive: ``done`` is reversible in review/controller flows, so keeping the sub lets a

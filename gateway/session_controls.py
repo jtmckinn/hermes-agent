@@ -21,7 +21,7 @@ from gateway.session_runtime_workers import cancel_turn_warmup
 from hermes_constants import profile_name_for_home
 from persistence.core.answering import answers_client, to_thread
 from persistence.core.errors import STORE_FAILURES, AuthorityRefusal, PersistenceError
-from storage_errors import is_disk_full_error
+from storage_errors import is_lock_contention, is_disk_full_error
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ def _refusal_data(exc: AuthorityRefusal) -> dict:
         value = getattr(exc, key, None)
         if value:
             data[key] = value
-    for key in ('revision', 'execution_generation'):
+    for key in ('revision', 'execution_generation', 'queue_depth', 'oldest_queued_seconds'):
         if isinstance(getattr(exc, key, None), int):
             data[key] = getattr(exc, key)
     if getattr(exc, 'admitted', None) is False:
@@ -74,7 +74,8 @@ def _log_refusal(profile, method, exc: AuthorityRefusal) -> None:
     routine, and a retrying client must not be able to flood the gateway log, so those stay at debug
     where they were silent before. ``admission_conflict field=request_id`` is a client's explicit retry of
     a send already admitted (the dedupe working), so it is info: expected, never in errors.log; so is
-    ``admission_started field=admission_id``, an exact steer retry after its turn ended. Any other
+    ``admission_started field=admission_id``, an exact steer retry after its turn ended, and a described
+    ``queue_full``, which its sender parks and retries. Any other
     reason tagged ``field=request_id`` (session.create's ``invalid_params``) is a real refusal: warning.
     Repeated ``storage_unavailable`` or ``field=subscription`` refusals for the same ``(method, profile)``
     warn once so operators see the failure without letting a retry loop rotate ``errors.log``. The shape
@@ -87,7 +88,8 @@ def _log_refusal(profile, method, exc: AuthorityRefusal) -> None:
     field = getattr(exc, 'field', None)
     if exc.reason == 'session_busy' or not (field or getattr(exc, 'detail', None)):
         logger.debug(line, *args)
-    elif (field, exc.reason) in (('request_id', 'admission_conflict'), ('admission_id', 'admission_started')):
+    elif exc.reason == 'queue_full' or (field, exc.reason) in (
+            ('request_id', 'admission_conflict'), ('admission_id', 'admission_started')):
         logger.info(line, *args)
     elif (exc.reason == 'storage_unavailable' or field == 'subscription') and _seen_storage_refusal((method, *args[1:])):
         # A stored receipt or an un-resumed client refuses the same way on every retry (Desktop
@@ -587,8 +589,17 @@ class AuthorityConnection:
         except (sqlite3.Error, *STORE_FAILURES) as exc:
             _log_storage_failure(getattr(self.actor, 'profile_id', None), method,
                                  params.get('session_id'), exc)
+            # A busy writer keeps its scope on the wire: the same retryable 5001 and message, a
+            # distinct ``data.reason``. ``storage_unavailable`` alone reads as "storage is down"
+            # and a worker store latches it as a final failure; contention means "re-probe the
+            # same entry after a wait" (run 1031: one 126 s compression commit flattened here
+            # hard-interrupted six live sessions). Clients that key only on 5001 are unaffected.
+            # The token is this dispatch's, never the exception's own reason: a StoreContention
+            # carries ``reason='busy'``, which reads as ``session_busy`` on the wire.
+            reason = 'storage_contention' if is_lock_contention(exc) else 'storage_unavailable'
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
-                'code': 5001, 'message': 'storage_unavailable', 'data': _storage_failure_data(exc)}}
+                'code': 5001, 'message': 'storage_unavailable',
+                'data': {**_storage_failure_data(exc), 'reason': reason}}}
 
     async def a2a_forward(self, ref, params):
         from gateway.session_a2a import forward

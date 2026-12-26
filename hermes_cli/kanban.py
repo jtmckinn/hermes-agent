@@ -367,10 +367,12 @@ def _cmd_create(args: argparse.Namespace) -> int:
             workspace_kind=ws_kind, workspace_path=ws_path, branch_name=branch_name,
             project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
             parents=tuple(args.parent or ()), triage=bool(getattr(args, "triage", False)),
+            urgent=bool(getattr(args, "urgent", False)),
             idempotency_key=getattr(args, "idempotency_key", None),
             max_runtime_seconds=max_runtime, skills=getattr(args, "skills", None) or None,
             max_retries=max_retries, model_override=getattr(args, "model_override", None),
             provider_override=getattr(args, "provider_override", None),
+            no_fallback=bool(getattr(args, "no_fallback", False)),
             goal_mode=bool(getattr(args, "goal_mode", False)),
             goal_max_turns=getattr(args, "goal_max_turns", None),
             completion_contract=getattr(args, "completion_contract", None),
@@ -471,6 +473,15 @@ def _print_section(title: str, lines) -> None:
         print(line)
 
 
+def _print_runtime_cap(task, events) -> None:
+    if task.max_runtime_seconds is None:
+        return
+    from hermes_cli.kanban_db_deadline import count_overruns, overrun_limit
+    overruns = count_overruns((e.kind, e.payload or {}) for e in reversed(events))
+    print(f"  runtime cap: {task.max_runtime_seconds}s; stopped at it {overruns} time(s) in a "
+          f"row, blocks at {overrun_limit(task.max_retries)[0]}")
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     rsk, rc = _run_state_kwargs(args, "show")
     if rc:
@@ -515,7 +526,8 @@ def _cmd_show(args: argparse.Namespace) -> int:
         field("skills", ", ".join(task.skills))
     if task.model_override:
         _prov = f" (provider: {task.provider_override})" if task.provider_override else ""
-        field("model", f"{task.model_override}{_prov}")
+        _only = " [no fallback]" if task.no_fallback else ""
+        field("model", f"{task.model_override}{_prov}{_only}")
     # Effective retry threshold (task > config > default) explains auto-blocks.
     if task.max_retries is not None:
         print(f"  max-retries: {task.max_retries} (task)")
@@ -525,6 +537,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
             print(f"  max-retries: {int(cfg_val)} (config kanban.failure_limit)")
         else:
             print(f"  max-retries: {kb.DEFAULT_FAILURE_LIMIT} (default)")
+    _print_runtime_cap(task, events)
     field("created", f"{_fmt_ts(task.created_at)} by {task.created_by or '-'}")
 
     # Diagnostics up top so CLI users see distress signals before scrolling.
@@ -585,14 +598,17 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
     provider = getattr(args, "provider", None)
     try:
         with kbc.connect_closing() as conn:
-            ok = kb.set_model_override(conn, args.task_id, model, provider=provider)
+            ok = kb.set_model_override(conn, args.task_id, model, provider=provider,
+                                       no_fallback=getattr(args, "no_fallback", None))
+            task = kb.get_task(conn, args.task_id) if ok else None
     except (ValueError, RuntimeError) as exc:
         return _err(f"kanban: {exc}", 2)
     if not ok:
         return _err(f"no such task: {args.task_id}")
     if model:
         label = f"{provider}:{model}" if provider else model
-        print(f"Set model override on {args.task_id}: {label} (applies on next dispatch)")
+        only = ", no fallback" if task is not None and task.no_fallback else ""
+        print(f"Set model override on {args.task_id}: {label}{only} (applies on next dispatch)")
     else:
         print(f"Cleared model override on {args.task_id} (worker uses its profile default)")
     return 0
@@ -922,10 +938,12 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
                                         expected_run_id=_worker_run_id_for(tid),
                                         force=bool(getattr(args, "force", False)))
-            except kb.LiveClaimError:
-                fail_msg[tid] = (f"cannot complete {tid}: a live worker is running it. Wait for the "
-                                 f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
-                                 f"--force to close its run and complete anyway.")
+            except kb.LiveClaimError as live_err:
+                # The exception already names the current lock, the holder pid,
+                # the holding run and the recovery commands (t_3ac9eb79) —
+                # surface them; a silent/generic refusal cost ~5 h blind
+                # retries on t_3f9e7a83.
+                fail_msg[tid] = f"cannot complete {tid}: {live_err}"
                 return False
             except kb.EmptyCompletionError as empty_err:
                 fail_msg[tid] = (f"cannot complete {tid}: {empty_err}. Pass --result/--summary "
@@ -939,6 +957,8 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                     detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
                     fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
                                      f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
+                else:
+                    fail_msg[tid] = kb.completion_status_refusal(conn, tid) or fail_msg[tid]
             return done
 
         return _bulk_apply(ids, op, lambda tid: f"Completed {tid}", fail_msg.__getitem__)
@@ -951,10 +971,24 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     title = getattr(args, "title", None)
     body = getattr(args, "body", None)
     priority = getattr(args, "priority", None)
+    try:
+        max_runtime = _parse_duration(getattr(args, "max_runtime", None))
+    except ValueError as exc:
+        return _err(f"kanban edit: --max-runtime: {exc}", 2)
+    max_retries = getattr(args, "max_retries", None)
+    if (max_runtime is not None and max_runtime < 1) or (max_retries is not None and max_retries < 1):
+        return _err("kanban edit: --max-runtime and --max-retries must be >= 1", 2)
+    urgent_mark = getattr(args, "urgent", False)
+    urgent_unmark = getattr(args, "not_urgent", False)
+    if urgent_mark and urgent_unmark:
+        return _err("kanban edit: --urgent and --not-urgent are mutually exclusive", 2)
     if result is None and (summary is not None or raw_metadata is not None):
         return _err("kanban edit: --summary and --metadata require --result", 2)
-    if all(value is None for value in (title, body, priority, result)):
-        return _err("kanban edit: provide --title, --body, --priority, or --result", 2)
+    if all(value is None for value in (title, body, priority, result, max_runtime, max_retries)) and not (
+            urgent_mark or urgent_unmark):
+        return _err(
+            "kanban edit: provide --title, --body, --priority, --max-runtime, --max-retries, "
+            "--urgent/--not-urgent, or --result", 2)
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
@@ -962,10 +996,17 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         ok = kb.edit_task(
             conn, args.task_id, title=title, body=body, priority=priority,
             result=result, summary=summary, metadata=metadata,
+            max_runtime_seconds=max_runtime, max_retries=max_retries,
         )
+        if ok and (urgent_mark or urgent_unmark):
+            # The urgent mark has its own accessor because it is the bounded
+            # urgent admission lane's gate and must be event-recorded, not just
+            # written as an anonymous column update (t_4600783e).
+            ok = kb.set_task_urgent(conn, args.task_id, urgent=bool(urgent_mark))
     return _ok_or_err(
         ok,
-        f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)",
+        f"cannot edit {args.task_id} (unknown id, --result used on a task that is not done, "
+        "or --max-runtime/--max-retries used on a running task)",
         f"Edited {args.task_id}",
     )
 

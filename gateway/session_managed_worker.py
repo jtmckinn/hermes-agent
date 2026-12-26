@@ -753,6 +753,7 @@ async def _settle_lost(authority, row, scope, recording):
     """
     from gateway.session_worker_reservation import lose_admission_worker
     from gateway.session_runtime_workers import tracked_write
+    cancelled = False
     from gateway.session_detached_workers import read_hold_slots, schedule_unverified_checks
 
     # The hold is durable but the Stop latch is not (the failing drain clears it next): an accepted Stop
@@ -781,11 +782,37 @@ async def _settle_lost(authority, row, scope, recording):
         if hold is not None and not authority.retiring and not getattr(authority.runner, '_draining', False):
             authority.detached_hold_slots[hold['execution_id']] = hold
             schedule_unverified_checks(authority)
-
     try:
         if recording is not None:
             await asyncio.wait({recording}, timeout=LOSS_RECORD_WAIT_S)
     finally:
+        # A detachable worker held for reinspection is not a lost admission: do not
+        # destroy its descendants while the release's hold/reattach protocol owns it.
+        if scope and scope.get('pid') and not scope.get('require_exit'):
+            import logging
+            from tools import worker_terminal_fence
+
+            fence_task = asyncio.create_task(asyncio.to_thread(
+                worker_terminal_fence.fence_lost_worker,
+                scope.get('pid'), scope.get('birth'),
+                start_ticks=scope.get('start_ticks'), boot_id=scope.get('boot_id'),
+                clock_ticks_per_second=scope.get('clock_ticks_per_second'),
+                reason='managed_worker_lost'))
+            try:
+                fence = await asyncio.shield(fence_task)
+            except asyncio.CancelledError:
+                # A thread cannot be cancelled safely. Join its host mutation
+                # before admission settlement, then preserve cancellation.
+                cancelled = True
+                fence = await fence_task
+            except Exception as exc:  # health: allow BLE001 -- fence failure must never block loss settlement; the audited fence outcome is the authority (exc is recorded by the fence audit)
+                fence = {
+                    'error': str(exc), 'fenced': [], 'survivors': [], 'preserved': [],
+                    'gone': 0, 'files': [], 'reason': 'managed_worker_lost',
+                }
+            if fence.get('fenced') or fence.get('survivors') or fence.get('error'):
+                logging.getLogger(__name__).info(
+                    'Managed worker loss fence (pid %s): %s', scope.get('pid'), fence)
         if sid is not None and authority.pending_stops.get(sid) == generation:
             scope['stop_generation'] = generation
         task = asyncio.current_task()
@@ -796,6 +823,8 @@ async def _settle_lost(authority, row, scope, recording):
             if task is not None and task.cancelling() == cancels:  # the write itself was cancelled, not this caller
                 release()
             raise
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 class _HoldWrite:

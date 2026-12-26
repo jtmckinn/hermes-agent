@@ -31,6 +31,7 @@ from agent.compaction import compression_lock_attestation
 from agent.auxiliary_client import AuxiliaryExplicitCancellation
 from agent.context_compressor_summary import accepts_keyword_argument
 from agent.context_engine import CompactionProgressText, automatic_compaction_status_message, sanitize_memory_context
+from agent.inbound_delivery_binding import executing_inbound_request_marked
 from agent.context_engine.host import (
     PENDING_CONTEXT_ENGINE_NOTIFICATION, CompactionLifecycle, DeferredEngineNotice, start_engine_attempt,
 )
@@ -738,6 +739,86 @@ def _get_compress_timeout_executor():
         return _compress_timeout_executor
 
 
+# Admission priority is for LOCAL summary routes only. The bounded pool above protects the local
+# inference server's slots: compressions summarised there wait behind each other by design. A
+# summary that leaves for a hosted route (Opus/Codex/DirectSDK…) must not be refused because local
+# summaries hold every slot (a 424s local summary starved a 1M-window cloud session's compaction),
+# so it gets its own equally bounded lane: same fail-fast contract, same fence semantics, separate
+# slots. Classification is conservative — anything not positively known to be hosted stays local.
+_compress_cloud_admitted_count = 0
+_compress_cloud_timeout_executor = None
+
+
+def _try_admit_cloud_compression_job() -> bool:
+    """Reserve one bounded slot in the hosted-route compression lane."""
+    global _compress_cloud_admitted_count
+    with _compress_admission_lock:
+        if _compress_cloud_admitted_count >= _COMPRESS_EXECUTOR_MAX_WORKERS:
+            return False
+        _compress_cloud_admitted_count += 1
+        return True
+
+
+def _release_cloud_compression_admission(_future=None) -> None:
+    """Free a hosted-lane admission slot (future done-callback or failed submit)."""
+    global _compress_cloud_admitted_count
+    with _compress_admission_lock:
+        if _compress_cloud_admitted_count > 0:
+            _compress_cloud_admitted_count -= 1
+
+
+def _get_cloud_compress_timeout_executor():
+    """Return the process-wide hosted-route compress-timeout DaemonThreadPoolExecutor."""
+    global _compress_cloud_timeout_executor
+    executor = _compress_cloud_timeout_executor
+    if executor is not None:
+        return executor
+    from agent.daemon_pool import DaemonThreadPoolExecutor
+    with _compress_timeout_executor_lock:
+        if _compress_cloud_timeout_executor is None:
+            _compress_cloud_timeout_executor = DaemonThreadPoolExecutor(
+                max_workers=_COMPRESS_EXECUTOR_MAX_WORKERS, thread_name_prefix="compress-ctx-cloud"
+            )
+        return _compress_cloud_timeout_executor
+
+
+def summary_route_is_hosted(agent: Any) -> bool:
+    """True only when this compaction's summary call is positively bound for a hosted (non-local)
+    route: the pinned stall-retry route, an explicit ``auxiliary.compression.base_url``, or an
+    ``auto``/``main`` aux route following a hosted main runtime. Unknown, unresolved or malformed →
+    False (the local lane, i.e. the pre-existing behaviour)."""
+    try:
+        from agent.context_compressor import _SUMMARY_ROUTE_PIN, route_is_local_server
+        pin = _SUMMARY_ROUTE_PIN.get()
+        if isinstance(pin, dict) and pin:
+            base_url, provider = pin.get("base_url"), pin.get("provider")
+        else:
+            # Read the core ``auxiliary.compression`` block directly, NOT the full route resolver: that
+            # resolver layers plugin task defaults, and a cold plugin discovery (git version probes)
+            # measured 11s — time that would be spent inside the caller's hard deadline. Mis-laning
+            # only picks the other bounded pool; it never changes the summary route itself.
+            from agent.auxiliary_task_config import _get_auxiliary_section
+            block = _get_auxiliary_section().get("compression")
+            block = block if isinstance(block, dict) else {}
+            cfg_provider = block.get("provider")
+            cfg_base_url = block.get("base_url")
+            cfg_base_url = cfg_base_url.strip() if isinstance(cfg_base_url, str) else None
+            if cfg_base_url:
+                base_url, provider = cfg_base_url, cfg_provider
+            elif str(cfg_provider or "auto").strip().lower() in ("auto", "main"):
+                base_url, provider = getattr(agent, "base_url", None), getattr(agent, "provider", None)
+            else:
+                return False  # a named provider without a URL is not resolved here
+        if not isinstance(base_url, str) or not base_url.strip():
+            return False
+        if provider is not None and not isinstance(provider, str):
+            return False
+        return not route_is_local_server(base_url, provider)
+    except Exception:
+        logger.debug("summary-route lane classification failed; using the local lane", exc_info=True)
+        return False
+
+
 def compression_attempt_stalled(
     *, commit_fence: Optional[CompressionCommitFence], started_at: float, idle_timeout_seconds: Optional[float] = None
 ) -> bool:
@@ -835,7 +916,10 @@ def resolve_compression_fallback_route() -> Optional[dict]:
         except Exception:
             logger.debug("compression fallback_chain[%d] api key resolution failed", index, exc_info=True)
             api_key = None
-        from agent.auxiliary_client import _coerce_positive_timeout
+        from agent.auxiliary_client import _coerce_positive_timeout, _context_too_small, _task_minimum_context_length
+        if _context_too_small(entry, provider, model, _task_minimum_context_length("compression"),
+                              task="compression", label=f"fallback_chain[{index}]"):
+            continue
         timeout = _coerce_positive_timeout(entry.get("timeout"))
         return {
             "label": f"fallback_chain[{index}]({provider})",
@@ -845,6 +929,7 @@ def resolve_compression_fallback_route() -> Optional[dict]:
             "api_key": api_key or None,
             "api_mode": str(entry.get("api_mode") or entry.get("transport") or "").strip() or None,
             "timeout": timeout,
+            "context_length": entry.get("context_length"),
         }
     return None
 
@@ -891,7 +976,12 @@ def _retry_compression_on_fallback_chain(
     hard_cancel = getattr(telemetry_agent, "_hard_interrupt_requested", None)
     if callable(getattr(hard_cancel, "is_set", None)) and hard_cancel.is_set():
         return None
-    for route in _stall_retry_routes(escalate_deterministic):
+    from agent.auxiliary_client import _normalize_main_runtime, scoped_runtime_main
+    # The turn's runtime snapshot has no window, and an unknown one screens out every chain entry.
+    window = getattr(getattr(telemetry_agent, "context_compressor", None), "context_length", None)
+    with scoped_runtime_main({"context_length": window, **_normalize_main_runtime(None)}):
+        routes = _stall_retry_routes(escalate_deterministic)
+    for route in routes:
         recovered = _run_pinned_compression_retry(
             route, worker=worker, messages=messages, system_prompt_fallback=system_prompt_fallback,
             idle_timeout_seconds=idle_timeout_seconds, total_ceiling_seconds=total_ceiling_seconds,
@@ -1151,6 +1241,9 @@ def run_compress_context_with_progress_timeout(
     if request_exceeds_window:
         ceiling = idle
     unclamped_ceiling, unclamped_idle = ceiling, idle
+    # Classify the admission lane BEFORE the budget clock starts: the first lookup may load config and
+    # plugins, and that one-time cost must not be charged against the summary's idle/total budget.
+    hosted_lane = summary_route_is_hosted(telemetry_agent)
     wait_started = time.monotonic()
     deadline = wait_started + ceiling if precommit_deadline_monotonic is None else precommit_deadline_monotonic
     precommit_deadline_monotonic = min(deadline, hard_deadline_monotonic or float("inf"))
@@ -1173,18 +1266,19 @@ def run_compress_context_with_progress_timeout(
     # Sync mirror of gateway hygiene's run_in_executor + wait_for loop: offload,
     # poll idle budget + ceiling, fence-cancel on timeout so no late commit lands.
     from tools.context import propagate_context_to_thread
-    executor = _get_compress_timeout_executor()
+    executor = _get_cloud_compress_timeout_executor() if hosted_lane else _get_compress_timeout_executor()
+    release_admission = _release_cloud_compression_admission if hosted_lane else _release_compression_admission
     # Refuse rather than queue when the pool is full: a queued job would wait out
     # its budget unstarted and run stale later. Skip compression this cycle.
     # A queued job would silently wait out its whole budget without starting and stay eligible to run as a
     # stale cancelled job when a worker recovers. Fail fast: continue without compression this cycle. See
     # #76354.
-    if not _try_admit_compression_job():
+    if not (_try_admit_cloud_compression_job() if hosted_lane else _try_admit_compression_job()):
         logger.warning(
-            "Context compression pool saturated (%d workers busy) — refusing new compression this cycle and continuing without "
+            "Context compression pool saturated (%s lane, %d workers busy) — refusing new compression this cycle and continuing without "
             "compression. Wedged workers are fence-cancelled and free their "
             "slot when they return; if this persists, check the summary provider health.",
-            _COMPRESS_EXECUTOR_MAX_WORKERS,
+            "hosted" if hosted_lane else "local", _COMPRESS_EXECUTOR_MAX_WORKERS,
         )
         # Saturation refusals must hit the same telemetry stream as other failures, or
         # a wedged pool looks like compression simply stopped being attempted.
@@ -1210,9 +1304,9 @@ def run_compress_context_with_progress_timeout(
     try:
         future = executor.submit(propagate_context_to_thread(_fence_gated_worker), fence)
     except BaseException:
-        _release_compression_admission()
+        release_admission()
         raise
-    future.add_done_callback(_release_compression_admission)
+    future.add_done_callback(release_admission)
     # EVERY host unwind must revoke commit admission or a detached worker could
     # later mutate durable state; handled_exit marks paths that settle it themselves
     handled_exit = False
@@ -2844,7 +2938,11 @@ def _run_summary_dispatch(
             ):
                 # Working attempt now: later no-op claims (sit-outs, gates, the skip above) can't supersede it (#112482).
                 _mark_compressor_working_attempt(agent.context_compressor, attempt_generation)
-                compressed = record_selection(attempt, compress_keeping_turn(agent, compress_fn, messages, compress_kwargs, snapshot))
+                # The release projects from the snapshot, not the caller's mutable messages.
+                # Bind the executing inbound delivery on that exact input and strip its ephemeral stamp.
+                with executing_inbound_request_marked(agent, snapshot) as _unmark:
+                    compressed = _unmark(record_selection(attempt, compress_keeping_turn(
+                        agent, compress_fn, messages, compress_kwargs, snapshot)))
                 # Freeze a hard stop that arrived after the last provider attempt but before session state rotates.
                 if hard_cancel_event is not None and hard_cancel_event.is_set():
                     raise AuxiliaryExplicitCancellation()

@@ -59,6 +59,8 @@ def _credential_failures():
     return [
         (AuthError("quota", provider="openai-codex", code=CODEX_RATE_LIMITED_CODE), kb.KANBAN_RATE_LIMIT_EXIT_CODE),
         (AuthError("relogin", provider="nous", relogin_required=True), kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE),
+        (AuthError("unknown provider", provider="custom:missing", code="invalid_provider"),
+         kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE),
         (wrapped, kb.KANBAN_TERMINAL_PROVIDER_EXIT_CODE),
         (RuntimeError("unknown startup failure"), 1),
     ]
@@ -73,6 +75,22 @@ def test_managed_start_failure_books_the_one_shot_credential_exit(tmp_path, monk
 
     session_kanban.record_start_failure(frame, error)
     assert session_kanban.worker_exit_code(path, context) == expected
+
+
+def test_managed_start_failure_books_the_providers_own_error(tmp_path, monkeypatch):
+    """A route refused before any turn must say why on the card: the dispatcher quotes ``last_output``
+    beside its generic credential-or-model text. Secrets in the error are masked."""
+    from hermes_cli.auth import AuthError
+    path, context = _bound_claim(tmp_path, monkeypatch)
+    secret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    frame = {"policy": {"kanban_json": json.dumps(context)}}
+
+    session_kanban.record_start_failure(
+        frame, AuthError(f"The usage limit has been reached (key {secret})", provider="openai-codex"))
+
+    output = session_kanban.worker_result(path, context)["last_output"]
+    assert "The usage limit has been reached" in output
+    assert secret not in output
 
 
 def test_managed_result_redacts_the_reply_the_worker_log_quotes(tmp_path, monkeypatch):

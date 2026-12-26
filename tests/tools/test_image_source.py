@@ -714,3 +714,31 @@ class TestHeicDetection:
         path, _mime, err = vt._normalize_to_supported_image(broken, "image/avif")
         assert path is None
         assert "AV1" in err or "Pillow" in err
+
+
+class TestRelativePathDiagnostics:
+    """A name the caller did not resolve is looked up against the **process cwd**
+    (``_resolve_local_part`` → ``Path(expanduser(candidate))``), while a
+    ``browser_take_screenshot`` file lands in the playwright-headed MCP *server's*
+    output dir. Echoing only the caller's spelling therefore contradicts a file
+    the caller can see on disk and leaves the retry a guess — the absolute
+    searched path must be in the message.
+
+    Fleet case 2026-12-19 21:34: root agent called ``vision_analyze('cart-proof.png')``
+    while the shared browser server held
+    ``/home/justin/.openclaw/runtime/playwright-mcp-headed/cart-proof.png`` written one
+    minute earlier; the error named only the bare name (tool-error watch x1).
+    """
+
+    @pytest.mark.asyncio
+    async def test_missing_relative_name_names_the_absolute_path_searched(
+            self, tmp_path, monkeypatch):
+        isrc = _reload(monkeypatch, tmp_path / "hermes")
+        missing = "nope-cart-proof.png"
+        assert not (Path.cwd() / missing).exists()
+
+        with pytest.raises(isrc.SourceNotFound) as excinfo:
+            await isrc.resolve_image_source(missing, isrc.ResolveContext(task_id="t1"))
+
+        msg = str(excinfo.value)
+        assert str((Path.cwd() / missing).resolve()) in msg, msg

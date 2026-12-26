@@ -379,6 +379,8 @@ async def _execute_claimed(authority, ref, row):
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation
             event = restore_local_automation(authority, ref, row)
+    from gateway.late_report import note_late_report
+    event.text = note_late_report(event.text, row['request_id'])
     # The claim passed the admission gate, which refuses once a drain begins: a wake claimed here was
     # receipted before any drain and is never re-sent, so a drain starting now runs it rather than
     # answering it with the drain notice and settling it completed unrun (#138123, authority route).
@@ -458,6 +460,10 @@ async def _execute_claimed(authority, ref, row):
                 if is_api or (row['payload'].get('finite') is True and not event.get_command()):
                     result = {'final_response': '', 'messages': [], 'failed': True, 'completed': False,
                               'error': response or 'The admitted turn failed.'}
+            else:
+                from gateway.session_results import fail_unbound_inbound_delivery_result
+                if fail_unbound_inbound_delivery_result(row, result):
+                    response = ''
             # The drain commits this under the stream lock so no viewer reads `terminal`
             # before the completion event exists in the replay ring.
             authority.pending_results[row['admission_id']] = {

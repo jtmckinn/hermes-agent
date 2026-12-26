@@ -165,6 +165,10 @@ def _apply_live_compression_config(agent: Any, cfg: dict | None) -> None:
     cc.threshold_tokens_cap = cc._coerce_threshold_tokens_cap(
         compression.get("threshold_tokens", _default_threshold_tokens_cap())
     )
+    from agent.context_compressor import normalize_threshold_tokens_scope
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+    cc.threshold_tokens_scope = normalize_threshold_tokens_scope(compression.get(
+        "threshold_tokens_scope", (DEFAULT_CONFIG.get("compression") or {}).get("threshold_tokens_scope")))
     # Invalidate the cached trigger so the next preflight re-derives from percent/window, then the cap.
     cc._threshold_tokens = cc._tail_token_budget = None
 

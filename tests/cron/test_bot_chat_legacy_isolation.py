@@ -24,6 +24,13 @@ def test_corrupt_legacy_record_is_isolated_and_due_job_still_fires(tmp_path, mon
         monkeypatch.setattr(J, name, value)
     monkeypatch.setattr(S, "_hermes_home", home)
     monkeypatch.setattr(S, "_sweep_mcp_orphans", lambda: None)
+    # Housekeeping is not this unit's target; never start its background git
+    # subprocess against the real install while testing a temporary cron home.
+    monkeypatch.setattr(S, "_worktree_maintenance_repos", lambda: [])
+    # This is a source-install fixture, not a sealed-payload launch test.
+    # Keep PM's install metadata read away from the protected live home.
+    import pm.environments
+    monkeypatch.setattr(pm.environments, "_payload_manifest", lambda *a: None)
     monkeypatch.setattr(scheduler_authority, "reconcile_pending", lambda *, allow_connect=True: None)
     S._running_job_ids.clear()
 
@@ -39,6 +46,7 @@ def test_corrupt_legacy_record_is_isolated_and_due_job_still_fires(tmp_path, mon
     J.save_jobs(stored)
 
     assert S.tick(verbose=False) == 1
-    assert J.get_job(job["id"])["last_status"] == "ok"
+    _after = J.get_job(job["id"])
+    assert _after["last_status"] == "ok", _after.get("last_error")
     record = json.loads(corrupt.read_text(encoding="utf-8"))
     assert record["status"] == "ambiguous" and record["error"]

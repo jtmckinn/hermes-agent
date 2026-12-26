@@ -46,6 +46,13 @@ class _DispatcherSettings:
     reconcile_orphans: bool
     default_assignee: Optional[str]
     max_in_progress_per_profile: Optional[int]
+    # Urgent admission lane (t_4600783e). ``urgent_burst`` is the extra slots
+    # above ``max_in_progress`` a lane-eligible card may occupy; 0 (the default)
+    # closes the lane and leaves the host cap exactly as strict as before.
+    # Re-read every tick like the other caps, so opening or narrowing the lane
+    # needs no restart.
+    urgent_burst: int = 0
+    urgent_priority: int = 0
 
 
 def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettings:
@@ -106,6 +113,48 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         logger.info("kanban dispatcher: default_assignee=%r (unassigned ready tasks "
                     "will route to this profile)", default_assignee)
 
+    # Urgent admission lane. Resolved by the shared pure resolvers so the boot
+    # snapshot and the per-tick re-read cannot disagree about what a bad value
+    # means (see hermes_cli.kanban_db_dispatch for the policy text).
+    urgent_priority = _kbd().urgent_priority_threshold(kanban_cfg)
+    urgent_burst = _kbd().urgent_burst_slots(kanban_cfg, "ok")
+    _configured_burst = _kbd().configured_urgent_burst(kanban_cfg)
+    if _configured_burst is not None and _configured_burst > _kbd().URGENT_BURST_MAX:
+        # t_a4b87a6a closure audit 2026-12-23: the capacity lane set
+        # kanban.urgent_burst=20 expecting twenty above-cap slots; the shipped
+        # ceiling resolves that to 4 and the boot line below announced
+        # "kanban.urgent_burst=4" as if 4 had been configured — the lane's
+        # effective width silently disagreed with the operator knob by 5x and
+        # nothing named the reason. The clamp stays (it bounds host
+        # oversubscription above the cap); what was missing was the sentence.
+        # Same cap-change filter contract as the lane line below: no literal
+        # "max_in_progress" here.
+        logger.warning(
+            "kanban dispatcher: kanban.urgent_burst=%d exceeds the shipped "
+            "burst ceiling %d; the urgent admission lane runs %d extra slot(s). "
+            "Raise URGENT_BURST_MAX in hermes_cli/kanban_db_dispatch.py to "
+            "widen the lane deliberately.",
+            _configured_burst, _kbd().URGENT_BURST_MAX, urgent_burst,
+        )
+    if urgent_burst:
+        _eligibility = (
+            f"cards marked urgent or at priority >= {urgent_priority}"
+            if urgent_priority > 0
+            else "cards marked urgent only (priority fallback off)"
+        )
+        # Wording is load-bearing: this boot line must NOT contain the literal
+        # "max_in_progress". tests/gateway/test_kanban_dispatcher_live_caps.py
+        # asserts the exact set of cap-related boot lines by filtering on that
+        # substring, and an urgent-lane line caught by that filter reads as a
+        # cap-change log that never happened. It names its own knob instead.
+        logger.info(
+            "kanban dispatcher: urgent admission lane OPEN — up to %d extra "
+            "slot(s) above the host cap for %s (kanban.urgent_burst=%d; never "
+            "more than one admission per tick, never while memory pressure is "
+            "critical, and a running worker is never preempted)",
+            urgent_burst, _eligibility, urgent_burst,
+        )
+
     return _DispatcherSettings(
         interval=interval,
         max_spawn=max_spawn,
@@ -119,6 +168,8 @@ def _resolve_dispatcher_settings(kanban_cfg: dict, kb: Any) -> _DispatcherSettin
         # Per-profile concurrency cap: no single profile's local model / API
         # quota / browser pool gets overwhelmed by a fan-out.
         max_in_progress_per_profile=_positive_int_setting(kanban_cfg, "max_in_progress_per_profile"),
+        urgent_burst=urgent_burst,
+        urgent_priority=urgent_priority,
     )
 
 
@@ -144,6 +195,13 @@ _LIVE_CAP_PARSERS = {
     "max_spawn": _spawn_cap,
     "max_in_progress": lambda raw: _kbd().resolve_max_in_progress(_positive_cap("max_in_progress", raw)),
     "max_in_progress_per_profile": lambda raw: _positive_cap("max_in_progress_per_profile", raw),
+    # The urgent lane travels with the caps for the same reason: a bad value must
+    # keep the last good lane rather than silently closing (or widening) it, and a
+    # mid-save truncation of these keys is the same race the caps guard against.
+    # Memory pressure is NOT applied here — the tick applies it itself, so a
+    # critical-pressure tick closes the lane without a config write.
+    "urgent_burst": lambda raw: _kbd().urgent_burst_slots({"urgent_burst": raw}, "ok"),
+    "urgent_priority": lambda raw: _kbd().urgent_priority_threshold({"urgent_priority": raw}),
 }
 
 
@@ -270,17 +328,34 @@ class _KanbanDispatcher:
         self.disabled_corrupt_boards.pop(slug, None)
         return True
 
-    def tick_once_for_board(self, slug: str) -> Optional[object]:
+    def tick_once_for_board(self, slug: str, *, spawn_fn=None,
+                            reclaim_only: bool = False) -> Optional[object]:
         """Run one dispatch_once for a specific board.
 
         The per-board DB is opened explicitly so boards never share a
-        connection or claim across each other.
+        connection or claim across each other. ``spawn_fn`` is an optional
+        ``dispatch_once`` override (tests); ``None`` keeps the production
+        default spawn, so the shipped path is untouched.
+
+        ``reclaim_only`` runs the shipped reclaim/promote phase and nothing
+        else: it forces ``max_spawn=0``, and ``_tick_spawn_budget`` returns
+        ``(False, None)`` for it because ``running_count >= 0`` always holds
+        (``kanban_db_dispatch.py:2131``), so ``_dispatch_once_locked`` returns
+        at its ``may_spawn`` gate right after the reclaim at ``:2246``. Nothing
+        is claimed or spawned, and the reclaim still runs under the board's own
+        dispatch tick lock — which is why this reuses ``dispatch_once`` instead
+        of re-implementing the sweep, and why a concurrent CLI dispatcher
+        cannot race the same reclaim twice.
         """
         conn = None
         fingerprint = self.board_db_fingerprint(slug)
         if not self._quarantine_lifted(slug, fingerprint):
             return None
         kwargs = {k: v for k, v in asdict(self.settings).items() if k != "interval"}
+        if reclaim_only:
+            kwargs["max_spawn"] = 0
+        if spawn_fn is not None:
+            kwargs["spawn_fn"] = spawn_fn
         try:
             # No explicit init_db(): connect() runs the migration once per
             # process (see the matching note in the notifier collector).
@@ -312,9 +387,235 @@ class _KanbanDispatcher:
                 with contextlib.suppress(Exception):
                     conn.close()
 
-    def tick_once(self) -> list[tuple[str, Optional[object]]]:
-        """Run one dispatch_once per board. Returns (slug, result) pairs."""
-        return [(slug, self.tick_once_for_board(slug)) for slug in self._board_slugs()]
+    def _board_candidate(self, slug: str) -> Optional[tuple[int, int]]:
+        """Best-ranked unclaimed spawnable candidate on one board as
+        ``(priority, created_at)``; ``None`` when there is none or the peek
+        fails.
+
+        Read-only probe for :meth:`ordered_board_slugs`. It mirrors the
+        dispatcher's own lane order (``_lane_rows``: unclaimed rows, priority
+        DESC then age; the review lane only while review dispatch is on, and
+        only ready rows may lean on ``default_assignee``) but deliberately
+        does NOT re-run the profile/respawn/per-profile gates: a top row the
+        lane loop would refuse this tick merely ranks its board first and
+        spawns nothing, and the untouched budget still reaches the next board
+        in the same tick. Fails open to ``None`` (rank last) on any read
+        error — a broken board must never brick the tick ordering.
+        """
+        statuses = ["ready"]
+        if _kbd().review_dispatch_enabled():
+            statuses.append("review")
+        conn = None
+        try:
+            from hermes_cli import kanban_db as _kb
+            with _kb.pin_first_board_resolution():
+                conn = _kbc().connect(board=slug)
+            row = conn.execute(
+                f"SELECT priority, created_at FROM tasks "
+                f"WHERE status IN ({','.join('?' * len(statuses))}) "
+                "AND claim_lock IS NULL "
+                "AND (assignee IS NOT NULL OR (status = 'ready' AND ?)) "
+                "ORDER BY priority DESC, created_at ASC LIMIT 1",
+                (*statuses, self.settings.default_assignee is not None),
+            ).fetchone()
+        except Exception:  # health: allow BLE001 -- fail-open read probe: a board that cannot answer the peek ranks last, it must never brick the tick ordering
+            logger.debug("kanban dispatcher: ranking peek failed on board %s", slug,
+                         exc_info=True)
+            return None
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        if row is None:
+            return None
+        return (int(row["priority"] or 0), int(row["created_at"] or 0))
+
+    def ordered_board_slugs(self) -> list:
+        """This tick's board order: the board holding the globally-best card
+        dispatches first.
+
+        ``max_in_progress`` is a HOST cap — every board's running workers
+        count against one budget (``count_running_tasks_other_boards``) — but
+        the loop dispatched boards in enumeration order, which is always
+        ``default`` first. With a shared cap, board order IS allocation: the
+        first board with any spawnable card took every freed slot whatever
+        its priority or age, and later boards starved (measured 2026-12-08: a
+        non-default board with 0 run starts for 7h while ``default`` started
+        ~12). So when the host cap is in force, rank boards by their best
+        candidate (priority DESC, then age ASC) — global priority-then-age at
+        board granularity; the board with the global winner claims the freed
+        slot first, and the claim lands before any other board re-reads the
+        budget. Boards with no candidate keep the old enumeration order
+        behind the ranked ones, and ties fall back to enumeration order, so a
+        tick where nothing is spawnable dispatches exactly the old loop. With
+        the host cap unset the boards do not contend for a slot at all, so
+        the enumeration order is returned untouched — single-board and
+        uncapped behaviour are byte-for-byte unchanged.
+        """
+        slugs = self._board_slugs()
+        if len(slugs) < 2 or self.settings.max_in_progress is None:
+            return slugs
+        ranked = []
+        for idx, slug in enumerate(slugs):
+            candidate = self._board_candidate(slug)
+            if candidate is None:
+                ranked.append(((1, 0, 0, idx), slug))
+            else:
+                priority, created_at = candidate
+                ranked.append(((0, -priority, created_at, idx), slug))
+        ranked.sort(key=lambda entry: entry[0])
+        return [slug for _key, slug in ranked]
+
+    def tick_once(self, *, spawn_fn=None) -> list[tuple[str, Optional[object]]]:
+        """Run one dispatch_once per board, in host-fair board order
+        (:meth:`ordered_board_slugs`). Returns (slug, result) pairs in the
+        order the boards were dispatched. ``spawn_fn`` is an optional
+        ``dispatch_once`` override (tests).
+
+        Order inside the tick is load-bearing: reclaim, then rank, then
+        dispatch. Ranking first would read a running count that a board's own
+        reclaim is about to invalidate mid-tick — see
+        :meth:`preflight_reclaim`. The inversion recorder runs last so it
+        observes the tick that just happened, not the state before it. When
+        boards do not contend for a shared host cap (single board, or the cap
+        unset) none of this runs and the tick is the old loop unchanged.
+        """
+        slugs = self._board_slugs()
+        contended = len(slugs) > 1 and self.settings.max_in_progress is not None
+        if contended:
+            self.preflight_reclaim()
+        order = self.ordered_board_slugs() if contended else slugs
+        results = [
+            (slug, self.tick_once_for_board(slug, spawn_fn=spawn_fn))
+            for slug in order
+        ]
+        if contended:
+            # Observational only: a fairness line must never cost a dispatch. But
+            # a silent swallow hides instrument bugs (a wrong-shaped field once
+            # made this recorder never fire at all), so the failure leaves a
+            # traceback at debug level instead of vanishing.
+            try:
+                self._record_fairness_inversions(results)
+            except Exception:  # health: allow BLE001 -- an observer must never cost a dispatch; the traceback stays at debug so a broken instrument is still findable
+                logger.debug("kanban dispatcher: fairness inversion check failed",
+                             exc_info=True)
+        return results
+
+    def preflight_reclaim(self) -> list[tuple[str, Optional[object]]]:
+        """Reclaim dead/stale workers on every board BEFORE the boards are ranked.
+
+        Why: ``dispatch_once`` runs its reclaim phase first
+        (``kanban_db_dispatch.py:2246``) and computes the spawn budget only
+        after it (``:2257``). So a board whose own crash sweep frees capacity
+        refills that capacity inside the same call, and the host-fair order from
+        :meth:`ordered_board_slugs` — computed once, before the loop, from a
+        running count that the sweep has just invalidated — never sees the slot.
+        Measured 2026-12-09: 4 of 28 spawning ticks logged one board reporting
+        ``spawned=1`` beside ``crashed=1..2``, including the 07:56:08 boot tick
+        where a pri-3 card on ``default`` took a slot while a pri-4 card on
+        ``oneup-erpnext-later-beta-prep`` waited. That is the exact inversion
+        the board ranking exists to remove, re-opened through reclaim timing.
+
+        Reclaiming every board up front puts freed capacity in front of the
+        ranking, so the slot goes to the globally best-ranked card instead of to
+        whichever board happened to own a dead worker. Cost is one reclaim-only
+        tick per board per tick (a few indexed reads; no spawns, no claims) on
+        the contended path only.
+
+        Fails open by construction: every board goes through
+        :meth:`tick_once_for_board`, which quarantines a corrupt board DB and
+        logs-and-continues on anything else, so a board that faults here still
+        dispatches normally later in the same tick.
+        """
+        reclaimed_any: list[tuple[str, Optional[object]]] = []
+        for slug in self._board_slugs():
+            res = self.tick_once_for_board(slug, reclaim_only=True)
+            if res is None:
+                continue
+            reclaimed = getattr(res, "reclaimed", 0) or 0
+            crashed = len(getattr(res, "crashed", ()) or ())
+            timed_out = len(getattr(res, "timed_out", ()) or ())
+            if reclaimed or crashed or timed_out:
+                # The dispatch-phase line only logs when a board spawned, so
+                # without this a capacity-freeing sweep would be invisible.
+                logger.info(
+                    "kanban dispatcher preflight [%s]: reclaimed=%d crashed=%d "
+                    "timed_out=%d (capacity freed before ranking; this tick's "
+                    "order sees it)",
+                    slug, reclaimed, crashed, timed_out,
+                )
+            reclaimed_any.append((slug, res))
+        return reclaimed_any
+
+    def _record_fairness_inversions(self, results: list[tuple[str, Optional[object]]]) -> None:
+        """Record, never prevent, a board-granularity inversion in this tick.
+
+        The ranking key is a board's BEST card, while the lane loop applies the
+        profile/respawn/per-profile gates and may therefore spawn a LOWER card
+        from that same board (``_board_candidate`` deliberately does not re-run
+        those gates, so a board whose top row is refused still ranks first). If
+        a better card on another board went unserved in the same tick, the
+        observable outcome is 'a lower-priority card won the slot' — true, and
+        invisible without this line.
+
+        Accepted as a limitation of board-granularity ranking on 2026-12-09:
+        making the rank key spawnability-aware means duplicating the lane loop's
+        whole gate set (including cross-board per-profile counts) in a read-only
+        probe that must stay fail-open, and drift between the two copies is its
+        own fairness bug. This recorder is what turns that limitation from an
+        assumption into a measurement. Strictly observational: any error here
+        is swallowed, because a fairness log line must never cost a dispatch.
+        """
+        served: dict[str, int] = {}
+        for slug, res in results or []:
+            # DispatchResult.spawned holds (task_id, assignee, workspace_path)
+            # triples (``kanban_db_dispatch.py:81``), not ids.
+            for entry in (getattr(res, "spawned", ()) or ()) if res is not None else ():
+                tid = entry[0] if isinstance(entry, (tuple, list)) and entry else entry
+                if not isinstance(tid, str):
+                    continue
+                conn = None
+                try:
+                    from hermes_cli import kanban_db as _kb
+                    with _kb.pin_first_board_resolution():
+                        conn = _kbc().connect(board=slug)
+                    row = conn.execute(
+                        "SELECT priority FROM tasks WHERE id = ?", (tid,)
+                    ).fetchone()
+                except Exception:  # health: allow BLE001 -- read-only priority peek feeding one log line; a failed read must never change a dispatch decision
+                    logger.debug("kanban dispatcher: fairness priority read failed "
+                                 "for %s/%s", slug, tid, exc_info=True)
+                    row = None
+                finally:
+                    if conn is not None:
+                        with contextlib.suppress(Exception):
+                            conn.close()
+                if row is not None:
+                    pri = int(row["priority"] or 0)
+                    prev = served.get(slug)
+                    served[slug] = pri if prev is None else min(prev, pri)
+        if not served:
+            return  # nothing was served this tick, so nothing could have beaten anything
+        unserved: list[tuple[int, str]] = []
+        for slug, _res in results or []:
+            if slug in served:
+                continue
+            best = self._board_candidate(slug)
+            if best is not None:
+                unserved.append((best[0], slug))
+        if not unserved:
+            return
+        best_priority, best_slug = max(unserved)
+        for slug, lowest_spawned in served.items():
+            if best_priority > lowest_spawned:
+                logger.info(
+                    "kanban dispatcher fairness inversion: board %s spawned a "
+                    "pri-%d card while board %s held an unserved pri-%d card this "
+                    "tick (board-level ranking keys on best card; the lane loop "
+                    "may refuse it and spawn lower — accepted limitation, recorded "
+                    "not prevented)",
+                    slug, lowest_spawned, best_slug, best_priority,
+                )
 
     def ready_nonempty(self) -> bool:
         """Is there a ready+assigned+unclaimed task on ANY board the dispatcher would spawn for?

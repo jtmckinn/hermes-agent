@@ -16,11 +16,18 @@ def _append_warning(result: ModelSwitchResult, text: str) -> None:
         result.warning_message = text
 
 
-def _threshold_tokens(compressor: Any, model: str, context_length: int, provider: str = "") -> int:
+def _threshold_tokens(
+    compressor: Any, model: str, context_length: int, provider: str = "", base_url: str | None = None,
+) -> int:
     """The trigger the compressor WILL use after the switch (cap, model_thresholds and small-window
     floor included), so the warning quotes the real number; duck-typed engines keep the plain ratio."""
     preview = getattr(compressor, "preview_threshold_tokens", None)
     if callable(preview):
+        if base_url is not None:  # route-scoped cap (threshold_tokens_scope) needs the target URL
+            try:
+                return int(preview(model, context_length, provider, base_url=base_url))
+            except TypeError:  # a plugin engine's older preview signature
+                pass
         return int(preview(model, context_length, provider))
     return max(int(context_length * float(getattr(compressor, "threshold_percent", 0.5))), MINIMUM_CONTEXT_LENGTH)
 
@@ -98,7 +105,8 @@ def merge_preflight_compression_warning(
     if estimate is None:
         return
 
-    new_threshold = _threshold_tokens(cc, result.new_model, new_ctx, result.target_provider)
+    new_threshold = _threshold_tokens(
+        cc, result.new_model, new_ctx, result.target_provider, base_url=getattr(result, "base_url", None) or None)
     if estimate < new_threshold:
         return
 

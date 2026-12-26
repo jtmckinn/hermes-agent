@@ -174,6 +174,9 @@ _SPECS = [
                   "deterministic branch. See `hermes project list`."),
         _TENANT,
         _PRIORITY,
+        _arg("--urgent", action="store_true",
+             help="Admit through the bounded urgent lane (kanban.urgent_burst) if the "
+                  "host cap is already full — minutes-scale deadlines only"),
         _arg("--triage", action="store_true",
              help="Park in triage — a specifier will flesh out the spec and promote to todo"),
         _arg("--idempotency-key",
@@ -201,6 +204,9 @@ _SPECS = [
         _arg("--provider", dest="provider_override",
              help="Provider the --model belongs to (passed as --provider <name> to "
                   "the worker). Requires --model."),
+        _arg("--no-fallback", action="store_true", dest="no_fallback",
+             help="Run on the pinned --model route only: the worker never uses the profile's "
+                  "fallback_providers, and a refused route blocks the card. Requires --model."),
         _arg("--completion-contract", metavar="CONTRACT",
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--goal", action="store_true", dest="goal_mode",
@@ -254,6 +260,11 @@ _SPECS = [
         _arg("--provider",
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
+        _arg("--no-fallback", action="store_true", default=None, dest="no_fallback",
+             help="Pinned route only: this card never uses the profile's fallback_providers. "
+                  "Omit both flags to keep the card's setting; cleared together with the model."),
+        _arg("--allow-fallback", action="store_false", default=None, dest="no_fallback",
+             help="Undo --no-fallback: the profile's fallback_providers apply again."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
     _cmd("reassign", [
@@ -307,6 +318,16 @@ _SPECS = [
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
         _arg("--priority", type=int, help="Replace the task priority"),
+        _arg("--max-runtime", metavar="DURATION",
+             help="Replace the per-run runtime cap (30s, 5m, 2h, 1d or seconds) for later runs; "
+                  "refused while the task is running"),
+        _arg("--max-retries", type=int, metavar="N",
+             help="Replace the per-task failure limit (>= 1) for later runs; refused while running"),
+        _arg("--urgent", action="store_true",
+             help="Mark for the bounded urgent admission lane (kanban.urgent_burst) — "
+                  "the only default trigger while kanban.urgent_priority is 0"),
+        _arg("--not-urgent", action="store_true",
+             help="Remove the urgent mark so the card waits on the normal host cap again"),
         _arg("--result", help="Backfilled task result text for a done task"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),
@@ -362,7 +383,12 @@ _SPECS = [
     ], help="Archive one or more tasks"),
     _cmd("tail", [_TASK_ID, _arg("--interval", type=float, default=1.0)], help="Follow a task's event stream"),
     _cmd("dispatch", [
-        _arg("--dry-run", action="store_true", help="Don't actually spawn processes; just print what would happen"),
+        _arg("--dry-run", action="store_true",
+             help="Report what would spawn without claiming or spawning. Reclaim/promote "
+                  "writes still run (waking scheduled parks is an established dry-run "
+                  "semantic); its write-lock wait is bounded by "
+                  "HERMES_KANBAN_DRY_RUN_BUSY_WAIT_MS (default 15s) and reports busy with "
+                  "rc 3 when a live writer holds the board lock"),
         _arg("--max", type=int, help="Cap number of spawns this pass"),
         _arg("--failure-limit", type=int, default=kc.DEFAULT_FAILURE_LIMIT,
              help=f"Auto-block a task after this many consecutive non-success attempts "

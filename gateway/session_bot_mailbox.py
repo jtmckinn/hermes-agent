@@ -1,5 +1,6 @@
 """Authority-local async serialization; file locks cover only short synchronous mailbox I/O."""
 import asyncio
+import time
 from contextlib import asynccontextmanager
 
 from bots.live_delivery import _locked, _read, _write
@@ -134,6 +135,10 @@ def _refuse_pin(home, key):
         if current is not None and current.get('status') == 'ambiguous' and not current.get('admission_id'):
             current.update(status='failed', refused=True, reply='', error='Bot Chat delivery was refused',
                            reason=AGENT_BLOCKED)
+            # Terminal without ever being claimed (t_2c3f46a3 leg b): settle-dated,
+            # no claimed_at — a reader can tell "refused before intake" from "lost
+            # after a worker took it".
+            current.setdefault('settled_at', time.time())
             _write(path, current)
 
 

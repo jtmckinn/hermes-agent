@@ -1,5 +1,6 @@
 """A bare ``custom`` launch pick stays on the profile's own route whenever that route can serve it."""
 import pytest
+from gateway import run
 from tests.fixtures.storage_seed import seed_session
 
 pytestmark = pytest.mark.usefixtures('authority_cwd_in_tmp')  # symbolic profile_id: a relative home
@@ -146,11 +147,88 @@ def test_a_kanban_custom_provider_override_stays_on_the_profiles_endpoint(tmp_pa
         LOCAL, 'LOCAL_KEY', 32768)
 
 
+@pytest.mark.parametrize('entry_name', ['served-local-orca', 'strata-127-0-0-1-8091'])
+def test_a_kanban_named_custom_provider_can_use_the_launch_owners_exact_entry(
+    tmp_path, monkeypatch, entry_name,
+):
+    """A routed profile may reference one host-owned endpoint without inheriting the provider table."""
+    import json
+    from contextlib import closing
+    from types import SimpleNamespace
+    from agent.runtime_scope import bind_profile_scope
+    from agent.secret_scope import set_multiplex_active
+    from gateway.session_contract import SessionActor
+    from gateway.session_kanban import build_kanban_policy
+    from gateway.session_policy import bind_launch_key
+    from gateway.session_worker_construct import route_runtime
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    root = tmp_path / 'root'
+    profile = root / 'profiles' / 'worker'
+    workspace = tmp_path / 'workspace'
+    profile.mkdir(parents=True)
+    workspace.mkdir()
+    monkeypatch.setenv('HERMES_HOME', str(root))
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path / 'kanban'))
+    monkeypatch.delenv('HERMES_KANBAN_DB', raising=False)
+    monkeypatch.setenv('HOST_ROUTE_KEY', 'host-route-key')
+    monkeypatch.setenv('UNRELATED_ROUTE_KEY', 'unrelated-route-key')
+    provider = f'custom:{entry_name}'
+    (root / 'config.yaml').write_text(json.dumps({
+        'providers': {
+            provider: {'base_url': LOCAL, 'key_env': 'HOST_ROUTE_KEY',
+                       'default_model': 'qwen3-32b'},
+            'unrelated': {'base_url': RELAY, 'key_env': 'UNRELATED_ROUTE_KEY',
+                          'default_model': 'other-model'},
+        },
+    }))
+    profile_config = {'model': {'provider': provider, 'default': 'qwen3-32b'}}
+    monkeypatch.setattr('hermes_cli.profiles.resolve_profile_env', lambda name: str(profile))
+
+    set_multiplex_active(True)
+    try:
+        with bind_profile_scope(str(profile), hydrate_secrets=False):
+            kb.create_board('owned-named')
+            with closing(connect(board='owned-named')) as conn:
+                task_id = kb.create_task(
+                    conn, title='t', assignee='worker', workspace_kind='dir',
+                    workspace_path=str(workspace), model_override='qwen3-32b',
+                    provider_override=provider)
+                kb.recompute_ready(conn)
+                task = kb.claim_task(conn, task_id)
+            assert task is not None
+            authority = SimpleNamespace(
+                profile_id=str(profile), instance_id='owner', epoch=1,
+                _local_launch_keys={}, _local_config_secrets={})
+            connection = SimpleNamespace(
+                authority=authority, native_owner=True,
+                actor=SessionActor('owner', str(profile), frozenset({'session:create'}), 'transport'))
+            policy, private = build_kanban_policy(
+                connection,
+                dict(board='owned-named', task_id=task.id, run_id=task.current_run_id,
+                     claim_lock=task.claim_lock),
+                profile_config,
+            )
+            public = policy.config(authority)
+            assert public['providers'][provider].get('api_key') is None
+            assert set(public['providers']) == {provider}
+            policy = bind_launch_key(authority, 'sid', policy, None, config_secrets=private)
+            frozen, model = policy.effective(authority)
+            runtime, fallback = route_runtime(policy, frozen, model, None, fallback=False)
+    finally:
+        set_multiplex_active(False)
+
+    assert fallback is None
+    assert (runtime['provider'], runtime['base_url'].rstrip('/'), runtime['api_key']) == (
+        'custom', LOCAL, 'host-route-key')
+    assert set(frozen.get('providers') or {}) == {provider}
+
+
 @pytest.mark.asyncio
 async def test_a_session_create_with_a_bare_custom_pick_stays_on_the_profiles_endpoint(monkeypatch):
     """The real ``session.create`` (``stage_local_session``) and the turn's runtime resolver."""
     import json
-    from gateway import run
     from hermes_constants import get_hermes_home
     from tests.gateway.test_session_follow_profile_config import _owner, _route
     home = get_hermes_home()
@@ -174,7 +252,6 @@ async def test_a_session_create_with_a_bare_custom_pick_stays_on_the_profiles_en
 async def test_adopting_a_legacy_custom_row_recovers_the_entry_serving_its_model(monkeypatch):
     """Real ``adopt_legacy_session``: the row recorded bare ``custom``, no endpoint, and a model only another entry lists."""
     import json
-    from gateway import run
     from gateway.session_local_migration import resolve_local_target
     from hermes_constants import get_hermes_home
     from tests.gateway.test_session_follow_profile_config import _owner, _route

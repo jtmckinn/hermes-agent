@@ -55,6 +55,8 @@ def test_live_threshold_tokens_applies_on_next_turn_without_rebuild(monkeypatch)
             },
             "compression": {
                 "threshold_tokens": 100_000,
+                # Fork default scopes the cap to local servers; this regression is about hot reload.
+                "threshold_tokens_scope": "all",
                 "proactive_prune_tokens": 48_000,
                 "idle_compact_after_seconds": 1800,
                 "tail_mode": "lean",

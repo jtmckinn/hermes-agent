@@ -33,7 +33,8 @@ async def _deliver(authority, key, pinned):
     from gateway.session_bot import deliver
     home = _home(authority)
     return await deliver(_local_owner(authority), dict(id=key * 32, profile=served_profile_name(home),
-                                                       message='cron beat', **({'session_id': pinned} if pinned else {})))
+                                                       # Distinct beats must not exercise the fresh-id/body dedupe window.
+                                                       message=f'cron beat {key}', **({'session_id': pinned} if pinned else {})))
 
 
 async def _first_beat(headless):

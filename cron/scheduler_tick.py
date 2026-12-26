@@ -94,6 +94,24 @@ def _pre_dispatch_housekeeping(_sched, headless: bool) -> None:
         drain_legacy_pending()
     except Exception as _legacy_exc:
         _sched.logger.warning("Legacy Bot Chat pending drain failed: %s", _legacy_exc, exc_info=True)
+    # The quarantine lane: cron reports get a bounded fresh-id ladder; raw A2A
+    # notices keep one replay. Registration-quarantined jobs get one re-registration.
+    # These continuations are bounded by their own
+    # durable record, so a stuck target can never turn into an unbounded retry loop.
+    try:
+        from cron.bot_chat_legacy import drain_quarantined
+        drain_quarantined()
+    except Exception as _q_exc:
+        _sched.logger.warning("Bot Chat quarantine replay failed: %s", _q_exc, exc_info=True)
+    try:
+        from cron.bot_chat_occurrences import reconcile
+        reconcile()
+    except Exception as _o_exc:
+        _sched.logger.warning("Bot Chat occurrence recovery failed: %s", _o_exc, exc_info=True)
+    try:
+        _sched.retry_quarantined_registrations()
+    except Exception as _r_exc:
+        _sched.logger.warning("Scheduler-registration quarantine replay failed: %s", _r_exc, exc_info=True)
     _sched._maybe_reap_dead_owners()
 
 
@@ -137,7 +155,15 @@ def _tick_admitted(
         except Exception as _wt_exc:
             _sched.logger.debug("Worktree maintenance dispatch failed: %s", _wt_exc)
 
-        due_jobs = _sched.get_due_jobs()
+        from cron import admission_hold
+        hold = admission_hold.tick_hold()
+        if hold is None:
+            admission_hold.note_tick_open()
+            due_jobs = _sched.get_due_jobs()
+        else:
+            held: list = []
+            due_jobs = _sched.get_due_jobs(held)
+            admission_hold.note_tick_held(hold, held)
         _sched._sweep_stale_inflight_for_tick(due_jobs)
         if headless:
             from cron.scheduler_gateway_gate import refuse_agent_jobs_without_gateway

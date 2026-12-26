@@ -10,9 +10,17 @@ import asyncio
 
 import pytest
 
-from tools.image_source import (
-    ResolveContext, SourceNotFound, resolve_image_source,
-)
+
+def _live():
+    """Sibling tests reload ``tools.image_source`` (HERMES_HOME isolation), and reload
+    replaces the classes bound inside the module while leaving a module-level
+    ``from ... import SourceNotFound`` pointing at the pre-reload class. Resolve both the
+    entry point and its exception from the live module at call time, or the pair
+    ``test_image_source.py`` + this file fails on order alone (each file passes alone;
+    observed 2026-12-20)."""
+    import tools.image_source as mod
+    return mod
+
 
 def _png() -> bytes:
     import io
@@ -26,7 +34,7 @@ PNG = _png()
 
 
 def _resolve(path):
-    return asyncio.run(resolve_image_source(str(path), ResolveContext()))
+    return asyncio.run(_live().resolve_image_source(str(path), _live().ResolveContext()))
 
 
 def test_flattened_screenshot_name_opens_in_vision_video_and_generation(tmp_path, monkeypatch):
@@ -52,9 +60,9 @@ def test_twins_and_missing_files_are_never_guessed(tmp_path, monkeypatch):
     (tmp_path / "a\u202fb.png").write_bytes(PNG)
     (tmp_path / "a\u00a0b.png").write_bytes(PNG)
 
-    with pytest.raises(SourceNotFound):
+    with pytest.raises(_live().SourceNotFound):
         _resolve(tmp_path / "a b.png")
-    with pytest.raises(SourceNotFound):
+    with pytest.raises(_live().SourceNotFound):
         _resolve(tmp_path / "other.png")
     from tools.image_source import local_source_spelling
     assert local_source_spelling(str(tmp_path / "a b.png")) == str(tmp_path / "a b.png")

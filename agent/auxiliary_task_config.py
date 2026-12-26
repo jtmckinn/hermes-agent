@@ -42,6 +42,19 @@ def authoritative_auxiliary_task(task: str | None) -> str:
     return task if isinstance(task, AuthoritativeAuxiliaryTask) else AuthoritativeAuxiliaryTask(str(task or ""))
 
 
+def _get_auxiliary_section() -> dict[str, Any]:
+    """Effective ``auxiliary:`` section (session bypass scope, else config.yaml), or {}."""
+    aux = _SESSION_AUXILIARY.get()
+    if aux is None:
+        try:
+            from hermes_cli.config import load_config_readonly
+            config = load_config_readonly()
+        except ImportError:
+            return {}
+        aux = config.get("auxiliary", {}) if isinstance(config, dict) else {}
+    return aux if isinstance(aux, dict) else {}
+
+
 def _get_auxiliary_task_config(task: str, _seen: frozenset = frozenset()) -> dict[str, Any]:
     """Config dict for auxiliary.<task>, or {} when unavailable. Plugin-registered tasks get their
     declared defaults layered under user config (user wins); built-in defaults live in DEFAULT_CONFIG.

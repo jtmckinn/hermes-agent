@@ -53,6 +53,44 @@ class TestEarlyRecovery:
         monkeypatch.setattr(pm_recovery, "repair_dependencies", _boom)
         assert er.recover_if_needed(project_root=CHECKOUT_ROOT, argv=[]) is False
 
+    def test_interrupted_pull_skips_live_checkout_before_git_metadata_probe(self, monkeypatch):
+        """A linked checkout's marker lives in the common git dir, outside the checkout.
+
+        The pytest live-checkout fence must run before resolving or statting that path: a
+        canonical run from ``~/.hermes/hermes-agent/.worktrees/<name>`` otherwise reaches
+        the real-home I/O guard through ``.git/hermes-update-pull``.
+        """
+        def _boom(*_args, **_kwargs):
+            raise AssertionError("interrupted-pull metadata was probed for the live checkout")
+
+        monkeypatch.setattr(er, "interrupted_pull_marker", _boom)
+        assert er.restore_interrupted_pull(CHECKOUT_ROOT) is False
+
+    def test_bootstrap_skips_live_checkout_update_and_dependency_probes(self, monkeypatch):
+        """Re-importing the bootstrap in a test must stay inside the live checkout.
+
+        Linked worktrees have real-home siblings and git metadata outside their root. The
+        executing test environment already owns its dependencies, so bootstrap update/PM
+        discovery must not walk those paths after the pytest live-checkout fence matches.
+        """
+        import importlib
+        import sys
+
+        import hermes_bootstrap as original_bootstrap
+        from hermes_cli import venv_sync
+        from pm import environments
+
+        def _boom(*_args, **_kwargs):
+            raise AssertionError("bootstrap probed update or dependency state for the live checkout")
+
+        monkeypatch.setattr(venv_sync, "prepare_launch", _boom)
+        monkeypatch.setattr(environments, "activate_dependencies", _boom)
+        monkeypatch.delitem(sys.modules, "hermes_bootstrap")
+
+        imported = importlib.import_module("hermes_bootstrap")
+
+        assert imported is not original_bootstrap
+
     def test_sandboxed_root_still_recovers(self, tmp_path, monkeypatch):
         # The guard must not disable recovery for sandboxed roots: with a
         # marker present, PM repair still runs and clears the marker.

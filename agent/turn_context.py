@@ -369,6 +369,19 @@ def start_deferred_title_upgrade(agent: Any) -> None:
     start_title_upgrade(upgrade)
 
 
+def _inbound_delivery_row_idx(messages: list[Any], platform_message_id: Any) -> int:
+    """Index of the newest user row carrying this turn's inbound Bot Chat delivery id, else -1."""
+    from session_rules.turns import is_inbound_bot_delivery_id
+
+    if not is_inbound_bot_delivery_id(platform_message_id):
+        return -1
+    for i in range(len(messages) - 1, -1, -1):
+        msg = messages[i]
+        if isinstance(msg, dict) and msg.get("role") == "user" and msg.get("platform_message_id") == platform_message_id:
+            return i
+    return -1
+
+
 def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any, turn_uid: Any = None) -> int:
     """Locate this turn's user message after compaction rebuilt ``messages``.
 
@@ -392,7 +405,11 @@ def reanchor_current_turn_user_idx(messages: list[Any], user_message: Any, turn_
     scaffolding, not the active ask.
     """
     from session_rules.turns import STEER_DISPLAY_KIND, turn_row_index, user_originated_turn_view
+    from session_rules.turns import is_inbound_bot_delivery_id
 
+    # Compatibility for existing delivery-bound consumers without a staged message UID.
+    if is_inbound_bot_delivery_id(turn_uid):
+        return _inbound_delivery_row_idx(messages, turn_uid)
     if isinstance(turn_uid, str) and turn_uid:
         return turn_row_index(messages, turn_uid)
     fallback = -1
@@ -486,6 +503,11 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
 
     A preflight-timeout envelope carries the prior history without this turn's row (#7100), so a
     repeated prompt would resolve to its historical copy: nothing is exported there.
+
+    An inbound Bot Chat delivery is proven by its exact ``bot:<delivery_id>`` row identity instead of
+    by text: compaction may have folded the handoff into that row or re-stated it, and the row is still
+    exported when the request it carries (framing removed) is this turn's verbatim. A delivery whose row
+    is gone or no longer carries the request exports nothing, so the result stays unbound.
     """
     if not isinstance(result, dict) or result.get("turn_exit_reason") == "context_compression_timeout":
         return result
@@ -493,15 +515,25 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
     turn_id = str(getattr(agent, "_current_turn_id", "") or "")
     if not isinstance(messages, list) or not turn_id or user_message is None:
         return result
+    from session_rules.turns import carried_request_content, is_inbound_bot_delivery_id, user_originated_turn_view
     from session_rules.turns import turn_row_index
 
-    if isinstance(turn_uid := agent._current_turn_message_uid, str) and turn_uid:
-        # Staged this turn: the uids ride even when the opening row is gone, so the store keeps this turn's output.
+    if isinstance(turn_uid := getattr(agent, "_current_turn_message_uid", None), str) and turn_uid:
+        # The staged UID is authoritative even when compaction summarized the opening row.
         result["current_turn_message_uid"] = turn_uid
-        result["current_turn_message_uids"] = sorted(agent._current_turn_uids | {turn_uid})
+        result["current_turn_message_uids"] = sorted(getattr(agent, "_current_turn_uids", set()) | {turn_uid})
         if (idx := turn_row_index(messages, turn_uid)) >= 0:
             result["turn_id"] = turn_id
             result["current_turn_user_idx"] = idx
+        return result
+
+    platform_message_id = getattr(agent, "_persist_user_message_platform_id", None)
+    if is_inbound_bot_delivery_id(platform_message_id):
+        idx = _inbound_delivery_row_idx(messages, platform_message_id)
+        if idx < 0 or carried_request_content(messages[idx]) != user_message:
+            return result  # the executing delivery's row is gone or rewritten: never bind another row
+        result["turn_id"] = turn_id
+        result["current_turn_user_idx"] = idx
         return result
     idx = reanchor_current_turn_user_idx(messages, user_message)
     if idx < 0 or idx >= len(messages):
@@ -509,7 +541,6 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
     row = messages[idx]
     if not (isinstance(row, dict) and row.get("role") == "user"):
         return result
-    from session_rules.turns import user_originated_turn_view
 
     live_view = user_originated_turn_view(row)
     if row.get("content") != user_message and not (

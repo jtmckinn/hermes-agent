@@ -119,6 +119,25 @@ def _kanban_dispatch_allowed() -> bool:
     return not check_paused("kanban", logger)
 
 
+def runner_dispatch_hold(runner) -> Optional[str]:
+    """Reason this runner's own drain must hold the embedded dispatcher, or ``None``.
+
+    A draining gateway refuses every new Kanban admission (``runtime_draining`` on the
+    socket; clients outside it answer ``draining`` from discovery), so a claim spawned
+    into the drain spends the card's crash budget on a refusal known in advance, and the
+    live claim keeps the zero-worker census above zero — exactly what a checked restart
+    waits to clear (INC-ONEUP-UPDATE-PAUSED-20261202). The marker-visible conditions
+    (update fence, drain marker) are additionally held by ``dispatch_once`` itself
+    (:func:`hermes_cli.kanban_db_dispatch.gateway_admission_hold`), which covers
+    standalone dispatchers; this gate covers the marker-free drains — a SIGTERM/checked
+    restart — where only the runner's own state knows the owner is going away.
+    """
+    if not getattr(runner, "_draining", False):
+        return None
+    descriptor = getattr(runner, "session_runtime_descriptor", None) or {}
+    return str(descriptor.get("drain_reason") or "draining")
+
+
 def _acquire_singleton_lock(lock_path) -> tuple[Optional[object], str]:
     """Take the exclusive, non-blocking advisory lock for the sole dispatcher.
 

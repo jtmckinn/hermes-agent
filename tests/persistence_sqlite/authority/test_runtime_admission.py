@@ -19,6 +19,56 @@ def _holder(store):
     return store.holder()
 
 
+def test_recovery_terminalizes_ended_target_queue_without_replaying_or_losing_payload(store):
+    holder = _holder(store)
+    store.sessions.create(NewSession(session_id='live', source='test'))
+    epoch = begin_runtime_epoch(holder, instance_id='boot')
+    args = dict(epoch=epoch, principal_id='bot', session_id='s',
+                request_id='bot:lost', payload={'text': 'retained alert'})
+    queued, _ = admit_session_input(holder, **args)
+    live, _ = admit_session_input(holder, **(args | {'session_id': 'live', 'request_id': 'live'}))
+    retained = tuple(holder._conn.execute(
+        'SELECT payload_json,payload_digest,seq,request_id,target_session_id FROM session_admissions WHERE admission_id=?',
+        (queued['admission_id'],)).fetchone())
+    prompt, _ = admit_session_input(holder, **(args | {'request_id': 'app-prompt'}))
+    store.sessions.end('s', 'session_reset')
+    new_epoch = begin_runtime_epoch(holder, instance_id='replacement')
+    # The recovery count remains the count of started inputs made unknown.
+    assert recover_session_inputs(holder, epoch=new_epoch) == 0
+    ended = get_session_admission(holder, admission_id=queued['admission_id'])
+    assert ended['status'] == 'terminal'
+    assert ended['outcome'] == 'session_ended'
+    assert tuple(holder._conn.execute(
+        'SELECT payload_json,payload_digest,seq,request_id,target_session_id FROM session_admissions WHERE admission_id=?',
+        (queued['admission_id'],)).fetchone()) == retained
+    assert get_session_admission(holder, admission_id=live['admission_id'])['status'] == 'queued'
+    # A person's prompt has no receipt to report a loss: boot recovery still owns running it.
+    assert get_session_admission(holder, admission_id=prompt['admission_id'])['status'] == 'queued'
+    assert recover_session_inputs(holder, epoch=new_epoch) == 0
+    # The original identity remains spent; a retry cannot create duplicate intake.
+    retry, created = admit_session_input(holder, **(args | {'epoch': new_epoch}))
+    assert not created and retry['admission_id'] == queued['admission_id']
+    assert retry['status'] == 'terminal'
+
+
+@pytest.mark.parametrize('leaf_ended', [False, True])
+def test_recovery_respects_logical_compression_continuation(store, leaf_ended):
+    from persistence.sqlite.conversation._store.sessions import create_session
+    holder = _holder(store)
+    epoch = begin_runtime_epoch(holder, instance_id='boot')
+    queued, _ = admit_session_input(holder, epoch=epoch, principal_id='bot',
+        session_id='s', request_id='bot:compressed', payload={'text': 'pending'})
+    store.sessions.end('s', 'compression')
+    create_session(holder, 'child', 'test', parent_session_id='s')
+    if leaf_ended:
+        store.sessions.end('child', 'session_reset')
+    recover_session_inputs(holder, epoch=epoch)
+    row = get_session_admission(holder, admission_id=queued['admission_id'])
+    assert row is not None
+    assert row['status'] == ('terminal' if leaf_ended else 'queued')
+    assert row['outcome'] == ('session_ended' if leaf_ended else None)
+
+
 def test_admission_retry_claim_and_restart_are_fenced(backend, store):
     holder = _holder(store)
     from persistence.authority.vocabulary import admission_fingerprint
@@ -211,3 +261,28 @@ def test_a_stored_surrogate_document_path_does_not_abort_the_prune_sweep(store):
     assert swept == ['s', 's2']
     assert holder._conn.execute('SELECT COUNT(*) FROM session_admissions').fetchone()[0] == 0
     assert [reference['path'] for _key, reference in retired_candidates(holder, 'media')] == [path]
+
+
+@pytest.mark.parametrize('entry_ended', [False, True])
+def test_recovery_respects_local_reset_continuation(store, entry_ended):
+    """A local conversation's FIFO stays on its creation id across a canonical reset: the
+    receipt's entry names the live segment, so its queued input is not a ghost."""
+    from persistence.sqlite._schema_ddl import POLICY_PREFIX
+    from persistence.sqlite.conversation._store.sessions import create_session
+    holder = _holder(store)
+    store.sessions.create(NewSession(session_id='local-s', source='test'))
+    epoch = begin_runtime_epoch(holder, instance_id='boot')
+    queued, _ = admit_session_input(holder, epoch=epoch, principal_id='bot',
+        session_id='local-s', request_id='bot:alert', payload={'text': 'pending alert'})
+    store.sessions.end('local-s', 'session_reset')
+    create_session(holder, 'segment', 'test', parent_session_id='local-s',
+                   model_config={'_reset_from': 'local-s'})
+    holder._conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (POLICY_PREFIX + 'local-s', json.dumps(
+        {'session_id': 'local-s', 'entry': {'session_id': 'segment'}, 'lineage': ['local-s', 'segment']})))
+    holder._conn.commit()
+    if entry_ended:
+        store.sessions.end('segment', 'session_reset')
+    recover_session_inputs(holder, epoch=begin_runtime_epoch(holder, instance_id='replacement'))
+    row = get_session_admission(holder, admission_id=queued['admission_id'])
+    assert row['status'] == ('terminal' if entry_ended else 'queued')
+    assert row['outcome'] == ('session_ended' if entry_ended else None)

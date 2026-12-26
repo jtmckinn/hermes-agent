@@ -87,8 +87,13 @@ def _scan_records(root, pins=None):
         try:
             record = _read(path)
             problem = None if record is None else _record_shape_error(path, record)
-            if problem is not None and pins is not None and _is_pre_admission_pin(path, record):
-                pins.append((path, record, path.stat().st_mtime))
+            if problem is not None and _is_pre_admission_pin(path, record):
+                # A valid in-flight pin is not malformed: an owner scan collects it for the grace
+                # window, every other scan skips it SILENTLY. It has no ``admission_id`` because it
+                # was written before the admission — the designed shape. Warning per scan over it
+                # was noise while the pin aged (pve, 2026-12-13: 5 warnings before the withdrawal).
+                if pins is not None:
+                    pins.append((path, record, path.stat().st_mtime))
                 continue
         except (OSError, ValueError) as exc:
             record, problem = None, str(exc)
@@ -314,18 +319,24 @@ def _kept_local_history(own_profile, row, rule, subject=None):
     return False
 
 
-def _moved_aside_by_this_door(authority, holder, pinned):
-    """Whether *pinned*, the Bot Chat the producer discovered, is the title holder this delivery's
-    ``_target`` just moved aside. The producer pins the id it read before asking, so the first
-    delivery after a move would otherwise be refused ``admission_conflict`` for the chat the door
-    itself replaced, and land only on the next beat."""
+def _pins_the_resolved_bot_chat(authority, holder, pinned):
+    """Whether *pinned*, the Bot Chat the producer discovered, names the title holder this
+    delivery's ``_target`` resolved: either the holder it just moved aside (the producer pins the
+    id it read before asking, so the first delivery after a move would otherwise be refused
+    ``admission_conflict`` for the chat the door itself replaced), or a holder that still owns the
+    title while its route now serves a newer session (``/new`` in the Bot Chat keeps the title on
+    the row the chat began as, so every producer's pin is that row and the door refused every
+    delivery for good)."""
     if holder is None:
         return False
     store = authority_persistence(authority)
     if pinned not in (holder.session_id, bot_chat_target(store, holder.session_id).tip):
         return False
     current = store.sessions.get(holder.session_id)
-    return str((current.title if current is not None else None) or '').startswith('Bot Chat (')
+    title = str((current.title if current is not None else None) or '')
+    # The producer now follows the bound reset successor. Accept only the title
+    # this door displaced, never a stale canonical pin from before a reset.
+    return title.startswith('Bot Chat (')
 
 
 def _displace_bot_chat(store, sid):
@@ -432,7 +443,8 @@ def _admission_outcome(authority, admission_id, fallback=None):
     # input never ran (cancelled) or was refused/failed; ambiguous is reserved for the
     # durable unknown state and for missing evidence (completed/interrupted without result).
     status = {'queued': 'queued', 'started': 'claimed', 'unknown': 'ambiguous',
-              'terminal': {'cancelled': 'cancelled', 'rejected': 'failed', 'failed': 'failed'}.get(row.outcome, 'ambiguous')}[row.status]
+              'terminal': {'cancelled': 'cancelled', 'rejected': 'failed', 'failed': 'failed',
+                           'session_ended': 'failed'}.get(row.outcome, 'ambiguous')}[row.status]
     reply = (fallback or {}).get('reply', '')
     if saved is not None:
         reply = saved['result'].get('final_response', '')
@@ -514,10 +526,36 @@ def _result(authority, record):
             # Its admission aged out after the chat was deleted: the receipt's own answer stands.
             from bots.failure_reasons import UNKNOWN
             error, reason = record.get('error') or 'Bot Chat delivery failed', record.get('reason') or UNKNOWN
-    return {k: v for k, v in dict(status=status, delivery_id=record['delivery_id'],
+    return _stamp_transitions({k: v for k, v in dict(status=status, delivery_id=record['delivery_id'],
         profile_home=record['profile_home'], session_id=record['session_id'],
         admission_id=record['admission_id'], message=record['message'], reply=reply,
-        retry_admission_id=retry_id, error=error, reason=reason).items() if v is not None}
+        retry_admission_id=retry_id, error=error, reason=reason).items() if v is not None}, record)
+
+
+# Claim and settle stamps (t_2c3f46a3 leg b): receipts said ``ok: true`` while the
+# consumer state was still ``queued``, so a late-but-landing delivery and a lost one
+# looked identical on the instrument. ``created_at`` already dates the enqueue; the
+# two transition times make FIFO-late versus lost deterministic to read:
+# claimed + no settle = the worker died mid-run; claimed late = plain queueing;
+# settled without claimed = refused before any worker took it. Stamped once at the
+# first projection that observes the transition and never moved — the receipt file
+# is re-projected many times, but these are facts about the delivery, not about the
+# reader's clock. They are first-observation times: the admission row itself carries
+# no timestamps (``session_admissions`` has none), so this is the earliest moment
+# any process can prove, and it is monotone with the real transition.
+_CLAIMED_OBSERVED = frozenset({'claimed', 'ambiguous', 'settled', 'failed', 'cancelled'})
+_SETTLED_FINAL = frozenset({'settled', 'failed', 'cancelled'})
+
+
+def _stamp_transitions(result, record):
+    """*result* carrying ``claimed_at`` / ``settled_at`` the first time the derived
+    status passes each transition; existing stamps are never rewritten."""
+    status = result.get('status')
+    if status in _CLAIMED_OBSERVED and record.get('claimed_at') is None:
+        result['claimed_at'] = time.time()
+    if status in _SETTLED_FINAL and record.get('settled_at') is None:
+        result['settled_at'] = time.time()
+    return result
 
 
 def _failure(authority, admission_id):
@@ -526,7 +564,11 @@ def _failure(authority, admission_id):
     ran (no result) has no provider text: ``unknown``."""
     from gateway.session_results import admission_result
     from bots.failure_reasons import classify_agent_error, turn_failure_text
-    saved = (admission_result(authority_persistence(authority), admission_id) or {}).get('result') or {}
+    store = authority_persistence(authority)
+    row = store.admissions.get(admission_id=admission_id)
+    if row is not None and row.status == 'terminal' and row.outcome == 'session_ended':
+        return 'Bot Chat delivery lost: target session ended before intake', UNKNOWN
+    saved = (admission_result(store, admission_id) or {}).get('result') or {}
     from gateway.session_bot_outcome import OWNER_STOPPED_ERROR, owner_stopped
     if owner_stopped(saved):
         return OWNER_STOPPED_ERROR, UNKNOWN  # never a retryable class: its steps may already have run
@@ -821,7 +863,8 @@ def _require_same_delivery(record, actor, message, author, category):
     if (record['message'] != message or not same_owner(record['principal_id'], actor.subject)
             or record.get('author') != author
             or record.get('notification_category', 'result') != category):
-        raise AuthorityRefusal('admission_conflict')
+        raise AuthorityRefusal('admission_conflict', field='delivery_id',
+                               detail='this delivery id already names a different message, sender or category')
 
 
 def _delivery_params(authority, actor, params):
@@ -860,6 +903,35 @@ def _delivery_params(authority, actor, params):
 def _refused_answer(record):
     return {k: record[k] for k in ('status', 'refused', 'delivery_id', 'profile_home', 'session_id',
                                    'message', 'reply', 'error', 'reason')}
+
+
+async def _recent_identical_admission(authority, actor, home, root, identity):
+    """The answer for a body this mailbox has already admitted, or None.
+
+    A delivery id is the sender's idempotency key, but a producer that re-pins under a FRESH id
+    after a pre-admission withdrawal steps around that key: one 4526-char body was admitted three
+    times as byte-identical messages in the same second (state.db ids 159811/159822/159831), and
+    one wake-worthy alert woke its profile three times (pve, 2026-12-13). Inside the pin-grace
+    window an already-admitted record with the same message, author, category and writer IS the
+    delivery this request asks for: it answers with that receipt and nothing is admitted twice.
+    Outside the window identical text is a new delivery, and so is another writer's."""
+    from gateway.owner_identity import same_owner
+    message, author, category = identity
+    cutoff = time.time() - _PIN_GRACE_SECONDS
+    for path, record in _scan_records(root):
+        if not record.get('admission_id') or record['message'] != message:
+            continue
+        if (record.get('author') != author
+                or record.get('notification_category', 'result') != category
+                or not same_owner(record['principal_id'], actor.subject)):
+            continue
+        try:
+            admitted_at = path.stat().st_mtime
+        except OSError:
+            continue
+        if admitted_at >= cutoff:
+            return await _receipt_answer(authority, actor, home, record, identity)
+    return None
 
 
 async def _receipt_answer(authority, actor, home, record, identity, retry_path=None):
@@ -914,10 +986,13 @@ async def _deliver(connection, params):
                 return answer
             if record is not None:
                 raise AuthorityRefusal('unknown_execution')
+            replay = await _recent_identical_admission(authority, actor, home, root, identity)
+            if replay is not None:
+                return replay
             holder = authority_persistence(authority).sessions.get_by_title('Bot Chat')
             ref, live, entry = await _target(authority, actor)
             pinned = params.get('session_id', entry.session_id)
-            if pinned != entry.session_id and not _moved_aside_by_this_door(authority, holder, pinned):
+            if pinned != entry.session_id and not _pins_the_resolved_bot_chat(authority, holder, pinned):
                 raise _pin_conflict(authority, ref, live, entry, pinned)
             return await _admit(authority, actor, home, root, key, message, ref, live, entry, author=author,
                                 notification_category=category, presentation=params.get('presentation'))
@@ -1044,18 +1119,58 @@ async def _admit(authority, actor, home, root, key, message, ref, live, entry, a
             if legacy is None:
                 # Refused before any INSERT, not for the delivery itself: the same-id resend admits.
                 await withdraw_pin(home, key)
+            if exc.reason == 'queue_full':
+                await _describe_full_queue(authority, home, ref.session_id, exc)
         else:
             # Refused for good with nothing committed: a terminal receipt, not an unknown pin.
             logging.getLogger(__name__).info('Bot Chat delivery %s refused (%s)', key, exc.reason)
             await refuse_pin(home, key)
         raise
-    record.update(status='canonical', admission_id=receipt.admission_id)
+    except Exception as exc:
+        # The admission call finished and nothing committed (a dial that died mid-request, a
+        # timeout, an internal fault): this pin can never land, so settle it now instead of letting
+        # it age. Left in place it cost the same-id resend the whole ``_PIN_GRACE_SECONDS`` window
+        # plus a malformed-receipt warning per scan (pve, 2026-12-13: warnings x5, withdrawn at age
+        # 350s, ~6 min of latency before the resend could admit). If a row IS visible the INSERT may
+        # still land after us: keep the explicit unknown record for the owner scan, as above.
+        try:
+            committed = _admission_at(authority, ref.session_id, 'bot:' + key) is not None
+        except Exception:
+            committed = True  # absence unprovable: keep the pin, the grace window decides
+        if not committed:
+            logging.getLogger(__name__).info('Bot Chat delivery %s was not admitted (%s)', key, type(exc).__name__)
+            await withdraw_pin(home, key)
+        raise
+    # The receipt file is rewritten when the turn starts and settles, so its mtime is not this moment.
+    record.update(status='canonical', admission_id=receipt.admission_id, admitted_at=time.time())
     record.update(_result(authority, record))
     if record['status'] in {'queued', 'claimed'}:
         _watch_reply(authority, home, key, receipt.admission_id)
     if record['status'] not in {'queued', 'claimed'}:
         await _maybe_retry(authority, home, path, record)
     return await _publish_result(authority, home, record)
+
+
+async def _describe_full_queue(authority, home, session_id, exc):
+    """Tell a ``queue_full`` sender how deep the FIFO is and how long its oldest Bot delivery has waited, so
+    it can merge, hold or downgrade instead of retrying blind. Best effort: the refusal stands regardless.
+    The age is absent when no queued delivery's receipt carries ``admitted_at`` (other producers, older builds)."""
+    try:
+        queued = [row for row in authority_persistence(authority).admissions.list(session_id=session_id)
+                  if row.status == 'queued']
+        exc.queue_depth = len(queued)
+        exc.detail = f'{len(queued)} inputs queued'
+        for row in queued:  # FIFO order: the first dated delivery is the oldest
+            if not row.request_id.startswith('bot:'):
+                continue
+            _, record = await read_receipt(home, row.request_id.split(':')[1])
+            admitted_at = (record or {}).get('admitted_at')
+            if isinstance(admitted_at, (int, float)):
+                exc.oldest_queued_seconds = max(0, int(time.time() - admitted_at))
+                exc.detail += f'; oldest Bot delivery has waited {exc.oldest_queued_seconds // 60} min'
+                return
+    except Exception:
+        logger.warning('Could not describe the full Bot Chat queue of %s', session_id, exc_info=True)
 
 
 async def _publish_result(authority, home, record):

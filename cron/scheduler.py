@@ -355,19 +355,66 @@ def _repeat_alert_withheld(incident: dict) -> bool:
     return _elapsed_seconds(_hermes_now(), last) < hours * 3600
 
 
+# Identifiers that change on every run of the SAME failure: record/ticket ids (ISS-2026-00010),
+# numeric task/serial keys (PVE task 130091474), uuids and long hex ids (admission/delivery ids).
+# ``cron.incidents`` keys an incident by its error text, so raw volatile ids mint a fresh incident
+# per run: the alert-once gate never engages, and each ping renders ``failure_streak + 1`` — a
+# number that can only grow — into a target FIFO that is often already saturated by its own
+# alerts (fleet evidence 2026-12-16/17: ~124 owner alerts in a day from a handful of broken jobs,
+# and a real 3-day stall reported 127 times). Masking them gives coalescing a stable identity.
+_VOLATILE_TICKET_ID_RE = re.compile(r"([A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*[-_])\d[\d-]*")
+_LONG_NUMBER_RE = re.compile(r"\b\d{4,}\b")
+_HEX_ID_RE = re.compile(r"(?i)\b[0-9a-f]{16,}\b")
+_UUID_RE = re.compile(
+    r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+
+
+def _stable_failure_fingerprint(error: str) -> str:
+    """Failure identity with per-run identifiers masked, for incident coalescing.
+
+    Deliberately narrow: over-coalescing must not hide a real change, so only what carries no
+    information across runs is masked.
+    * digit runs of 4+ (record/task/serial ids) collapse to ``#``; 1-3-digit values — HTTP status,
+      attempt counts, timeout minutes — stay, so ``401`` is not ``429``;
+    * ticket-shaped tokens keep their letter prefix (``ISS-2026-00010`` -> ``ISS-#``), so a change
+      of source system still mints a new incident;
+    * uuids and 16+ hex runs (opaque ids) collapse to ``<id>``;
+    * dotted-quad hosts are untouched (10.0.0.7 vs 10.1.2.9 are different failures).
+    The delivered message is rendered from the RAW error by the caller, so the operator still sees
+    the real identifier; masking affects the dedup key only — the incident row keeps the raw error
+    text (``upsert_incident(error_key=...)``), and the run's full evidence stays in ``output_file``.
+    """
+    text = str(error or "")
+    if not text:
+        return ""
+    try:  # Same normalization the store applies, so secrets and clocks never split a class.
+        from cron.incidents import _DURATION_RE, _normalize_error, _redact_error
+
+        text = _DURATION_RE.sub("#s", _normalize_error(_redact_error(text)))
+    except Exception:
+        pass
+    text = _UUID_RE.sub("<id>", text)
+    text = _HEX_ID_RE.sub("<id>", text)
+    text = _VOLATILE_TICKET_ID_RE.sub(r"\1#", text)
+    return _LONG_NUMBER_RE.sub("#", text)
+
+
 def _upsert_incident_for_failure(
     job: dict, error: str, *, output_file: Optional[Any] = None, failure_type: Optional[str] = None
 ) -> tuple[bool, Optional[str]]:
     """Record a durable failure incident (grouped by job + error signature). Returns
     ``(withheld, incident_id)``; withheld=True when the signature's incident is already ``closed``
     (operator ack) or ``alerted`` inside the ``cron.failure_repeat_alert_hours`` cooldown (a ping
-    already went out) -> suppress the per-run ping. Store errors log at debug; the caller delivers
+    already went out) -> suppress the per-run ping. The key uses ``_stable_failure_fingerprint``,
+    so a failure whose text differs only by a per-run identifier coalesces into the incident that
+    was already reported instead of re-paging. Store errors log at debug; the caller delivers
     as if none existed."""
     try:
         from cron.incidents import get_incident, upsert_incident
 
         incident_id, _is_new = upsert_incident(
             job["id"], str(error or ""), job_name=job.get("name"),
+            error_key=_stable_failure_fingerprint(str(error or "")),
             output_file=output_file, failure_type=failure_type)
         incident = get_incident(incident_id)
         state = incident.get("state") if incident else None
@@ -2369,6 +2416,7 @@ class _FireAudit:
             "deliver_target": self.job.get("deliver"),
             "model": self.model or None,
             "duration_ms": int((time.monotonic() - self.t_start) * 1000),
+            "wall_fallback": result.get("wall_fallback"),
             "error": error})
 
 
@@ -2441,15 +2489,48 @@ def run_job(
                                       session_db=_session_db, persistence=_session_db)
         _audit = _FireAudit(job, job_id, model)
 
-        result = _run_agent_with_watchdog(
-            agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
-            worker_state=_worker_state)
-        final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
-        if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
+        wall_notice = None
+        try:
+            result = _run_agent_with_watchdog(
+                agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
+                worker_state=_worker_state)
+            final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        except Exception as run_exc:
+            # Standing local-lane continuation behind a provider usage wall (cron/wall_fallback,
+            # doctrine 2026-12-07): the pinned route got its full attempt above; a plan wall
+            # (429/weekly limit raised inside the turn — the 2026-12-10 077c1c5aed85 shape) must
+            # continue on the profile's local lane instead of failing the whole agent leg.
+            from cron.wall_fallback import wall_fallback_kwargs
+            fb = wall_fallback_kwargs(run_exc, job=job, cfg=_cfg, runtime=setup.runtime,
+                                      model=setup.model, cancel_event=cancel_event)
+            if fb is None:
+                raise
+            logger.warning("Job '%s': %s", job_id, fb["log_line"])
+            _teardown_cron_agent(agent, job_id)
+            setup_fb = _CronAgentSetup(model=fb["model"])
+            setup_fb.runtime = fb["runtime"]
+            setup_fb.max_iterations = setup.max_iterations
+            setup_fb.prefill_messages = setup.prefill_messages
+            setup_fb.reasoning_config = _resolve_job_reasoning_config(
+                job, _cfg if isinstance(_cfg, dict) else {}, str(fb["model"]))
+            setup_fb.credential_pool = _load_credential_pool(fb["runtime"], job_id)
+            agent = _construct_cron_agent(AIAgent, job, _cfg, setup_fb, workdir=scope.workdir,
+                                          session_id=f"{_cron_session_id}_wallfb",
+                                          session_db=_session_db, persistence=_session_db)
+            result = _run_agent_with_watchdog(
+                agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
+                worker_state=_worker_state)
+            result = dict(result, wall_fallback=fb["audit"])
+            final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+            wall_notice = fb["notice"]
+        if ((wall_notice or setup.fallback_notice) and final_response.strip()
+                and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
-            # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
-            # agent-declared failure marker keep their first-line/whole-response contract.
-            final_response = f"{setup.fallback_notice}\n\n{final_response}"
+            # Pre-agent provider switch (#74349) and wall-fallback continuation ride with the
+            # delivered report; silence and the agent-declared failure marker keep their
+            # first-line/whole-response contract.
+            final_response = "\n\n".join(
+                n for n in (wall_notice, setup.fallback_notice) if n) + "\n\n" + final_response
         # Keep final_response clean for delivery logic (empty = no delivery).
         logged_response = final_response if final_response else "(No response generated)"
         # Text-file reads normalize newlines; count the same characters the
@@ -3175,6 +3256,13 @@ def _run_one_job_body(
             _record_fire_ownership_lost(job, fire_owner, execution_id)
             return True
 
+        if job.get("_admission_held"):  # the owner refused it unstarted (cron/admission_hold.py)
+            from cron.admission_hold import park_held_fire
+            if park_held_fire(job, execution_id, extra_prompt=extra_prompt):
+                _teardown_deferred()
+                _consume_interrupted_flag(job["id"], execution_token)
+                return True
+
         success, error, agent_declared = _apply_agent_failure_marker(job, success, error, final_response)
 
         # Agent is still live through delivery; wrap ALL of save/compose/deliver in try/finally so a
@@ -3804,13 +3892,99 @@ class CronSchedulerRegistrationError(RuntimeError):
         )
 
     def to_dict(self) -> dict:
-        """Return the public partial-failure contract without provider details."""
+        """Return the public partial-failure contract without provider details.
+
+        ``scheduler_registration`` names the durable state written on the stored record, so a
+        caller (agent, CLI, dashboard) reports a receipted quarantine rather than an inferred
+        verdict — the create is never silently dropped.
+        """
         return {
             "error": str(self),
             "job_id": self.job["id"],
             "job_saved": True,
             "scheduler_registered": False,
+            "scheduler_registration": "quarantined",
             "retry_create": False}
+
+
+def _registration_reason_code(exc: BaseException) -> str:
+    """The bounded code behind a refused scheduler registration ('' when unclassifiable)."""
+    try:
+        from cron.scheduler_delivery import _wire_reason_code
+        return _wire_reason_code(exc)
+    except Exception:  # noqa: BLE001 - a cron-only harness still records the marker
+        return ""
+
+
+def _quarantine_scheduler_registration(job: dict, exc: BaseException) -> None:
+    """Write the durable, explicit quarantine state for a create whose trigger was refused.
+
+    A one-shot created while the scheduler could not admit it used to be recoverable only from an
+    exception message: the record carried no state, so nothing re-registered it and an operator
+    reading ``cron list`` could not tell a scheduled job from an inert one (measured 2026-12-14:
+    two one-shot verify jobs created during a saturated intake window left no trace a later reader
+    could find). The create is receipted on the job itself — ``queued-or-receipted``, never a
+    silent verdict — and the marker carries its single automatic replay. Best-effort: a marker
+    that cannot be written must never replace the registration error the caller is told about.
+    """
+    try:
+        from cron.jobs import get_job, update_job
+        previous = (get_job(job["id"]) or {}).get("scheduler_registration") or {}
+        attempts = int(previous.get("attempts") or 0) + 1
+        # The provider's exception TEXT is deliberately not stored: the create contract hides
+        # provider details (some providers raise with callback URLs and tokens in the message), so
+        # the record carries the bounded authority code plus the exception type only.
+        marker = {"state": "quarantined", "attempts": attempts, "replayed": False,
+                  "reason": _registration_reason_code(exc) or "registration_refused",
+                  "cause_type": type(exc).__name__, "at_ns": time.time_ns()}
+        update_job(job["id"], {"scheduler_registration": marker})
+        # Report what was stored: callers compare the returned job with the stored record.
+        job["scheduler_registration"] = marker
+    except Exception as marker_exc:  # noqa: BLE001 - the registration error is the real signal
+        logger.debug("Job '%s': could not record the scheduler-registration quarantine: %s",
+                     job.get("id"), marker_exc)
+
+
+def retry_quarantined_registrations() -> int:
+    """Give each registration-quarantined job its ONE automatic re-registration attempt.
+
+    The attempt is spent on the record BEFORE the call, so a replay that dies mid-flight cannot be
+    repeated. Success books ``registered``; a second refusal stays ``quarantined`` with its last
+    error and is never retried again by the ticker — that is the drop-watch's page. Returns the
+    number of jobs re-registered.
+    """
+    from cron.jobs import load_jobs, update_job
+    from cron.scheduler_provider import resolve_cron_scheduler
+
+    requeued = 0
+    for job in load_jobs():
+        marker = job.get("scheduler_registration")
+        if (not isinstance(marker, dict) or marker.get("state") != "quarantined"
+                or marker.get("replayed") or not job.get("enabled", True)):
+            continue
+        spent = dict(marker, replayed=True, replayed_at_ns=time.time_ns(),
+                     attempts=int(marker.get("attempts") or 0) + 1)
+        try:
+            update_job(job["id"], {"scheduler_registration": spent})
+        except Exception as exc:  # noqa: BLE001 - cannot spend the attempt: leave it for a later tick
+            logger.warning("Job '%s': could not spend the scheduler-registration replay: %s",
+                           job.get("id"), exc)
+            continue
+        try:
+            resolve_cron_scheduler().register_job(job)
+        except Exception as exc:  # noqa: BLE001 - any provider refusal ends this job's replay
+            update_job(job["id"], {"scheduler_registration": dict(
+                spent, state="quarantined",
+                reason=_registration_reason_code(exc) or spent.get("reason") or "registration_refused",
+                last_error=type(exc).__name__)})
+            logger.warning("Job '%s': the single scheduler-registration replay was refused again; "
+                           "left quarantined as evidence", job.get("id"))
+            continue
+        update_job(job["id"], {"scheduler_registration": dict(
+            spent, state="registered", reason=None, last_error=None)})
+        logger.info("Job '%s': scheduler trigger registered on the single replay", job.get("id"))
+        requeued += 1
+    return requeued
 
 
 def create_job_with_scheduler_registration(**kwargs) -> dict:
@@ -3824,6 +3998,7 @@ def create_job_with_scheduler_registration(**kwargs) -> dict:
     try:
         effective_cron_scheduler().register_job(job)
     except Exception as exc:
+        _quarantine_scheduler_registration(job, exc)
         raise CronSchedulerRegistrationError(job, exc) from exc
     return job
 

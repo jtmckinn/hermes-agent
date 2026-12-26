@@ -18,6 +18,7 @@ from agent.error_classifier import FailoverReason
 from agent.interrupt_control import note_model_dispatch
 from agent.agent_runtime_helpers_placeholders import hidden_interrupt_placeholder_row
 from agent.message_metadata import append_message
+from agent.primary_return import return_after_abandon, return_before_attempt
 from agent.repetition_guard import REPETITION_LOOP_INTERRUPTED, is_runaway_repetition
 from agent.stream_diag import bind_turn_trace
 from agent.turn_failure_copy import site_copy, stamp_failure
@@ -193,32 +194,43 @@ def perform_api_call(
 
 @dataclass
 class ApiInterruptVerdict:
-    """Always ``action == "break"`` (leave the retry loop): either a redirect restart was
-    armed on ``_retry`` or the turn is ``interrupted`` with ``final_response`` set."""
+    """Always ``action == "break"`` (leave the retry loop): either a redirect or return-to-primary
+    restart was armed on ``_retry`` or the turn is ``interrupted`` with ``final_response`` set."""
 
     action: str
     thinking_spinner: Any
     interrupted: Any
     final_response: Any
+    active_system_prompt: Any
+    restart_count: Any
 
 
 def handle_api_interrupt(
     agent: Any, *, _retry: Any, thinking_spinner: Any, messages: Any, conversation_history: Any,
-    api_start_time: Any, interrupted: Any, final_response: Any,
+    api_start_time: Any, interrupted: Any, final_response: Any, api_messages: Any = None,
+    active_system_prompt: Any = None, restart_count: Any = 0,
 ) -> ApiInterruptVerdict:
     """``InterruptedError`` during the provider call: a pending redirect keeps its correction
     queued for the outer-loop rebuild; otherwise keep any streamed partial text so the next
     turn has a record of the half-finished reply."""
     from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 
+    def _verdict() -> ApiInterruptVerdict:
+        return ApiInterruptVerdict(
+            "break", thinking_spinner, interrupted, final_response, active_system_prompt, restart_count)
+
     thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
     flush_pending_moa_usage(agent, interrupt=True)
+    returned, active_system_prompt = return_after_abandon(agent, _retry, api_messages, active_system_prompt)
+    if returned:
+        restart_count = -1  # nets to 0 in apply_retry_restarts: returns are spaced by time, not by this count
+        return _verdict()
     # redirect() cancelled only this request: keep the correction queued, clear the
     # cancellation bit, let the outer loop rebuild. Never materialize incomplete
     # signed/encrypted reasoning items.
     if agent._has_pending_redirect() and agent.clear_interrupt(preserve_redirect=True):
         _retry.restart_with_redirected_messages = True
-        return ApiInterruptVerdict("break", thinking_spinner, interrupted, final_response)
+        return _verdict()
     api_elapsed = time.time() - api_start_time
     agent._vprint(f"{agent.log_prefix}⚡ Interrupted during API call.", force=True)
     interrupted = True
@@ -244,35 +256,42 @@ def handle_api_interrupt(
     else:
         final_response = f"{INTERRUPT_WAITING_FOR_MODEL_PREFIX}{api_elapsed:.1f}s elapsed)."
     agent._persist_session(messages, conversation_history)
-    return ApiInterruptVerdict("break", thinking_spinner, interrupted, final_response)
+    return _verdict()
 
 
 @dataclass
 class NousRateGuardVerdict:
     """``action``: ``"fallthrough"`` (no active limit — make the call), ``"break"``
-    (fallback armed on ``_retry``) or ``"return"`` (``result``: no fallback available)."""
+    (fallback or return to the primary armed on ``_retry``) or ``"return"`` (``result``: no fallback available)."""
 
     action: str
     active_system_prompt: Any
     retry_count: Any
     compression_attempts: Any
+    restart_count: Any
     result: Optional[dict[str, Any]] = None
 
 
 def nous_rate_limit_guard(
     agent: Any, *, _retry: Any, api_messages: Any, messages: Any, conversation_history: Any,
     active_system_prompt: Any, retry_count: Any, compression_attempts: Any, api_call_count: Any,
+    restart_count: Any = 0,
 ) -> NousRateGuardVerdict:
-    """Skip the call if another session recorded a Nous Portal rate limit: every attempt (incl.
+    """Return a kanban run to its own route when that is due; else skip the call if another session recorded a Nous Portal rate limit: every attempt (incl.
     SDK retries) counts against RPH. Never lets the guard itself break the agent loop."""
     from agent.conversation_loop import _arm_fallback_restart
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> NousRateGuardVerdict:
         return NousRateGuardVerdict(
             action=action, active_system_prompt=active_system_prompt, retry_count=retry_count,
-            compression_attempts=compression_attempts, result=result,
+            compression_attempts=compression_attempts, restart_count=restart_count, result=result,
         )
 
+    returned, active_system_prompt = return_before_attempt(agent, _retry, api_messages, active_system_prompt)
+    if returned:
+        retry_count = compression_attempts = 0
+        restart_count = -1  # nets to 0 in apply_retry_restarts: returns are spaced by time, not by this count
+        return _verdict("break")
     if agent.provider == "nous":
         # A gateway ``x-nous-model-switch`` recorded on the previous response moves this session
         # (and the config default, when it still names the free tier's model) before the next call.

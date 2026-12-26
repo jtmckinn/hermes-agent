@@ -677,13 +677,22 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         self._update_runtime_status(self._serving_state())
 
     async def _drain_control_watcher(self, interval: float = 1.0) -> None:
-        """Poll ``.drain_request.json`` at 1s: present -> enter drain, absent -> exit; a stale epoch = absent."""
-        from gateway.drain_control import drain_requested
+        """Poll ``.drain_request.json`` at 1s: present -> enter drain, absent -> exit; a stale epoch = absent.
+
+        A ``scope="kanban_only"`` marker (kanban t_29324d1b, 2026-12-24: a census hold
+        armed for Kanban admission silently held cron dispatch in all 21 stores and
+        refused chat turns) leaves the gateway serving: Kanban admission holds on the
+        marker itself (``gateway_admission_hold``), the external-drain state machine —
+        turn refusal + in-process cron ticker hold — never engages. A scope flip on
+        the live marker takes effect on the next tick.
+        """
+        from gateway.drain_control import drain_marker_verdict
         while self._running:
             try:
                 # Off-thread: a synchronous marker read at 1s cadence can stall 30s+ under host I/O
                 # pressure and take every platform heartbeat down.
-                if await asyncio.to_thread(drain_requested):
+                requested, kanban_only = await asyncio.to_thread(drain_marker_verdict)
+                if requested and not kanban_only:
                     self._enter_external_drain()
                     # API and cron work live outside messaging's _running_agents map; refresh the
                     # aggregate while an external caller polls this reversible drain state.
@@ -1598,6 +1607,15 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         self._running = False
         self._clear_plugin_message_injector()
         self._draining = True
+        # Stamp the sentinel before the first await: if this drain overruns the supervisor's
+        # stop-timeout and systemd SIGKILLs us, the next boot classifies the life as a
+        # planned stop rather than filing it UNCLEAN (gateway restart vs card-failure audit).
+        try:
+            from gateway import lifecycle_ledger as _lifecycle_ledger
+
+            _lifecycle_ledger.mark_draining("restart" if self._restart_requested else "stop")
+        except Exception:
+            logger.debug("Failed to stamp lifecycle sentinel as draining", exc_info=True)
         from gateway.run_runtime import drain_gateway_runtime
         await drain_gateway_runtime(self)
         self._mark_api_runs_shutdown_requested()

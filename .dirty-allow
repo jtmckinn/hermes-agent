@@ -1,0 +1,3 @@
+# Untracked tests never boot with the gateway (skill gateway-restart-window: tests/ is inert).
+# Added 2026-12-18 05:15 by @hermes-worker: a peer session's untracked tests/agent/*.py refused the 04:59 deadline boot.
+tests/

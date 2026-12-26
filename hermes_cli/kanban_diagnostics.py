@@ -350,9 +350,12 @@ def _rule_prose_phantom_refs(task, events, runs, now, cfg) -> list[Diagnostic]:
     return [Diagnostic(
         kind="prose_phantom_refs", severity="warning",
         title="Completion summary references unknown task ids",
-        detail="The completion summary mentions task ids that don't resolve in this board's database. "
-               "The completion itself succeeded, but downstream consumers parsing the summary may be "
-               "pointed at cards that never existed.",
+        detail="The completion summary mentions task ids that don't resolve on "
+               "any board of this Hermes home (the completion-time scan checks "
+               "every board before flagging, so an id living on another board is "
+               "not a phantom). The completion itself succeeded, but downstream "
+               "consumers parsing the summary may be pointed at cards that never "
+               "existed.",
         actions=_generic_recovery_actions(task, running=_is_running(task)),
         first_seen_at=_event_ts(hits[0]), last_seen_at=_event_ts(hits[-1]), count=len(hits),
         data={"phantom_refs": _unique_payload_ids(hits, "phantom_refs")},
@@ -380,7 +383,10 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
         return []
     threshold = _positive_int(_failure_threshold(cfg), 3)
     failure_limit = _positive_int(cfg.get("failure_limit"), threshold)
-    failures = _first_field(task, "consecutive_failures", "spawn_failures", 0)
+    # Overruns have their own streak; the card blocks on whichever reaches its limit first.
+    from hermes_cli.kanban_db_deadline import count_overruns
+    overruns = count_overruns((_event_kind(ev), _parse_payload(ev)) for ev in reversed(list(events)))
+    failures = max(_first_field(task, "consecutive_failures", "spawn_failures", 0) or 0, overruns)
     # A terminal provider error (credential revoked, model gone) blocks the card after ONE
     # attempt, below any threshold; it still needs an operator, so diagnose it now.
     terminal_trip = _latest_gave_up_is_terminal_provider(events)
@@ -414,12 +420,14 @@ def _rule_repeated_failures(task, events, runs, now, cfg) -> list[Diagnostic]:
     err_snippet = _error_snippet(last_err)
     outcome_label = _OUTCOME_LABELS.get(most_recent_outcome or "", "failure")
     if terminal_trip:
-        title = "Provider rejected this profile's credential or model — blocked after one attempt"
+        title = "Provider refused the model route (spent quota, credential or model) — blocked after one attempt"
         detail = (
             f"The worker's provider call failed with an error a retry cannot fix (revoked or invalid "
-            f"API key, model not found), so the dispatcher blocked the task instead of spending the "
+            f"API key, model not found, or a spent quota on a card that allows no fallback), "
+            f"so the dispatcher blocked the task instead of spending the "
             f"{failure_limit}-attempt retry budget on it. Full last error:\n\n{err_snippet}\n\n"
-            f"Fix the assignee profile's provider credentials/model, then unblock the task."
+            f"Fix the assignee profile's provider credentials/model, or give the card another route, then "
+            f"unblock the task."
         )
     elif err_snippet:
         title = f"Agent {outcome_label} x{failures}: {err_snippet.splitlines()[0][:160]}"

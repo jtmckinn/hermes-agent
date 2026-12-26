@@ -41,6 +41,8 @@ from agent.auxiliary_custom_credentials import (
 from agent.errors import InvalidProviderResponseError
 from agent.opencode_affinity import layer_caller_headers
 from agent.auxiliary_fallback_recovery import reapply_repairs
+from agent.auxiliary_destination_guard import (
+    _guard_task_scheduling_priority, _with_custom_endpoint_extra_body)
 from agent.auxiliary_managed_local import _is_managed_local_endpoint
 from agent.auxiliary_reasoning_floor import remember_reasoning_floor, with_reasoning_floor
 from agent.auxiliary_profile_gates import (
@@ -131,7 +133,7 @@ from agent.credential_pool_model_cooldowns import pool_failure_reason
 from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row
 from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, pool_for_aux_provider, runtime_header_name
 from agent.message_metadata import data_use_requirement, without_data_use
-from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
+from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length, is_local_endpoint
 from tools.connectors.data_use import bind_session_data_use, session_data_use
 from hermes_cli.config import get_hermes_home
 from hermes_cli.auth import has_usable_secret
@@ -3033,6 +3035,9 @@ def _normalize_main_runtime(main_runtime: Optional[dict[str, Any]]) -> dict[str,
     if not isinstance(main_runtime, dict):
         return {}
     normalized: dict[str, Any] = {}
+    context_length = main_runtime.get("context_length")
+    if isinstance(context_length, int) and not isinstance(context_length, bool) and context_length > 0:
+        normalized["context_length"] = context_length
     for field in _MAIN_RUNTIME_CONTEXT_FIELDS:
         value = main_runtime.get(field)
         if field == "api_key" and callable(value) and not isinstance(value, str):
@@ -4034,6 +4039,18 @@ def _try_main_agent_model_fallback(
     """Last-resort fallback to the main agent provider + model after the configured chain is exhausted.
     ``failed_model`` scoping per ``_failed_backend_skip``; same-URL custom endpoints serve many models,
     so a hung aux model says nothing about the main model's health. Returns (client, model, label) or (None, None, "")."""
+    if task == "compression" and _compression_capacity_equivalence_applies():
+        # A switched session's working endpoint/auth is authoritative, not the profile default.
+        target = _main_route_target(_normalize_main_runtime(None), task)
+        provider, model, base_url, _, _ = target
+        if _failed_backend_skip(
+                failed_provider, failed_model, failed_base_url=failed_base_url,
+                failure_scope=failure_scope)(provider, model, base_url):
+            return None, None, ""
+        routed = _try_main_provider_route(*target)
+        if routed is None:
+            return None, None, ""
+        return routed[0], routed[1], f"main-agent({routed[2]})"
     main_provider = (_read_main_provider() or "").strip()
     main_model = (_read_main_model() or "").strip()
     if main_provider.lower() == "moa":
@@ -4086,9 +4103,26 @@ def _try_main_agent_model_fallback(
 # ``get_model_context_length`` are passed through (we cannot prove a model is too small, so we do not block
 # it). This preserves the existing fallback surface for unrecognised/custom models while closing the gap on
 # the well-known ones.
+def _compression_capacity_equivalence_applies() -> bool:
+    """Served-capacity equivalence screening is a local-route fix: a summarizer must match a local
+    main's served window (llama.cpp/vLLM slots are deployment-sized, not catalog-sized). Cloud mains keep
+    the upstream catalog floor — demanding a 1M-capable summarizer for a 1M cloud main refuses every
+    real summarizer and silently degrades compression to the deterministic fallback."""
+    base_url = str(_normalize_main_runtime(None).get("base_url") or "")
+    return bool(base_url) and is_local_endpoint(base_url)
+
+
 def _task_minimum_context_length(task: Optional[str]) -> Optional[int]:
     """Minimum context length for an auxiliary task; None = no floor (only ``compression`` has one)."""
-    return MINIMUM_CONTEXT_LENGTH if task == "compression" else None
+    if task != "compression":
+        return None
+    if not _compression_capacity_equivalence_applies():
+        return MINIMUM_CONTEXT_LENGTH
+    runtime = _normalize_main_runtime(None)
+    if runtime.get("context_length"):
+        return max(MINIMUM_CONTEXT_LENGTH, runtime["context_length"])
+    # Unknown served capacity is not a catalog/default-sized deployment.
+    return None
 
 
 def _candidate_context_window(provider: str, model: str, base_url: str = "", api_key: str = "") -> Optional[int]:
@@ -4103,15 +4137,80 @@ def _candidate_context_window(provider: str, model: str, base_url: str = "", api
     return ctx if isinstance(ctx, int) and ctx > 0 else None
 
 
+_UNPROVEN_SUMMARY_PINS: set[tuple[str, str, str]] = set()
+
+
+def _warn_unproven_summary_pin(provider: str, model: str, unproven: str) -> None:
+    """Say once per route that the configured summary model is used without a window check."""
+    key = (provider, model, unproven)
+    if key not in _UNPROVEN_SUMMARY_PINS:
+        _UNPROVEN_SUMMARY_PINS.add(key)
+        logger.warning(
+            "Auxiliary compression: using the configured %s/%s although the %s's context window is unknown. Set %s "
+            "in config.yaml so a summary that cannot fit is rerouted.", provider, model, unproven,
+            "model.context_length" if unproven == "main model" else "auxiliary.compression.context_length")
+
+
+def _summary_route_window(entry: dict[str, Any], provider: str, model: str) -> Optional[int]:
+    """The window a compression route is PROVEN to have: its own ``context_length``, else the provider entry's,
+    else what the endpoint reports. ``None`` = unproven; a catalog guess or the 256K default proves nothing."""
+    declared = entry.get("context_length")
+    if isinstance(declared, int) and not isinstance(declared, bool) and declared > 0:
+        return declared
+    if not model:
+        return None
+    from agent import model_metadata as mm
+    base_url = str(entry.get("base_url") or "") or _custom_health_base_url(provider)
+    try:
+        window = mm._config_override_context_length(model, base_url, provider, None)
+        if window is None:
+            api_key = _fallback_entry_api_key(entry) or ""
+            if base_url and is_local_endpoint(base_url):
+                window = (mm._resolve_endpoint_context_length(model, base_url, api_key=api_key)
+                          or mm._probe_local_context_length(model, base_url, api_key, provider))
+            else:
+                from agent.context_default_record import was_context_confirmed
+                window = _candidate_context_window(provider, model, base_url=base_url, api_key=api_key)
+                if window is not None and not was_context_confirmed(window, model, base_url):
+                    window = None
+    except Exception as exc:
+        logger.debug("Auxiliary compression: could not measure the window of %s/%s: %s", provider, model, exc)
+        return None
+    return window if isinstance(window, int) and window > 0 else None
+
+
 def _context_too_small(
     entry: dict[str, Any], provider: str, model: str, min_ctx: Optional[int], *,
-    task: Optional[str], label: str, name_model: bool = False,
+    task: Optional[str], label: str, name_model: bool = False, operator_pin: bool = False,
 ) -> Optional[str]:
-    """Screen one fallback candidate by context window; returns the ``tried`` note when it is too small."""
-    if min_ctx is None:
-        return None
-    fb_ctx = _candidate_context_window(
-        provider, model, base_url=str(entry.get("base_url") or ""), api_key=_fallback_entry_api_key(entry) or "")
+    """Screen one candidate by context window; returns the ``tried`` note when it is too small.
+    ``operator_pin``: the route is the configured ``auxiliary.compression`` model itself, so on a local main
+    only a window proven too small overrides that choice. An unproven one is used, with a warning (an overflow
+    there still falls back to the main model). Fallback candidates have to prove theirs."""
+    local_compression = task == "compression" and _compression_capacity_equivalence_applies()
+    if local_compression:
+        runtime = _normalize_main_runtime(None)
+        main_provider, main_model, main_url, main_key, main_mode = _main_route_target(runtime, task)
+        # Staying on the exact current route needs no capacity equivalence claim.
+        if (provider, model, str(entry.get("base_url") or "").rstrip("/")) == (
+                main_provider, main_model, str(main_url or "").rstrip("/")) and (
+                not entry.get("api_key") or entry.get("api_key") == main_key) and (
+                not entry.get("api_mode") or entry.get("api_mode") == main_mode):
+            return None
+        if min_ctx is None and not operator_pin:
+            return f"{label} (current-main served capacity unknown)"
+        fb_ctx = _summary_route_window(entry, provider, model)
+        if operator_pin and (min_ctx is None or fb_ctx is None):
+            _warn_unproven_summary_pin(provider, model, "main model" if min_ctx is None else "summary model")
+            return None
+    else:
+        if min_ctx is None:
+            return None
+        fb_ctx = _candidate_context_window(
+            provider, model, base_url=str(entry.get("base_url") or ""), api_key=_fallback_entry_api_key(entry) or "")
+    if local_compression and fb_ctx is None:
+        logger.warning("Auxiliary compression: skipping %s (context capacity unknown)", label)
+        return f"{label} (context capacity unknown)"
     if fb_ctx is None or fb_ctx >= min_ctx:
         return None
     if name_model:
@@ -4161,8 +4260,8 @@ def _try_configured_fallback_chain(
             fb_client, resolved_model = None, None
         if fb_client is not None and _fallback_lane(fb_client, resolved_model or fb_model, label) not in skip_lanes:
             too_small = _context_too_small(
-                entry, fb_provider, resolved_model, min_ctx, task=task, label=label, name_model=True,
-            ) if resolved_model else None
+                entry, fb_provider, resolved_model or fb_model or "", min_ctx, task=task, label=label, name_model=True,
+            ) if resolved_model or (task == "compression" and _compression_capacity_equivalence_applies()) else None
             if too_small:
                 tried.append(too_small)
                 continue
@@ -4216,6 +4315,10 @@ def _try_main_fallback_chain(
     """Top-level main-agent fallback chain for a ``provider: auto`` auxiliary call: auto tasks honour the
     user's main fallback policy before the built-in discovery chain; read via ``get_fallback_chain`` so
     ``fallback_providers`` and legacy ``fallback_model`` keep the main agent's order."""
+    if task == "compression" and _compression_capacity_equivalence_applies():
+        # Local mains only: main-turn failover does not authorize moving a slot-sized summary to
+        # another endpoint; local compression uses its explicitly configured task chain.
+        return None, None, ""
     try:
         from hermes_cli.config import load_config_readonly
         from hermes_cli.fallback_config import get_fallback_chain
@@ -4366,6 +4469,8 @@ def _discovery_chain_allowed(main_provider: str, task: Optional[str] = None) -> 
     ``auxiliary.<task>``, ``fallback_providers``); guessing "whatever else is logged in" bills an
     account they never pointed this session at (xAI OAuth session with a dead token → every
     compression silently charged to a Nous Portal balance)."""
+    if task == "compression" and _compression_capacity_equivalence_applies():
+        return False
     if (main_provider or "").strip().lower() in {"", "auto"}:
         return True
     logger.warning(
@@ -4414,8 +4519,9 @@ def _resolve_auto_route(
     if routed is not None:
         return routed
     if task:
-        fb_client, fb_model, fb_label = _try_configured_fallback_chain(
-            task, main_provider or "auto", reason="main provider unavailable")
+        with scoped_runtime_main(runtime):
+            fb_client, fb_model, fb_label = _try_configured_fallback_chain(
+                task, main_provider or "auto", reason="main provider unavailable")
         if fb_client is not None:
             return fb_client, fb_model, _fallback_provider_from_label(fb_label)
     fb_client, fb_model, fb_label = _try_main_fallback_chain(
@@ -5986,7 +6092,7 @@ _COMPRESSION_TIMEOUT_FLOOR_SECONDS = 300.0
 
 # Read-time resolution of auxiliary.<task> (plugin defaults, inherit_from) lives in its own module;
 # re-exported here because callers and tests reach it as agent.auxiliary_client._get_auxiliary_task_config.
-from agent.auxiliary_task_config import _get_auxiliary_task_config
+from agent.auxiliary_task_config import _get_auxiliary_section, _get_auxiliary_task_config
 
 
 class CompressionFastLane(NamedTuple):
@@ -6094,34 +6200,6 @@ def _effective_aux_timeout(task: str, timeout: Optional[float]) -> float:
     return max(effective, _COMPRESSION_TIMEOUT_FLOOR_SECONDS) if task == "compression" else effective
 
 
-def _with_custom_endpoint_extra_body(
-    extra_body: Optional[dict], provider: str, model: Optional[str], base_url: Optional[str],
-) -> Optional[dict]:
-    """Layer the destination custom provider's ``extra_body`` UNDER the task/caller body.
-
-    The main agent merges a ``custom_providers`` / ``providers:`` entry's ``extra_body`` into every
-    request to that endpoint (``agent_init._merge_custom_provider_extra_body``); an aux request routed
-    to the same entry must carry it too, or a proxy that 400s without e.g. a ``user`` field breaks
-    smart approval, titles and compression (#103738). Resolved per destination with the agent's own
-    matcher, so a fallback to another provider never inherits it; ``auxiliary.<task>.extra_body`` and
-    caller keys win on conflict, as request_overrides win over the entry on the main path."""
-    if not base_url:
-        return extra_body
-    try:
-        from agent.agent_init import _custom_provider_extra_body_for_agent
-        from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
-        inherited = _custom_provider_extra_body_for_agent(
-            provider=provider or "", model=model or "", base_url=str(base_url),
-            custom_providers=get_compatible_custom_providers(load_config_readonly()),
-        )
-    except Exception:
-        logger.debug("custom provider extra_body lookup failed for aux request", exc_info=True)
-        return extra_body
-    if not inherited:
-        return extra_body
-    return {**inherited, **(extra_body or {})}
-
-
 def _get_task_extra_body(task: str) -> dict[str, Any]:
     """Shallow copy of ``auxiliary.<task>.extra_body`` with ``reasoning_effort`` folded into
     ``reasoning`` unless one is configured (more specific wins). MoA tasks are excluded: their
@@ -6209,11 +6287,120 @@ def _acquire_async_aux_semaphore(task: Optional[str]):
     return _cached_semaphore(tables, (hermes_home_key(), task), limit, asyncio.Semaphore)
 
 
+# Shared global auxiliary ceiling: one process-wide cap that spans every task and every event
+# loop, so one auxiliary call runs at a time for the whole process regardless of which task or
+# loop issues it (auxiliary.max_concurrency, default 1; 0/negative disables). The per-task
+# pools above remain additional caps; the effective limit for each task is
+# min(per-task, shared). A per-task pool larger than the global limit is not wasted: the
+# global still admits only ``auxiliary.max_concurrency`` calls at once, and the global can be
+# lowered below a task pool without touching that task's own key. Vision LLM calls are exempt
+# from the per-task pools only; they queue behind this ceiling like every other task (vision
+# encode/resize CPU concurrency stays on its own per-task key).
+_AUXILIARY_GLOBAL_DEFAULT_MAX_CONCURRENCY = 1
+_aux_global_semaphore: Optional[tuple[int, threading.BoundedSemaphore]] = None
+
+
+class _AuxGlobalPermit:
+    """Handle on the shared ceiling semaphore for one auxiliary call.
+
+    The underlying ``threading.BoundedSemaphore`` is process-wide, so it bounds across
+    threads AND across every event loop. Sync waiters block on it directly. Async
+    waiters must NOT block a thread on it (that pins a worker-pool thread for the
+    whole queue wait and can stall interpreter shutdown) and must not use an
+    ``asyncio.Semaphore`` (bound to one loop), so ``acquire_async`` polls the same
+    semaphore from the loop. The handle tracks whether it holds a token: releasing a
+    never-acquired or already-released handle is a no-op, never an over-release that
+    would raise on the bounded semaphore or hand out a phantom extra slot.
+    """
+
+    __slots__ = ("_acquired", "_sem")
+
+    def __init__(self, sem: threading.BoundedSemaphore) -> None:
+        self._sem = sem
+        self._acquired = False
+
+    def acquire(self) -> None:
+        self._sem.acquire()
+        self._acquired = True
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        self._acquired = False
+        self._sem.release()
+
+    async def acquire_async(self) -> None:
+        """Acquire the loop-agnostic permit without blocking a thread or the loop.
+
+        Polls the shared ``threading.BoundedSemaphore`` at a 2 ms cadence. FIFO is
+        not guaranteed; auxiliary traffic is low-depth background work, so a short
+        handoff latency is acceptable. Cancellation-safe: the acquire and the token
+        bookkeeping share no await point, and a cancelled waiter that never took a
+        token releases nothing — the ceiling can neither leak nor oversell.
+        """
+        import asyncio
+        while True:
+            try:
+                if self._sem.acquire(blocking=False):
+                    self._acquired = True
+                    return
+                await asyncio.sleep(0.002)
+            except asyncio.CancelledError:
+                if self._acquired:  # token landed between acquire and cancellation
+                    self._acquired = False
+                    self._sem.release()
+                raise
+
+
+def _get_auxiliary_global_max_concurrency() -> Optional[int]:
+    """``auxiliary.max_concurrency`` as a positive int, or None when explicitly disabled.
+
+    The ceiling defaults to 1 (one auxiliary call in flight per process) when the key is
+    absent or malformed; an explicit 0 or negative disables it. Numeric strings are
+    accepted (``hermes config set`` stores them). Reads ``auxiliary`` directly (never
+    the per-task resolver, which forwards unknown task names to the vision CPU pool).
+    """
+    section = _get_auxiliary_section()
+    raw = section.get("max_concurrency") if isinstance(section, dict) else None
+    if raw is None:
+        return _AUXILIARY_GLOBAL_DEFAULT_MAX_CONCURRENCY
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):  # malformed → serialized default
+        return _AUXILIARY_GLOBAL_DEFAULT_MAX_CONCURRENCY
+    return value if value > 0 else None
+
+
+def _acquire_aux_global_permit() -> Optional[Any]:
+    """Get a call-owned handle on the shared semaphore, or None when disabled.
+
+    The returned handle (or a bare ``threading.BoundedSemaphore`` patching tests) exposes
+    ``acquire()``/``release()``; the async entry point uses its ``acquire_async()``.
+    """
+    limit = _get_auxiliary_global_max_concurrency()
+    if limit is None:
+        return None
+    global _aux_global_semaphore
+    with _aux_sem_lock:
+        entry = _aux_global_semaphore
+        if entry is None or entry[0] != limit:
+            _aux_global_semaphore = entry = (limit, threading.BoundedSemaphore(limit))
+            logger.info(
+                "auxiliary.global_ceiling: shared cross-task limit created "
+                "(limit=%d, applies to every auxiliary task in this process; "
+                "set auxiliary.max_concurrency=0 to disable)",
+                limit,
+            )
+    return _AuxGlobalPermit(entry[1])
+
+
 def _reset_aux_semaphores() -> None:
     """Drop cached semaphores (test helper)."""
+    global _aux_global_semaphore
     with _aux_sem_lock:
         _aux_sync_semaphores.clear()
         _aux_async_semaphores.clear()
+        _aux_global_semaphore = None
 
 
 # Anthropic-compatible endpoints reached via the OpenAI SDK wrapper; their image content blocks
@@ -7198,14 +7385,53 @@ def _prepare_aux_request(
         task, provider, model, base_url, api_key)
     if api_mode:
         resolved_api_mode = api_mode
-    effective_extra_body = _get_task_extra_body(task)
+    substitute = None
+    if task == "compression" and resolved_provider != "auto" and _compression_capacity_equivalence_applies():
+        config = _get_auxiliary_task_config(task)
+        candidates = [config] + list(config.get("fallback_chain") or [])
+        entry = next((item for item in candidates if isinstance(item, dict)
+                      and str(item.get("provider") or "") == resolved_provider
+                      and str(item.get("model") or "") == str(resolved_model or "")
+                      and str(item.get("base_url") or "").rstrip("/") == str(resolved_base_url or "").rstrip("/")), {})
+        rejected = _context_too_small(
+            dict(entry, base_url=resolved_base_url), resolved_provider, resolved_model or "",
+            _task_minimum_context_length(task), task=task, label="initial compression route",
+            operator_pin=True)
+        if rejected:
+            # The screen decides where a summary may go, never whether there is one: raising here
+            # dropped the turns for a placeholder. The task chain is offered first; the session's own
+            # route always holds them.
+            walk = dict(reason="initial route too small", failed_model=resolved_model,
+                        failed_base_url=resolved_base_url or "")
+            substitute = _try_configured_fallback_chain(task, resolved_provider, **walk)
+            if substitute[0] is None:
+                substitute = None
+                provider = model = base_url = api_key = None
+                resolved_provider = "auto"
+                resolved_model = resolved_base_url = resolved_api_key = resolved_api_mode = None
+            logger.warning("Auxiliary compression: %s; summarizing on %s instead",
+                           rejected, substitute[2] if substitute else "the session's main route")
+            if route_info is not None:  # the caller's telemetry: its own route was not used
+                route_info.update(failed_model=walk["failed_model"] or "", failure=rejected,
+                                  fallback_label=substitute[2] if substitute else "main-agent(auto)")
+    task_extra_body = _get_task_extra_body(task)
+    effective_extra_body = dict(task_extra_body)
     effective_extra_body.update(extra_body or {})
-    client, final_model, resolved_provider, effective_provider = _resolve_call_client(
-        task, provider=provider, model=model, base_url=base_url, api_key=api_key,
-        resolved_provider=resolved_provider, resolved_model=resolved_model,
-        resolved_base_url=resolved_base_url, resolved_api_key=resolved_api_key,
-        resolved_api_mode=resolved_api_mode, main_runtime=main_runtime, async_mode=async_mode,
-    )
+    if substitute is not None:
+        client, final_model, fb_label = substitute
+        if async_mode:
+            client, final_model = _to_async_client(client, final_model or "", is_vision=False)
+        resolved_provider = effective_provider = _fallback_provider_from_label(fb_label) or resolved_provider
+        resolved_model = final_model
+        resolved_base_url = str(getattr(client, "base_url", "") or "") or None
+        resolved_api_key = None
+    else:
+        client, final_model, resolved_provider, effective_provider = _resolve_call_client(
+            task, provider=provider, model=model, base_url=base_url, api_key=api_key,
+            resolved_provider=resolved_provider, resolved_model=resolved_model,
+            resolved_base_url=resolved_base_url, resolved_api_key=resolved_api_key,
+            resolved_api_mode=resolved_api_mode, main_runtime=main_runtime, async_mode=async_mode,
+        )
     effective_timeout = _effective_aux_timeout(task, timeout)
     # Codex-Responses-only: real SDK clients reject an unrecognized ``no_progress_timeout``
     # kwarg, so only resolve/forward it when the route is actually a Codex stream (#108104).
@@ -7229,6 +7455,11 @@ def _prepare_aux_request(
         logger.info("Auxiliary %s: using %s (%s)%s",
                     task, request_provider or "auto", final_model or "default",
                     f" at {base_info}" if base_info and "openrouter" not in base_info else "")
+    # The task-body scheduling tier is destination-specific (2026-12-09 compaction storm):
+    # judge it against what this call actually resolved to, before any kwargs or the retry /
+    # fallback candidate snapshot (effective_extra_body) are built from it.
+    _guard_task_scheduling_priority(task, task_extra_body, effective_extra_body,
+                                    request_provider, base_info or resolved_base_url)
     # Client's actual base_url so endpoint-specific temperature overrides work on
     # auto-detected routes (api.moonshot.ai vs api.kimi.com/coding).
     kwargs = _build_call_kwargs(
@@ -7768,14 +7999,22 @@ def call_llm(
     """Run an auxiliary LLM request, applying the configured task limit.
     ``data_use``: requirements of the conversation data the prompt was built from; joins the session floor."""
     queue_started_at = time.monotonic()
+    # Wait on the task pool before consuming a shared global slot.
+    global_permit = _acquire_aux_global_permit()
     semaphore = _acquire_sync_aux_semaphore(task)
-    if semaphore is not None:
-        semaphore.acquire()
-    request_started_at = time.monotonic()
-    if latency_info is not None:
-        latency_info["queue_wait_ms"] = _elapsed_ms(queue_started_at, request_started_at)
+    task_acquired = global_acquired = False
+    request_started_at = None
     prior_progress_hook = getattr(_aux_progress, "hook", None)
     try:
+        if semaphore is not None:
+            semaphore.acquire()
+            task_acquired = True
+        if global_permit is not None:
+            global_permit.acquire()
+            global_acquired = True
+        request_started_at = time.monotonic()
+        if latency_info is not None:
+            latency_info["queue_wait_ms"] = _elapsed_ms(queue_started_at, request_started_at)
         with (
             scoped_runtime_main(main_runtime), bind_session_data_use(data_use),
             aux_progress_hook(
@@ -7795,29 +8034,55 @@ def call_llm(
                 reasoning_config=reasoning_config, extra_headers=extra_headers, api_mode=api_mode,
                 stream=stream, stream_options=stream_options, route_info=route_info,
             )
-        if stream and semaphore is not None:
-            stream_semaphore = semaphore
-            semaphore = None
-            return _release_sync_semaphore_after_stream(response, stream_semaphore)
+        if stream:
+            # A completed (non-iterable) response can come back even when streaming was
+            # requested — the codex Responses shim consumes its stream internally (#74903).
+            # It passes through as-is and releases now: a non-iterator never drives the
+            # release-until-consumed generator, so holding permits for it would strand
+            # them (and starve the single global token) until the wrapper was GC'd.
+            try:
+                stream_iter = iter(response)
+            except TypeError:
+                stream_iter = None
+            if stream_iter is not None:
+                held_permits = []
+                if semaphore is not None:
+                    held_permits.append(semaphore)
+                    semaphore = None
+                if global_permit is not None:
+                    held_permits.append(global_permit)
+                    global_permit = None
+                if held_permits:
+                    return _release_sync_semaphore_after_stream(stream_iter, held_permits)
         return response
     finally:
-        if latency_info is not None:
+        if latency_info is not None and request_started_at is not None:
             latency_info["summary_generation_ms"] = _elapsed_ms(request_started_at)
-        if semaphore is not None:
+        if global_permit is not None and global_acquired:
+            global_permit.release()
+        if semaphore is not None and task_acquired:
             semaphore.release()
 
 
-def _release_sync_semaphore_after_stream(stream: Any, semaphore: threading.BoundedSemaphore):
-    """Release a permit only after a streaming response is consumed or closed."""
-    try:
-        yield from stream
-    finally:
+def _release_sync_semaphore_after_stream(stream: Any, permits: list):
+    """Prime the cleanup scope so close-before-first-next returns all permits."""
+    def managed():
         try:
-            close = getattr(stream, "close", None)
-            if callable(close):
-                close()
+            yield None  # consumed below, never exposed to the caller
+            for chunk in stream:
+                yield chunk
         finally:
-            semaphore.release()
+            try:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    close()
+            finally:
+                for permit in reversed(permits):
+                    permit.release()
+
+    wrapper = managed()
+    next(wrapper)
+    return wrapper
 
 
 def _plan_aux_call(
@@ -8060,10 +8325,17 @@ async def async_call_llm(
     route_info: Optional[dict[str, str]] = None, data_use: Iterable[str] = (),
 ) -> Any:
     """Run an asynchronous auxiliary LLM request under the configured limit (``data_use``: see call_llm)."""
+    # Never occupy a shared slot while queued on a task-specific limit.
+    global_permit = _acquire_aux_global_permit()
     semaphore = _acquire_async_aux_semaphore(task)
-    if semaphore is not None:
-        await semaphore.acquire()
+    task_acquired = global_acquired = False
     try:
+        if semaphore is not None:
+            await semaphore.acquire()
+            task_acquired = True
+        if global_permit is not None:
+            await global_permit.acquire_async()
+            global_acquired = True
         with scoped_runtime_main(main_runtime), bind_session_data_use(data_use):
             return await _async_call_llm_impl(
                 task=task, provider=provider, model=model, base_url=base_url, api_key=api_key,
@@ -8072,7 +8344,9 @@ async def async_call_llm(
                 reasoning_config=reasoning_config, route_info=route_info,
             )
     finally:
-        if semaphore is not None:
+        if global_permit is not None and global_acquired:
+            global_permit.release()
+        if semaphore is not None and task_acquired:
             semaphore.release()
 
 

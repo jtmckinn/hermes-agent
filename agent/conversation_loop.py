@@ -134,39 +134,54 @@ def _review_input_budget_exhausted(agent: Any) -> bool:
     return isinstance(used, int) and not isinstance(used, bool) and used >= budget
 
 
+def _append_to_tool_tail(messages: list[dict[str, Any]], notice: str) -> bool:
+    """Append ``notice`` to the newest tool result; False when there is none, or it is already
+    durable: only the current tail is mutable, an older turn may already be cached (same contract
+    as ``_maybe_inject_iteration_budget_warning``)."""
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    msg = next((m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "tool"), None)
+    if msg is None or msg.get(_DB_PERSISTED_MARKER):
+        return False
+    existing = msg.get("content", "")
+    if isinstance(existing, str):
+        msg["content"] = existing + f"\n\n{notice}"
+    else:  # multimodal content blocks — append a text block
+        try:
+            msg["content"] = [*(existing or []), {"type": "text", "text": notice}]
+        except TypeError:
+            return False
+    return True
+
+
 def _maybe_inject_run_budget_wrapup(agent: Any, messages: list[dict[str, Any]]) -> bool:
     """Inject the one-time wall-clock wrap-up notice when past 80% of budget.
 
     Appends to the NEWEST ``role:"tool"`` message (cache-safe, like /steer); latches
-    ``_run_budget_wrapup_injected`` only on a successful append."""
+    ``_run_budget_wrapup_injected`` only on a successful append. A capped Kanban run gets its
+    handover notice (``agent.kanban_deadline``) in place of the generic one."""
+    from agent.kanban_deadline import deadline_of
+    deadline = deadline_of(agent)
+    if deadline is not None:
+        if not deadline.due() or not _append_to_tool_tail(messages, deadline.notice()):
+            return False
+        deadline.delivered = True
+        logger.info("Kanban soft-deadline notice injected (cap=%.0fs, elapsed=%.0fs)",
+                    deadline.cap_seconds, time.time() - deadline.started_at)
+        return True
     budget = getattr(agent, "run_budget_seconds", None)
     started = getattr(agent, "_run_budget_started_at", None)
     if not budget or not started or getattr(agent, "_run_budget_wrapup_injected", False) or (
         (time.time() - started) < 0.8 * float(budget)
     ):
         return False
-    from agent.context_compressor import _DB_PERSISTED_MARKER
-    for msg in reversed(messages):
-        if isinstance(msg, dict) and msg.get("role") == "tool":
-            # Only the current tool-result tail is mutable; an older turn may already be
-            # cached (same contract as _maybe_inject_iteration_budget_warning).
-            if msg.get(_DB_PERSISTED_MARKER):
-                return False
-            existing = msg.get("content", "")
-            if isinstance(existing, str):
-                msg["content"] = existing + f"\n\n{RUN_BUDGET_WRAPUP_NOTICE}"
-            else:  # multimodal content blocks — append a text block
-                try:
-                    msg["content"] = [*(existing or []), {"type": "text", "text": RUN_BUDGET_WRAPUP_NOTICE}]
-                except Exception:
-                    return False
-            agent._run_budget_wrapup_injected = True
-            logger.info(
-                "Run budget wrap-up notice injected (budget=%.0fs, elapsed=%.0fs)",
-                float(budget), time.time() - started,
-            )
-            return True
-    return False
+    if not _append_to_tool_tail(messages, RUN_BUDGET_WRAPUP_NOTICE):
+        return False
+    agent._run_budget_wrapup_injected = True
+    logger.info(
+        "Run budget wrap-up notice injected (budget=%.0fs, elapsed=%.0fs)",
+        float(budget), time.time() - started,
+    )
+    return True
 
 
 def _restore_user_after_reference_handoff(

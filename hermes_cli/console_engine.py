@@ -814,7 +814,7 @@ def _cron_run(_engine: HermesConsoleEngine, args: list[str]) -> str:
             stored = job and next((j for j in load_jobs() if j.get("id") == job["id"]), job)
             if stored and not is_terminal_job(job) and not is_job_runnable(stored):
                 raise ConsoleCommandError(NOT_RUNNABLE_ERROR)
-            return trigger_job(ref)
+            return trigger_job(ref, caller="cli")
 
     return _cron_job_action(args, "cron run <job>", "Triggered", trigger_runnable_job)
 

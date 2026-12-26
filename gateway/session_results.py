@@ -6,6 +6,42 @@ from persistence.authority.admissions import SteerTransfers
 
 execution_result: ContextVar[dict | None] = ContextVar("execution_result", default=None)
 
+_UNBOUND_INBOUND_DELIVERY_ERROR = (
+    "Inbound Bot Chat delivery result was not bound to its executing user turn; unrelated output was discarded."
+)
+
+
+def fail_unbound_inbound_delivery_result(row, value):
+    """Fail a successful ``bot:<delivery>`` result whose exported turn boundary is absent or wrong.
+
+    The compressor may rewrite the transcript in place. The agent must export the exact delivery row
+    it answered; settlement never re-guesses from historical text. Returns whether it failed *value*.
+    """
+    from session_rules.turns import is_inbound_bot_delivery_id
+
+    request_id = row.get('request_id') if isinstance(row, dict) else None
+    if not isinstance(value, dict) or not is_inbound_bot_delivery_id(request_id) or not value.get('_compressed'):
+        return False
+    messages = value.get('messages')
+    anchor = value.get('current_turn_user_idx')
+    bound = (isinstance(messages, list) and type(anchor) is int and 0 <= anchor < len(messages)
+             and isinstance(messages[anchor], dict) and messages[anchor].get('role') == 'user'
+             and messages[anchor].get('platform_message_id') == request_id)
+    if bound:
+        return False
+    value.update(final_response='', messages=[], failed=True, completed=False,
+                 error=_UNBOUND_INBOUND_DELIVERY_ERROR)
+    value.pop('current_turn_user_idx', None)
+    value.pop('_compressed', None)
+    value.pop('interrupted', None)
+    return True
+
+
+def sanitized_settlement_response(response, stored):
+    """Never publish response text discarded by the inbound-delivery boundary fence."""
+    value = stored.get('result') if isinstance(stored, dict) else None
+    return '' if isinstance(value, dict) and value.get('error') == _UNBOUND_INBOUND_DELIVERY_ERROR else response
+
 
 def record_unexecuted_failure(reply, reason=None, error=None):
     """The admitted turn never ran because it failed (agent initialization raised, history
@@ -67,6 +103,7 @@ def prepare_result(row, response, outcome, result=None):
     if result is None:
         result = {'result': {'final_response': response or '', 'messages': []}, 'usage': {}}
     value = result['result']
+    fail_unbound_inbound_delivery_result(row, value)
     if value.get('interrupted'):
         outcome = 'interrupted'
     elif value.get('failed') or value.get('error'):
@@ -118,7 +155,7 @@ def finish_result(store, *, epoch, row, response, outcome, result=None, prepared
     from gateway.reply_delivery import reconcile_local_replies
     if 'local_automation_v1' in row['payload']:
         reconcile_local_replies(store, stored['result'].get('session_id') or row['target_session_id'])
-    return admission_row(settled), response
+    return admission_row(settled), sanitized_settlement_response(response, stored)
 
 
 def admission_result(store, admission_id, *, persistence=None):

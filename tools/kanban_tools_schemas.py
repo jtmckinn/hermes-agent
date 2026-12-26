@@ -21,7 +21,10 @@ _DESC_BOARD = (
     "HERMES_KANBAN_BOARD env → the 'current' symlink under the kanban "
     "home → 'default'. Pass an explicit slug only when the caller (e.g. "
     "a Telegram routing layer) needs to override the env-pinned active "
-    "board for this one call."
+    "board for this one call. Board-fenced sessions (dispatcher-spawned "
+    "workers, delegated children) always resolve through the env pin: "
+    "there an explicit slug cannot cross into another board, and a miss "
+    "reports the pinned-board scope instead of reading as a missing id."
 )
 
 
@@ -211,7 +214,8 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
         "``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``) the dispatcher "
         "wakes it automatically once the deadline passes; without one "
         "(an event-park) an orchestrator must unblock it. A marker or "
-        "``until`` that cannot be read is refused instead of parked."
+        "``until`` that cannot be read is refused instead of parked. A goal-mode card "
+        "may only park to hand over at the soft deadline of its runtime cap."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),
@@ -434,6 +438,17 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Dispatcher tiebreaker. Higher = picked sooner "
                 "when multiple ready tasks share an assignee."
         )),
+        "urgent": _prop("boolean", (
+                "Admit this card through the bounded urgent lane "
+                "(kanban.urgent_burst, default 1 slot) when the host "
+                "cap kanban.max_in_progress is already full. Reserve "
+                "it for a minutes-scale deadline (an employee-facing "
+                "post that must be deleted, a page) — priority alone "
+                "only orders the ready queue. Marked cards are the "
+                "default trigger: kanban.urgent_priority defaults to "
+                "0, so unmarked cards never burst. Never preempts a "
+                "running worker."
+        )),
         "workspace_kind": {
             "type": "string",
             "enum": ["scratch", "dir", "worktree"],
@@ -526,6 +541,13 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "provider — a model name alone is resolved against "
                 "the profile's provider and will fail if it belongs "
                 "to a different one. Requires 'model'."
+        )),
+        "no_fallback": _prop("boolean", (
+                "Run on the pinned 'model' route only. The worker gets no "
+                "fallback chain, so a refused or exhausted route blocks the "
+                "card with the provider's error instead of continuing on "
+                "another provider. Set this when the card forbids fallback; saying so in the body does not enforce "
+                "it. Requires 'model'."
         )),
     },
     ["title", "assignee"],

@@ -36,6 +36,9 @@ def turn_exit_code(
         if reason in transient_reasons:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
             return KANBAN_RATE_LIMIT_EXIT_CODE
+        if reason == "content_policy_blocked":
+            from hermes_cli.kanban_db import KANBAN_CONTENT_POLICY_EXIT_CODE
+            return KANBAN_CONTENT_POLICY_EXIT_CODE
         if reason in terminal_reasons:
             from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
             return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
@@ -46,14 +49,15 @@ def credential_failure_flags(exc) -> dict:
     """``turn_exit_code`` credential kwargs for an exception raised before any turn result exists.
 
     Same predicates as the one-shot CLI's ``_ensure_runtime_credentials``: a quota/rate-limit
-    ``AuthError`` is transient, only an explicit re-authentication requirement is terminal. The
-    cause chain is walked because agent construction wraps the resolver's error."""
+    ``AuthError`` is transient. An explicit re-authentication requirement or an invalid provider
+    choice is terminal: neither can heal by crash-retrying the same frozen worker policy. The cause
+    chain is walked because agent construction wraps the resolver's error."""
     from hermes_cli.auth import AuthError, is_rate_limited_auth_error
     seen = set()
     while exc is not None and id(exc) not in seen:
         seen.add(id(exc))
         if isinstance(exc, AuthError):
             return {"credentials_rate_limited": is_rate_limited_auth_error(exc),
-                    "credentials_terminal": bool(exc.relogin_required)}
+                    "credentials_terminal": bool(exc.relogin_required or exc.code == "invalid_provider")}
         exc = exc.__cause__ or exc.__context__
     return {}

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from agent import chat_completion_wait_notice as wn
 from agent.message_sanitization import normalize_finish_reason
+from agent.primary_return import abandon_wait_for_primary
 from agent.process_transport import is_local_server
 from agent.proxy_bypass import is_loopback_host
 from agent.sleep_clock import SleepWatch
@@ -483,6 +484,12 @@ class StreamingWaitMonitor:
         err.__cause__ = e
         return err
 
+    def _received_output(self) -> bool:
+        """True once this request produced anything, or while its unmask probe runs."""
+        diag = self.clients.diag
+        return (self.deltas_were_sent["yes"] or getattr(self, "_probe_in_flight", False)
+                or isinstance(diag, dict) and bool(diag.get("first_chunk_at")))
+
     def _monitor_loop(self) -> None:
         try:
             self._poll_until_done()
@@ -512,6 +519,11 @@ class StreamingWaitMonitor:
             self._call_done.wait(timeout=0.3)
             if sleep_watch is not None:
                 self._skip_sleep(sleep_watch.slept())
+            # Before the load/prompt-progress notice below, which skips the rest of the poll.
+            if abandon_wait_for_primary(self.agent, received=self._received_output):
+                self._abort_stream_worker()
+                self._monitor_interrupted["yes"] = True
+                return
             _hb_now = time.time()
             if _is_local_base and self._poll_local_load_notice(_hb_now):
                 continue

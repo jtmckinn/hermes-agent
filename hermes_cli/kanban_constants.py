@@ -22,6 +22,14 @@ DEFAULT_CLAIM_TTL_SECONDS = 15 * 60
 # dispatcher parks the task in ``blocked`` with a reason — prevents retry storms.
 DEFAULT_FAILURE_LIMIT = 2
 
+# A capped run is told to hand over once this share of ``max_runtime_seconds`` is gone.
+SOFT_DEADLINE_FRACTION = 0.8
+# Runs in a row stopped at the cap before the card blocks. Separate from the failure limit:
+# an overrun and a crash have different causes, and neither spends the other's allowance.
+DEADLINE_OVERRUN_LIMIT = 2
+# Runs in a row that may park at the soft deadline; the next one blocks the card instead.
+DEADLINE_PARK_LIMIT = 2
+
 # Canonical sort-order mappings for ``hermes kanban list --sort``.
 # Each value is a raw SQL fragment appended after ``ORDER BY``.
 VALID_SORT_ORDERS: dict[str, str] = {
@@ -41,9 +49,12 @@ VALID_SORT_ORDERS: dict[str, str] = {
 NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
 
 __all__ = [
+    "DEADLINE_OVERRUN_LIMIT",
+    "DEADLINE_PARK_LIMIT",
     "DEFAULT_CLAIM_TTL_SECONDS",
     "DEFAULT_FAILURE_LIMIT",
     "NOTIFY_DELIVERY_MODES",
+    "SOFT_DEADLINE_FRACTION",
     "VALID_BLOCK_KINDS",
     "VALID_INITIAL_STATUSES",
     "VALID_SORT_ORDERS",

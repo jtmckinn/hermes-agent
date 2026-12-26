@@ -426,6 +426,67 @@ def _settled_no_send(dm_file: str, exc: LiveTargetUnavailableError) -> str:
     return _unavailable_payload(dm_file, exc)
 
 
+# The parking vocabulary belongs to the gateway authority (``gateway.session_bot``): a refusal in
+# that set is about the owner's state and promises the SAME delivery id admits later. Whether
+# anything was admitted under the id is a separate proof (``_definite_refusal_code``). The
+# promise only helps a send whose pins someone will replay — a notify-only send starts no waiting
+# runner, so the old ambiguous fallthrough stranded the intent and silently lost the message
+# (t_323b035b: three operator sends refused queue_full on 2026-12-14). The literal below is only a
+# fallback for harnesses where the gateway module is unimportable; a contract test keeps it in
+# step, the same discipline cron.scheduler_delivery follows.
+_OWNER_STATE_REFUSALS = frozenset({
+    "queue_full", "runtime_draining", "runtime_retired", "stale_epoch", "stale_generation",
+    "storage_unavailable", "runtime_coordination_required", "session_busy", "not_found",
+})
+
+
+def _definite_refusal_code(exc: BaseException) -> str:
+    """The owner-state refusal code, only when ``_admit_live_dm`` proved that nothing was admitted
+    under the delivery id. The code alone proves nothing: a draining owner also refuses the re-dial
+    of a DM it already admitted, and dropping that intent for a fresh-id replay delivers it twice."""
+    return _owner_refusal_code(exc) if getattr(exc, "nothing_admitted", False) else ""
+
+
+def _owner_refusal_code(exc: BaseException) -> str:
+    """The authority's bounded refusal code for this exception, from whichever side of the
+    boundary it arrived: ``.reason`` inside the gateway process, ``str(exc)`` for a client's
+    ``GatewayRPCError`` (its documented contract; reading only ``.reason`` was the 2026-12-11
+    follow-up defect on the cron path). Empty when the exception is not an owner-state refusal —
+    only codes from the authority's own closed vocabulary qualify, so arbitrary error text can
+    never turn a genuinely unknown outcome into a definite verdict."""
+    try:
+        from gateway.session_bot import OWNER_STATE_REFUSALS
+        allowed = OWNER_STATE_REFUSALS
+    except Exception:  # noqa: BLE001 - an unimportable gateway must not break delivery reporting
+        allowed = _OWNER_STATE_REFUSALS
+    data = getattr(exc, "data", None)
+    for value in (getattr(exc, "reason", None),
+                  data.get("reason") if isinstance(data, dict) else None,
+                  str(exc)):
+        text = str(value or "").strip()
+        if text and text in allowed:
+            return text
+    return ""
+
+
+def _refused_no_send(dm_file: str, code: str) -> str:
+    """The answer when the authority refused admission under this id and — by its own refusal
+    contract — admitted nothing: first the payload and the pinned intent go, so nothing local can
+    strand or half-replay the delivery, then the definite safe-to-resend payload. A file that is
+    still there is not settlement: the answer is then the unknown outcome, never "safe to resend"."""
+    delivery_id = _dm_delivery_id(dm_file)
+    left = []
+    for path in (_live_intent_file(dm_file), dm_file):
+        _unlink_dm_file(path)
+        if os.path.lexists(path):
+            left.append(path)
+    if left:
+        return _live_outcome_unknown(dm_file, f"could not remove {left[0]}")
+    return json.dumps({"reason": code, "delivery_id": delivery_id,
+                       "error": f"The target Bot Chat refused admission ({code}) — the message "
+                                "was NOT sent; it is safe to resend once the target admits again."})
+
+
 def _held_disposition(record: dict | None) -> bool:
     """The owner's terminal not-sent receipt for a delivery refused while another writer held the
     chat (``gateway/session_bot.py:_not_sent_record``)."""
@@ -480,6 +541,11 @@ def _admit_live_dm(profile_home: Path | None, dm_file: str, author: Optional[dic
             record = deliver_to_live_owner(home, intent["owner"], intent["message"], **identity)
         except GatewayRPCError as exc:
             if str(exc) != HELD_NOT_SENT or exc.data.get("admitted") is not False:
+                # The owner pins a receipt before it admits and withdraws it only when nothing
+                # committed. No receipt before this dial and none after it: nothing was admitted.
+                if (record is None and str(exc) != HELD_NOT_SENT
+                        and read_delivery_result(home, intent["delivery_id"]) is None):
+                    exc.nothing_admitted = True
                 raise
             refusal = exc.data
             # Nothing was admitted while that refusal held the owner's lock, but a same-id attempt
@@ -535,13 +601,28 @@ def _wait_live_dm(home: str, delivery_id: str, *, dm_file: str | os.PathLike | N
     status = record["status"] if record else "ambiguous"
     payload = {key: record[key] for key in ("reply", "error", "reason") if record and record.get(key)}
     payload.update(status=status, delivery_id=delivery_id)
+    if status == "ambiguous":
+        # ``ambiguous`` only proves the polls could not read a terminal answer — a dial that died
+        # says nothing about the delivery itself. Re-read the owner's durable receipt for a bounded
+        # grace: when it shows the message settled, the wait reports that, with the last poll's
+        # error text still in the payload (pve, 2026-12-13: a parked transfer that printed a 13 KB
+        # GatewayRPCError and exited 1 for a record that transferred fine, and the wrapper's
+        # failure-noise artifact for a delivery that had landed).
+        settled = _confirm_settled_receipt(home, delivery_id)
+        if settled is not None:
+            status = "settled"
+            payload["status"] = "settled"
+            if settled.get("admission_id"):
+                payload["admission_id"] = settled["admission_id"]
+            if settled.get("reply") and not payload.get("reply"):
+                payload["reply"] = settled["reply"]
     if status in ("queued", "claimed", "ambiguous"):
         payload["detail"] = "Delivery remains pending or its outcome is unknown. Do not resend; receipt is retained."
         state = _live_target_state(dm_file) or ("unreachable" if unreachable else None)
         if state:
             # A bound that lapses on a teammate parked on its own user is that, never a silent timeout.
             payload["target_state"] = state
-    elif status == "settled" and dm_file is not None:
+    if status == "settled" and dm_file is not None:
         # The intent carries the message plaintext so a retry can replay the SAME delivery id;
         # once the owner settled it nothing retries, so it goes along with the dm file (same
         # plaintext) — the live branch returns before _run_delivery's own unlink.
@@ -552,6 +633,33 @@ def _wait_live_dm(home: str, delivery_id: str, *, dm_file: str | os.PathLike | N
     who = f"@{Path(home).name}" if Path(home).parent.name == "profiles" else "Your teammate"
     print(json.dumps({"outcome": outcome_line(who, payload), **payload}))
     return 0 if status in ("settled", "queued", "claimed") else 1
+
+
+_LIVE_SETTLE_CONFIRM_SECONDS = 30.0
+_LIVE_SETTLE_CONFIRM_INTERVAL = 0.5
+
+
+def _confirm_settled_receipt(home: str, delivery_id: str,
+                             deadline_seconds: Optional[float] = None) -> Optional[dict]:
+    """The owner's mailbox receipt when it shows this delivery settled, re-read for a bounded
+    grace; None otherwise. A wait that ends ``ambiguous`` only proves the polls could not read the
+    record — the transfer may still have landed. Bounded, and it never invents a result: without a
+    settled receipt inside the grace the unresolved status stands unchanged.
+    """
+    from bots.live_delivery import _poll_receipt
+
+    if deadline_seconds is None:
+        deadline_seconds = _LIVE_SETTLE_CONFIRM_SECONDS
+    until = time.monotonic() + deadline_seconds
+    while True:
+        receipt = _poll_receipt(Path(home), delivery_id)
+        if (isinstance(receipt, dict) and receipt.get("admission_id")
+                and receipt.get("status") == "settled"):
+            return receipt
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(_LIVE_SETTLE_CONFIRM_INTERVAL, remaining))
 
 
 def _live_target_state(dm_file: str | os.PathLike | None) -> Optional[str]:
@@ -581,6 +689,65 @@ def _live_outcome_unknown(dm_file: str, cause: object) -> str:
     return json.dumps({"status": "ambiguous", "delivery_id": _dm_delivery_id(dm_file),
                        "error": f"Live admission outcome unknown: {cause}. Do not resend.",
                        "evidence_file": dm_file})
+
+
+def _park_unadmitted(dm_file: str, exc: Exception) -> Optional[dict]:
+    """Park one refused A2A admission for exactly ONE fresh-id replay when the queue drains.
+
+    The 2026-12-15 operator addendum (live specimens ``787b42a99654``/``7decf096705e``): owner
+    coordination sends to a busy peer died as ``ambiguous``/``queue_full`` with ``admitted != True``
+    — "safe to resend" was never acted on and nothing machinery retried, so time-sensitive owner
+    coordination stranded with no delivery guarantee. The authority's own refusal code proves what
+    happened to the id: ``queue_full``/``admission_conflict`` admit nothing under this id, so the
+    payload rides the cron quarantine lane (``cron.bot_chat_legacy.quarantine``, raw + author
+    passthrough) and drains once under a fresh id; ``admission_started`` proves a real admission
+    consumed the id, and a transport loss proves nothing — both park as terminal evidence with no
+    automatic replay (a blind resend of a possibly-admitted send would be a double wake).
+    Parking is best-effort: it never raises and never rewrites the sender's outcome classification.
+    """
+    try:
+        intent_path = Path(_live_intent_file(dm_file))
+        if not intent_path.is_file():
+            return None  # nothing pinned an admission: discovery failed, sender may retry directly
+        intent = json.loads(intent_path.read_text(encoding="utf-8-sig"))
+        data = getattr(exc, "data", None)
+        if isinstance(data, dict) and data.get("admitted") is True:
+            return None  # the target confirmed admission: a replay would be a second wake
+        from cron.bot_chat_legacy import QUARANTINE_REFUSALS, QUARANTINE_TERMINAL_REFUSALS, quarantine
+        from cron.scheduler_delivery import _wire_reason_code
+        # The quarantine lane's own vocabulary (admission_conflict/payload_conflict re-playable,
+        # admission_started terminal) is wider than the definite-no-send refusal set by design.
+        refusal = _owner_refusal_code(exc)
+        reason = refusal or _wire_reason_code(exc, QUARANTINE_REFUSALS) or "admission_uncertain"
+        replay = reason not in QUARANTINE_TERMINAL_REFUSALS and reason != "admission_uncertain"
+        if refusal and not _definite_refusal_code(exc):
+            replay = False  # the id may already be admitted: evidence only, never a second wake
+        quarantine(
+            intent["delivery_id"], {}, intent["message"],
+            Path(intent["owner"]["profile_home"]),
+            for_failure=False, reason=reason, replay=replay, raw=True,
+            author=intent.get("author") if isinstance(intent.get("author"), dict) else None)
+        return {"reason": reason, "replay": "scheduled_once" if replay else "evidence_only"}
+    except Exception:  # noqa: BLE001 - parking must never change the sender's outcome
+        return None
+
+
+def _parked_error_text(error: str, parked: dict) -> str:
+    """Rewrite the reported error so the sender hears the guarantee that actually holds.
+
+    "Safe to resend" and a scheduled replay are mutually exclusive — a resend under the original
+    id plus a drain replay under the fresh id would deliver twice — so a parked replayable send
+    must tell the sender NOT to resend (t_a6eb07fa addendum).
+    """
+    if parked["replay"] == "scheduled_once":
+        replaced = error.replace(
+            "it is safe to resend once the target admits again.",
+            "it is parked for one automatic replay when the target's queue drains — do not resend.")
+        if replaced != error:
+            return replaced
+        return error + " It is parked for one automatic replay when the target's queue drains; do not resend."
+    return error + (" It is parked as terminal evidence; an earlier attempt may already have been "
+                    "admitted, so there is no automatic replay and no resend.")
 
 
 def _runner_argv(args: list[str]) -> tuple[Optional[str], str, str, list[str]] | None:
@@ -619,7 +786,22 @@ def _run_delivery(argv: list[str], dm_file: str, *, stdin_file: bool,
                 print(_unavailable_payload(dm_file, exc))
                 return 1
             except Exception as exc:
-                print(_live_outcome_unknown(dm_file, exc))
+                parked = _park_unadmitted(dm_file, exc)
+                if code := _definite_refusal_code(exc):
+                    # The owner proved nothing was admitted under this id, and this runner is the
+                    # last party holding the pins: settle them and report the definite no-send
+                    # instead of stranding the intent (t_323b035b).
+                    out = json.loads(_refused_no_send(dm_file, code))
+                    if parked:
+                        out["admission_parked"] = parked
+                        out["error"] = _parked_error_text(out["error"], parked)
+                    print(json.dumps(out))
+                    return 1
+                out = json.loads(_live_outcome_unknown(dm_file, exc))
+                if parked:
+                    out["admission_parked"] = parked
+                    out["error"] = _parked_error_text(out["error"], parked)
+                print(json.dumps(out))
                 return 1
             if record is not None:
                 return _wait_live_dm(record["profile_home"], record["delivery_id"], dm_file=dm_file)
@@ -674,9 +856,24 @@ def _start_delivery(argv: list[str], content: str, label: str, *, stdin_file: bo
         except LiveTargetUnavailableError as exc:
             return _settled_no_send(dm_file, exc)
         except Exception as exc:
-            return json.dumps({"status": "ambiguous", "delivery_id": _dm_delivery_id(dm_file),
+            parked = _park_unadmitted(dm_file, exc)
+            if code := _definite_refusal_code(exc):
+                # The authority refused admission under this id and admitted nothing; with no
+                # waiting runner for a notify-only send, nothing would ever replay the pinned
+                # intent, so this is a definite no-send the sender may retry, not an unknown
+                # outcome (t_323b035b: three queue_full refusals were silently lost that way).
+                out = json.loads(_refused_no_send(dm_file, code))
+                if parked:
+                    out["admission_parked"] = parked
+                    out["error"] = _parked_error_text(out["error"], parked)
+                return json.dumps(out)
+            result = {"status": "ambiguous", "delivery_id": _dm_delivery_id(dm_file),
                 "error": f"Live delivery admission could not be confirmed: {exc}. Do not resend.",
-                "evidence_file": dm_file})
+                "evidence_file": dm_file}
+            if parked:
+                result["admission_parked"] = parked
+                result["error"] = _parked_error_text(result["error"], parked)
+            return json.dumps(result)
         if record is not None:
             if wake == "none":
                 # The admission is durable at the owner and nothing waits for its reply: the intent and

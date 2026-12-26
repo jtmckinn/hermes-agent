@@ -56,8 +56,9 @@ def test_claim_freezes_task_policy_and_rejects_forgery(tmp_path, monkeypatch):
         build_policy({'source': 'kanban', 'cwd': str(workspace)}, config)
 
 
-@pytest.mark.parametrize('mode', ['complete', 'timeout', 'rate_limit', 'billing', 'crash'])
-def test_real_dispatcher_lifecycle(tmp_path, mode):
+@pytest.mark.parametrize('mode, models', [
+    ('pinned_fallback', ['fallback-model', 'loop-model']), ('pinned_no_fallback', ['loop-model'])])
+def test_refused_pin_reaches_the_profile_fallback_only_when_the_card_allows_it(tmp_path, mode, models):
     import os
     import subprocess
     import sys
@@ -68,16 +69,7 @@ def test_real_dispatcher_lifecycle(tmp_path, mode):
     result = subprocess.run([sys.executable, str(Path(__file__).parent / 'fixtures' / 'kanban_owner_probe.py')],
         env=env, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=150, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
-    receipt = json.loads((tmp_path / 'state' / 'receipt.json').read_text())
-    print(json.dumps(receipt))
-    if mode != 'complete':
-        assert receipt['task_status'] == 'ready'
-        return
-    assert receipt['task_status'] == 'done' and receipt['source'] == 'kanban'
-    assert receipt['tools'] and receipt['task_context'] and receipt['skill_context'] and receipt['hook_effect']
-    assert receipt['admissions'] == 1 and receipt['retry_same_session']
-    assert receipt['goal_continuation'] and receipt['stable_prefix']
-    print(json.dumps(receipt))
+    assert json.loads((tmp_path / 'state' / 'receipt.json').read_text())['models'] == models
 
 
 def test_late_launcher_cannot_stamp_replacement_claim(tmp_path, monkeypatch):

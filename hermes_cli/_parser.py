@@ -308,7 +308,10 @@ def _build_chat_parser(subparsers) -> argparse.ArgumentParser:
         "implicit provider stale timeouts are capped to the remaining "
         "budget so one hung call can't consume the run. Unset = off. "
         "Also configurable as agent.run_budget_seconds in config.yaml. "
-        "Intended for one-shot/eval invocations with a hard ceiling."))
+        "Intended for one-shot/eval invocations with a hard ceiling. "
+        "The budget is frozen when the session is created: --resume "
+        "accepts only the same value (or none), so time-box a "
+        "continuation by setting the budget when creating the session."))
     inherited(chat_parser, "--yolo", action="store_true", default=SUPPRESS,
               help="Bypass all dangerous command approval prompts (use at your own risk)")
     inherited(chat_parser, "--pass-session-id", action="store_true", default=SUPPRESS,

@@ -558,6 +558,71 @@ def _read_script_for_guard(env: Any, guard_cwd: str, script_path: str, max_bytes
     return None
 
 
+# Answer line of the batched existence probe: one per candidate, indexed so a path containing a
+# newline (a real shape: a tokenized Python docstring) can never desynchronise the parse.
+_PROBE_MARKER = "HERMES_LIFECYCLE_PROBE"
+_PROBE_ANSWER_LINE = re.compile(r"^" + _PROBE_MARKER + r" (\d+) = ([YN])$")
+
+
+def _probe_scripts_for_guard(env: Any, script_paths: list[str]) -> Optional[dict[str, bool]]:
+    """One backend roundtrip: which of *script_paths* is a regular file that could be read?
+
+    Feeds ``cron.lifecycle_guard``'s remote-read budget, which a large script's path *mentions*
+    used to exhaust (68 candidates for one 60 KB gate, 64 of them absent, and a roundtrip is the
+    expensive part). ``test -f`` is exactly the read's own precondition, so a False is what the
+    per-path read would have reported anyway: missing, unreadable, a directory and a device all
+    fail the read too.
+
+    None means "no answer" (no env, transport error, non-zero exit, or a shell without ``test``,
+    e.g. cmd.exe), and the guard then reads candidates one at a time as it always did. An answer
+    dict missing some paths is equally safe: those stay unknown and get their own read.
+    """
+    if env is None or not script_paths:
+        return None
+    command = (
+        "__hermes_i=0; for __hermes_p in "
+        + " ".join(shlex.quote(path) for path in script_paths)
+        + '; do if test -f "$__hermes_p"; then printf "' + _PROBE_MARKER + ' %s = Y\\n" "$__hermes_i"; '
+        'else printf "' + _PROBE_MARKER + ' %s = N\\n" "$__hermes_i"; fi; '
+        "__hermes_i=$((__hermes_i + 1)); done"
+    )
+    try:
+        result = env.execute(command)
+        if result.get("returncode", -1) != 0:
+            return None
+        output = result.get("output") or ""
+    except Exception:
+        # A backend that cannot answer is not a backend that says "absent": the guard falls back to
+        # per-path reads. The failure is worth a traceback, never a raised error at the tool call.
+        logger.debug("lifecycle guard remote existence probe failed", exc_info=True)
+        return None
+    answers: dict[str, bool] = {}
+    for line in output.splitlines():
+        match = _PROBE_ANSWER_LINE.match(line.strip())
+        if not match:
+            continue
+        index = int(match.group(1))
+        if index < len(script_paths):
+            answers[script_paths[index]] = match.group(2) == "Y"
+    return answers or None
+
+
+def _probe_scripts_locally(script_paths: list[str]) -> Optional[dict[str, bool]]:
+    """``env_type == "local"``: the gateway host IS the backend, so answer without a roundtrip.
+
+    Same contract as ``_probe_scripts_for_guard`` (a False is a path no read could have opened).
+    A path ``os.stat`` refuses outright (embedded NUL, over-long name) stays unanswered rather than
+    being called absent: unknown costs a read, a wrong False could cost a script.
+    """
+    answers: dict[str, bool] = {}
+    for path in script_paths:
+        try:
+            answers[path] = os.path.isfile(path)
+        except (OSError, ValueError):
+            continue
+    return answers or None
+
+
 def gateway_lifecycle_block(
     *,
     command: str,
@@ -624,6 +689,14 @@ def gateway_lifecycle_block(
         # proved this process IS the supervised gateway (#149944).
         gateway_pid=os.getpid() if env_type == "local" else None,
         read_remote_script=lambda p: _read_script_for_guard(env, guard_cwd, p, _MAX_REFERENCED_SCRIPT_BYTES),
+        # Batched existence check over the walk's candidate paths: one roundtrip per batch instead
+        # of one per path, so a script that only MENTIONS many paths cannot exhaust the remote-read
+        # budget and fail an innocent command closed. On the local backend the host answers that
+        # question itself, so no roundtrip is spent there either.
+        probe_remote_scripts=(
+            _probe_scripts_locally if env_type == "local"
+            else (lambda paths: _probe_scripts_for_guard(env, paths))
+        ),
     )
     if unsafe and refusal:
         # Not a lifecycle command: a script the command EXECUTES could not be scanned (budget,

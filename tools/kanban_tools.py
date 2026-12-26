@@ -126,6 +126,33 @@ def _check(cond: Any, message: str) -> None:
         raise _Reject(message)
 
 
+def _stale_run_note(kb: Any, conn: Any, tid: str) -> str:
+    """Name a reclaimed run when a worker's transition was refused by the run guard.
+
+    A reclaimed-but-alive session keeps its pinned ``HERMES_KANBAN_RUN_ID``, so every
+    terminal verb fails the run-ownership CAS. The generic "unknown id or not in
+    running/ready" text sends it hunting for a broken tool instead of telling it the
+    card moved on under a successor run (t_96759dd4). Returns "" when this worker's
+    run is still current — the guard then refused for some other reason.
+    """
+    try:
+        mine = _worker_run_id(tid)
+        task = kb.get_task(conn, tid)
+        if task is None or mine is None or task.current_run_id == mine:
+            return ""
+        return (
+            f" — stale run: this session is run {mine}, but {tid} is {task.status}"
+            + (f" under run {task.current_run_id}" if task.current_run_id is not None else "")
+            + (f" (assignee {task.assignee})" if task.assignee else "")
+            + ". The dispatcher already closed your run, so the run guard keeps refusing"
+              " every terminal verb here: do not retry them and do not read this as a"
+              " broken tool. If you still hold the real hand-off, record it with"
+              " kanban_comment; otherwise stop — the successor run owns the card now."
+        )
+    except Exception:  # health: allow BLE001 -- a diagnostic suffix must never mask the real refusal
+        return ""
+
+
 # Keys a handler reads that its LLM-facing schema deliberately does not declare:
 # ``session_id`` is provenance stamped by internal callers (31fe2290393), ``project_id``
 # the pre-``project`` alias still honoured by ``_handle_create`` (e7811345c17).
@@ -349,6 +376,56 @@ def _existing_task(kb, conn, tid: str):
     return task
 
 
+def _show_miss(kb, conn, tid: str) -> str:
+    """``kanban_show`` not-found message.
+
+    Outside the worker board fence the plain miss stands (orchestrators and
+    humans resolve ``board=`` honestly, so "not found" means "not found").
+    Inside the fence the miss is SCOPED, not global absence: name the
+    session's pinned board and — when the id is real on another board — say
+    where it lives, so a fenced miss stops reading as a "phantom id" and
+    workers stop re-deriving the fence (t_04c33aa8). The fence itself stays
+    for reads too, deliberately: it is the documented "workers physically
+    cannot see other boards" isolation (5ec6baa), ``kanban_path_is_fenced``
+    confines read initialisation as well, and only the pinned board is what
+    the run's mutations can CAS against. The location hint only reports
+    existence/board membership — no other board's data crosses."""
+    plain = f"task {tid} not found"
+    try:
+        fenced = kb._explicit_board_intent_pinned()
+    except Exception:
+        logger.debug("board fence predicate failed", exc_info=True)
+        return plain
+    if not fenced:
+        return plain
+    db_path = kb._conn_db_path(conn)
+    pinned = (kb.board_slug_for_db_path(db_path) if db_path else None) \
+        or kb.get_current_board()
+    fenced_note = (
+        f"This session is pinned to board {pinned!r} (worker board fence); "
+        "an explicit board= argument cannot cross it, so kanban_show reads "
+        "only the pinned board."
+    )
+    try:
+        elsewhere = kb.find_task_on_other_boards(tid, exclude_db_path=db_path)
+    except Exception:
+        logger.debug("cross-board location hint failed", exc_info=True)
+        elsewhere = []
+    if elsewhere:
+        boards = ", ".join(repr(s) for s in elsewhere)
+        return (
+            f"task {tid} not found on board {pinned!r}, but it exists on "
+            f"board(s) {boards} — a real card on another board, not a "
+            f"phantom. {fenced_note} Read it from an orchestrator or human "
+            f"session (hermes kanban show {tid} --board {elsewhere[0]}), or "
+            "use kanban_comment to reach its own worker."
+        )
+    return (
+        f"task {tid} not found on board {pinned!r}, and no other board of "
+        f"this Hermes home holds it either. {fenced_note} Re-check the id."
+    )
+
+
 def _ok(**fields: Any) -> str:
     return json.dumps({"ok": True, **fields})
 
@@ -435,9 +512,9 @@ def _opt_int(value: Any, default: Optional[int] = None) -> Optional[int]:
 
 
 _TASK_FIELDS = tuple(
-    "id title body assignee status tenant priority workspace_kind workspace_path created_by "
+    "id title body assignee status tenant priority urgent workspace_kind workspace_path created_by "
     "created_at started_at completed_at result current_run_id model_override "
-    "provider_override completion_contract last_failure_error".split())
+    "provider_override no_fallback completion_contract last_failure_error".split())
 _TASK_SUMMARY_FIELDS = tuple(
     "id title assignee status priority tenant workspace_kind workspace_path project_id created_by "
     "created_at started_at completed_at current_run_id model_override provider_override".split())
@@ -584,9 +661,11 @@ def register_current_worker_from_env() -> bool:
         return True
 
 
-def heartbeat_current_worker_from_env() -> bool:
+def heartbeat_current_worker_from_env(
+    *, api_calls: Optional[int] = None, activity: Optional[str] = None,
+) -> bool:
     """Claim extension + board heartbeat for the current worker; True iff both writes
-    succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
+    succeed. ``api_calls``/``activity`` land on the event as ``progress``. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
     heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers)."""
     global _auto_heartbeat_last_attempt, _auto_heartbeat_fence_warned
     tid = os.environ.get("HERMES_KANBAN_TASK")
@@ -602,12 +681,16 @@ def heartbeat_current_worker_from_env() -> bool:
         # A cron run fired in-process from the worker is not the worker's liveness either.
         return False
     _auto_heartbeat_last_attempt = now
+    progress = {
+        **({"api_calls": int(api_calls)} if api_calls is not None else {}),
+        **({"activity": _redact(activity)} if activity else {}),
+    } or None
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
             ops: tuple[tuple[str, Callable[[], Any]], ...] = (
                 ("heartbeat_claim", lambda: kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))),
-                ("heartbeat_worker", lambda: kbd.heartbeat_worker(conn, tid, note=None, expected_run_id=_worker_run_id(tid))),
+                ("heartbeat_worker", lambda: kbd.heartbeat_worker(conn, tid, note=None, expected_run_id=_worker_run_id(tid), progress=progress)),
             )
             succeeded = True
             for op, call_op in ops:
@@ -636,12 +719,75 @@ def heartbeat_current_worker_from_env() -> bool:
         return False
 
 
+# Session-claim liveness (t_3ac9eb79): a card claimed from inside an agent
+# session has no dispatcher worker loop to beat for it, so the agent loop's
+# own activity is the heartbeat. Without this bridge the claim only survives
+# via the owner-pid extension and dies at the 1 h heartbeat backstop the
+# moment the session goes quiet for an hour mid-work.
+_session_hb_last_attempt: float = 0.0
+
+
+def heartbeat_session_claims_from_env() -> bool:
+    """Refresh every in-session claim this agent session holds on its board.
+
+    True iff at least one claim was refreshed. No-op (False, no connection)
+    when the context carries no session identity, is a delegate child, or is
+    a dispatcher-owned worker (that worker heartbeats through
+    ``heartbeat_current_worker_from_env`` with its spawn-time claim lock).
+    Rate-limited by the same window as the worker heartbeat."""
+    global _session_hb_last_attempt
+    if os.environ.get("HERMES_KANBAN_TASK") or not os.environ.get("HERMES_SESSION_ID"):
+        return False
+    if _is_delegated_child_context() or _delegation_ctx("is_delegated_child_process_context", False):
+        return False
+    now = time.monotonic()
+    if (now - _session_hb_last_attempt) < _AUTO_HEARTBEAT_MIN_INTERVAL_SECONDS:
+        return False
+    _session_hb_last_attempt = now
+    try:
+        with _board(None, quiet_close=True) as (kb, conn):
+            return kb.heartbeat_session_claims(conn) > 0
+    except Exception:
+        logger.debug("session-claim heartbeat failed", exc_info=True)
+        return False
+
+
 # Live operator-note injection: poll the task for new comments and steer them in
 # OUT-OF-BAND, so a user can talk to a running task without block → comment → unblock.
 # Watermarked per task (seeded on first poll: that history is already in the context).
 _COMMENT_POLL_MIN_INTERVAL_SECONDS = 6.0
 _comment_poll_last_attempt: float = 0.0
 _comment_watermark: dict[str, int] = {}
+
+
+def note_worker_loop_suspect_from_env(
+    tool_name: str, args_preview: str, streak: int, target_digest: str
+) -> bool:
+    """Record a ``loop_suspect`` note for the current dispatcher-spawned worker; True iff
+    the event landed. Best-effort, never raises into the agent loop.
+
+    Scoped exactly like the auto-heartbeat: only the dispatcher's own worker process may
+    write (delegate children and in-process cron fires are not the worker's liveness —
+    a loop inside them is theirs to see, not the board's to claim). ``HERMES_KANBAN_RUN_ID``
+    pins the run row so a reclaimed run never gets another worker's note.
+    """
+    tid = os.environ.get("HERMES_KANBAN_TASK")
+    if not tid or _is_delegated_child_context() or not _is_dispatcher_owned_worker():
+        return False
+    run_id = _worker_run_id(tid)
+    if run_id is None:
+        return False
+    try:
+        from hermes_cli import kanban_db_dispatch as kbd
+
+        with _board(None, quiet_close=True) as (_kb, conn):
+            return bool(kbd.note_loop_suspect(
+                conn, tid, run_id=run_id, tool_name=tool_name,
+                target_digest=target_digest, args_preview=args_preview, streak=streak,
+            ))
+    except Exception:
+        logger.debug("loop-suspect note for %s failed", tid, exc_info=True)
+        return False
 
 
 def inject_new_comments_from_env(agent: Any) -> bool:
@@ -705,7 +851,11 @@ def _handle_show(args: dict, **kw) -> str:
                 "the board, then kanban_show(task_id=<id>) for full state."),
         })
     with _board(args.get("board")) as (kb, conn):
-        task = _existing_task(kb, conn, tid)
+        task = kb.get_task(conn, tid)
+        if task is None:
+            # Fenced workers get the scoped miss (see _show_miss); everyone
+            # else keeps the identical plain message.
+            raise _Reject(_show_miss(kb, conn, tid))
         shown = {
             "task": _fields(task, _TASK_FIELDS),
             "parents": kb.parent_ids(conn, tid),
@@ -829,8 +979,14 @@ def _handle_complete(args: dict, **kw) -> str:
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")
-            _check(False, (task.last_failure_error if task else None) or
-                   f"could not complete {tid} (unknown id, stale run, or already terminal)")
+            status_refusal = kb.completion_status_refusal(conn, tid)
+            if status_refusal:
+                # A parked/terminal status is the refusal; an older run's
+                # last_failure_error (e.g. a quota wall) would mislead.
+                raise _Reject(status_refusal + _stale_run_note(kb, conn, tid))
+            _check(False, ((task.last_failure_error if task else None) or
+                           f"could not complete {tid} (unknown id, stale run, or already terminal)")
+                   + _stale_run_note(kb, conn, tid))
         run = kb.latest_run(conn, tid)
         # Artifact staging is atomic with the completion write, so a worker that
         # read `kanban_attachments` before completing saw an empty list and has
@@ -869,7 +1025,8 @@ def _handle_block(args: dict, **kw) -> str:
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
         ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
-        _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
+        _check(ok, f"could not block {tid} (unknown id or not in running/ready)"
+               + _stale_run_note(kb, conn, tid))
         landed_kind = kb.get_task(conn, tid).block_kind
         extra: dict = {"block_kind": landed_kind}
         if kind == "dependency" and landed_kind != kind:
@@ -893,19 +1050,24 @@ def _handle_schedule(args: dict, **kw) -> str:
     until = args.get("until")
     _check(until is None or isinstance(until, str), "until must be a string")
     with _board(args.get("board")) as (kb, conn):
-        # The goal loop treats ``scheduled`` as terminal like ``blocked``, so
-        # parking would bypass the completion judge (see kanban_block, #38696).
+        # A park ends the goal loop, so a goal card may only make the timed hand-over at its
+        # runtime cap: the card stays open, the next run is judged, and such parks are bounded.
         task = kb.get_task(conn, tid)
-        _check(not (task and task.goal_mode),
-               "goal_mode tasks cannot be scheduled: use kanban_block with kind "
-               f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
-               "blocker, or kanban_complete so the completion judge can evaluate it.")
         try:
+            if task and task.goal_mode:
+                from hermes_cli.kanban_db_deadline import is_soft_deadline_park
+                from hermes_cli.kanban_db_schedule import resolve_deadline
+                _check(resolve_deadline(reason, until) is not None and is_soft_deadline_park(conn, tid, reason),
+                       "goal_mode tasks can only be scheduled to hand over at the soft deadline of their "
+                       "runtime cap, with a reason starting PARTIAL and an until time. Otherwise use "
+                       f"kanban_block with kind in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine "
+                       "external blocker, or kanban_complete so the completion judge can evaluate it.")
             ok = kb.schedule_task(
                 conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), until=until)
         except ValueError as e:
             raise _Reject(str(e)) from e
-        _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
+        _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)"
+               + _stale_run_note(kb, conn, tid))
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
 
@@ -950,7 +1112,8 @@ def _handle_request_review(args: dict, **kw) -> str:
                 f"kept. Fix the artifact path or storage error, then retry "
                 f"kanban_request_review with the same handoff.")
         _check(ok, f"could not request review for {tid}: "
-                   f"{fail_reason or 'unknown id or not in running/ready'}")
+                   f"{fail_reason or 'unknown id or not in running/ready'}"
+                   + _stale_run_note(kb, conn, tid))
         return _ok_landed(kb, conn, tid, "review")
 
 
@@ -963,7 +1126,8 @@ def _handle_request_changes(args: dict, **kw) -> str:
     with _board(args.get("board")) as (kb, conn):
         ok, detail = kb.request_changes(
             conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
-        _check(ok, f"could not request changes for {tid}: {detail or 'invalid review state'}")
+        _check(ok, f"could not request changes for {tid}: "
+               f"{detail or 'invalid review state'}" + _stale_run_note(kb, conn, tid))
         return _ok_landed(kb, conn, tid, "ready", implementer=detail)
 
 
@@ -1150,6 +1314,8 @@ def _handle_create(args: dict, **kw) -> str:
         _parse_bool_arg(args, "goal_mode"))
     model_override, provider_override = args.get("model"), args.get("provider")
     _check(model_override or not provider_override, "'provider' requires 'model' to be set as well")
+    no_fallback = _parse_bool_arg(args, "no_fallback")
+    _check(model_override or not no_fallback, "'no_fallback' requires 'model' to be set as well")
     parents = _coerce_str_list(args.get("parents") or [], "parents", "task ids")
     with _board(args.get("board")) as (kb, conn):
         from gateway.session_context import get_session_env
@@ -1178,6 +1344,11 @@ def _handle_create(args: dict, **kw) -> str:
             assignee=str(assignee),
             parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
             priority=_opt_int(args.get("priority"), 0),
+            # Bounded urgent admission lane gate (t_4600783e). Deliberately not
+            # part of _normalized_create_kwargs: an idempotent retry of a
+            # deferred root card must not silently gain a burst slot it did not
+            # have when the card was first created.
+            urgent=bool(args.get("urgent") or False),
             workspace_kind=workspace_kind, workspace_path=workspace_path, project_id=project_id,
             # Board-project inheritance must read the board this call opened, not the
             # session's current board.
@@ -1186,7 +1357,7 @@ def _handle_create(args: dict, **kw) -> str:
             creator_task_id=self_tid,
             idempotency_key=args.get("idempotency_key"),
             max_runtime_seconds=_opt_int(args.get("max_runtime_seconds")), skills=skills,
-            model_override=model_override, provider_override=provider_override,
+            model_override=model_override, provider_override=provider_override, no_fallback=no_fallback,
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
             initial_status=str(args.get("initial_status") or "running"),

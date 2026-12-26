@@ -303,3 +303,76 @@ class TestNewTurnGate:
         result = await runner._handle_message(event)
         assert result is not None
         assert "draining" in result.lower()
+
+
+# ---------------------------------------------------------------------------
+# Marker scope: kanban_only (incident 2026-12-24, kanban t_29324d1b)
+# ---------------------------------------------------------------------------
+
+
+class TestKanbanOnlyScope:
+    """A census-style hold must hold kanban admission WITHOUT silencing cron+chat.
+
+    Measured 2026-12-24: a drain-control window armed the generic marker expecting
+    its documented contract ("chats and cron keep running"); the marker instead
+    engaged the gateway-wide external drain — cron dispatch held across ALL 21
+    stores (dispatch_held.json 19:04:28→20:26:28), chat turns refused, 13 short-
+    interval monitors silent 72-87 min while the gateway stayed alive. The
+    kanban_only scope makes the marker mean exactly what that contract says:
+    drain_requested stays True (gateway_admission_hold keeps holding claims/spawns)
+    but the external-drain state machine never engages.
+    """
+
+    def test_scope_round_trips_and_defaults_full(self, home):
+        payload = dc.write_drain_request(principal="ops")
+        assert payload["scope"] == "full"
+        assert dc.drain_scope_is_kanban_only() is False
+        dc.clear_drain_request()
+        payload = dc.write_drain_request(principal="ops", scope="kanban_only")
+        assert payload["scope"] == "kanban_only"
+        # The kanban admission gate is marker-driven: it MUST keep holding.
+        assert dc.drain_requested() is True
+        assert dc.drain_scope_is_kanban_only() is True
+
+    def test_legacy_marker_without_scope_reads_full(self, home):
+        payload = {"action": "drain", "epoch": dc.current_instantiation_epoch()}
+        dc.drain_request_path().write_text(json.dumps(payload), encoding="utf-8")
+        assert dc.drain_requested() is True
+        assert dc.drain_scope_is_kanban_only() is False
+
+    def test_expired_kanban_only_marker_reads_not_kanban_only(self, home):
+        # Staleness rules are shared: an orphan's scope must not leak into a
+        # fresh gateway's decision either way.
+        from datetime import datetime, timedelta, timezone
+
+        dc.write_drain_request(principal="ops", scope="kanban_only")
+        body = dc.read_drain_request()
+        body["requested_at"] = (
+            datetime.now(timezone.utc)
+            - timedelta(seconds=dc.DRAIN_REQUEST_MAX_AGE_SECONDS + 60)
+        ).isoformat()
+        dc.drain_request_path().write_text(json.dumps(body), encoding="utf-8")
+        assert dc.drain_requested() is False
+        assert dc.drain_scope_is_kanban_only() is False
+
+    @pytest.mark.asyncio
+    async def test_kanban_only_marker_does_not_engage_external_drain(self, home):
+        runner, _ = _drain_runner()
+        runner._drain_control_watcher = GatewayRunner._drain_control_watcher.__get__(
+            runner, GatewayRunner
+        )
+        dc.write_drain_request(scope="kanban_only")
+        task = asyncio.create_task(runner._drain_control_watcher(interval=0.02))
+        await asyncio.sleep(0.06)
+        assert runner._external_drain_active is False  # gateway keeps serving
+        # Switching the same marker to a full drain engages it — one seam decides.
+        dc.write_drain_request()
+        await asyncio.sleep(0.06)
+        assert runner._external_drain_active is True
+        runner._running = False
+        await asyncio.sleep(0.04)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
