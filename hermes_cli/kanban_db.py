@@ -709,6 +709,11 @@ class Run:
     summary: Optional[str]
     metadata: Optional[dict]
     error: Optional[str]
+    # Never-cleared executor identity snapshotted at terminalize; NULL = the
+    # row terminalized before the column existed or the run never had a pid
+    # (see SCHEMA_SQL). Read leniently so partial SELECTs keep working.
+    final_worker_pid: Optional[int] = None
+    final_worker_started_at: Optional[int] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Run:
@@ -722,6 +727,10 @@ class Run:
             **{col: _to_epoch(row[col]) for col in ("claim_expires", "last_heartbeat_at", "ended_at")},
             id=int(row["id"]), started_at=_to_epoch(row["started_at"]) or 0,
             metadata=_json_or(_lossy_text(row["metadata"])),
+            final_worker_pid=_opt_int(_row_get(row, "final_worker_pid")),
+            # Same shape as worker_started_at: a "<boot epoch>|<start ticks>"
+            # fingerprint string, not an epoch — pass through verbatim.
+            final_worker_started_at=_row_get(row, "final_worker_started_at"),
         )
 
 
@@ -948,6 +957,16 @@ CREATE TABLE IF NOT EXISTS task_runs (
     -- worker_pid after the run ends so a worker that outlives its terminal transition can
     -- still be found and reaped; NULL = legacy row, never signalled.
     worker_started_at   INTEGER,
+    -- Durable executor identity snapshotted at terminalize (_end_run /
+    -- _reclaim_dangling_run) from the fields above, NEVER cleared afterwards.
+    -- The reaper clears the ephemeral worker_pid/worker_started_at once a
+    -- settled run's worker is gone, so without these a closed row would carry
+    -- no executor identity at all and recovery predicates would have to infer
+    -- "which process, launched when" from duration + prose. NULL = the row
+    -- terminalized before this column existed, or the run never had a pid
+    -- (synthesized zero-duration runs) — never backfilled by guess.
+    final_worker_pid          INTEGER,
+    final_worker_started_at   INTEGER,
     max_runtime_seconds INTEGER,
     last_heartbeat_at   INTEGER,
     started_at          INTEGER NOT NULL,
@@ -2168,7 +2187,12 @@ def _end_run(
     ``worker_pid`` / ``worker_started_at`` / ``claim_lock`` stay on the closed
     row: they are the only evidence left of the OS process once the task row
     is wiped, and :func:`kanban_db_dispatch.reap_terminal_workers` needs them
-    to end a worker that survived its own terminal transition."""
+    to end a worker that survived its own terminal transition. That evidence
+    is ephemeral — the reaper clears it once the worker is gone — so the same
+    statement snapshots it into the never-cleared ``final_worker_pid`` /
+    ``final_worker_started_at``: a settled row keeps a durable executor
+    identity ("which process, launched when") forever. A NULL final value
+    means the run never had a bound pid; it is never backfilled by guess."""
     now = int(time.time())
     run_id = _current_run_id(conn, task_id)
     if run_id is None:
@@ -2182,7 +2206,10 @@ def _end_run(
                error         = ?,
                metadata      = ?,
                ended_at      = ?,
-               claim_expires = NULL
+               claim_expires = NULL,
+               final_worker_pid = COALESCE(final_worker_pid, worker_pid),
+               final_worker_started_at =
+                   COALESCE(final_worker_started_at, worker_started_at)
          WHERE id = ?
            AND ended_at IS NULL
         """,
@@ -4095,7 +4122,10 @@ def _reclaim_dangling_run(
                SET status = 'reclaimed', outcome = 'reclaimed',
                    summary = COALESCE(summary, ?),
                    ended_at = ?,
-                   claim_lock = NULL, claim_expires = NULL, worker_pid = NULL
+                   claim_lock = NULL, claim_expires = NULL, worker_pid = NULL,
+                   final_worker_pid = COALESCE(final_worker_pid, worker_pid),
+                   final_worker_started_at =
+                       COALESCE(final_worker_started_at, worker_started_at)
              WHERE id = ? AND ended_at IS NULL
             """,
             (note, now, int(stale["current_run_id"])),
