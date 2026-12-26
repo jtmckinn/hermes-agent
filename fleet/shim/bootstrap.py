@@ -135,12 +135,14 @@ def _init():
         if not check_drift:
             return out
         for name, entry in sorted(modules.items()):
+            if entry.get("fork_only"):
+                continue  # no stock base exists to compare or be missing by design
             stock = Path(checkout) / entry["shim"]
             if not stock.is_file():
                 out["missing_stock"].append(name)
                 continue
             want = entry.get("stock_sha256")
-            if not want:  # fork-only module: no stock base to compare
+            if not want:
                 continue
             try:
                 got = hashlib.sha256(stock.read_bytes()).hexdigest()
