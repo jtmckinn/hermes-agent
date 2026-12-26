@@ -189,7 +189,8 @@ def run_managed_worker_launch_case(tmp_path, worker_action):
             assert await asyncio.to_thread(peer.blocked.wait, 240), (home / 'restart.log').read_text()
             workers = query('SELECT execution_id,status FROM worker_executions WHERE session_id=?', (sid,))
             assert len(workers) == 1, workers
-            children = children_matching(owner.pid, lambda p: p.cmdline()[-2:] == ['-m', 'agent.managed_worker'])
+            from gateway.worker_spawn_entry import is_worker_spawn_argv
+            children = children_matching(owner.pid, lambda p: is_worker_spawn_argv(p.cmdline()))
             assert len(children) == 1, [p.pid for p in psutil.Process(owner.pid).children()]
             pid = children[0].pid
             opened = [json.loads(line) for line in audit.read_text().splitlines()]

@@ -20,6 +20,7 @@ from agent.managed_worker import (
     encode_frame, read_frame,
 )
 from approval import preapproved
+from gateway.worker_spawn_entry import managed_worker_spawn_argv
 from gateway.session_worker_reservation import owner_worker_subject, reserve_admission_worker
 from persistence.core.errors import AuthorityRefusal
 
@@ -888,8 +889,15 @@ def _worker_launch(authority, row, policy):
     (derived from this process's environ: a system-level unit inherits no session variables) over
     the worker's own env. Without a scope there (``degraded``) the restart kills the worker anyway,
     so it is not detachable and keeps the ordinary Stop. Everywhere else ``start_new_session``
-    already detaches it, with ``_worker_env`` unchanged."""
-    argv, env = [sys.executable, '-m', 'agent.managed_worker'], _worker_env(authority)
+    already detaches it, with ``_worker_env`` unchanged.
+
+    The argv comes from :func:`gateway.worker_spawn_entry.managed_worker_spawn_argv`,
+    not a bare ``-m``: the worker entry must run the SAME (shim-served) module the owner
+    does even when this interpreter's site-packages carries no ``fleet_core_shims.pth``
+    — a rotated toolchain interpreter with a ``-m`` worker is exactly how t_705d0c4b lost
+    every worker receipt (stock ``validate_bootstrap`` refusing the keep bootstrap frame).
+    """
+    argv, env = managed_worker_spawn_argv(), _worker_env(authority)
     from gateway.session_detached_workers import detach_enabled
     if policy is None or not detach_enabled(policy):
         return argv, env, False
