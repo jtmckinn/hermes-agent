@@ -86,8 +86,11 @@ def cmd_run(rows_mode, python, extra):
         print("no tests mapped")
         return 1
     env = {**os.environ, "HERMES_HOME": os.environ.get("FLEET_SHIMS_HERMES_HOME", str(home()))}
+    bundle = home() / "plugins" / PLUGIN_ID
+    prev_pp = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(bundle) + (os.pathsep + prev_pp if prev_pp else "")
     proc = subprocess.run([pytest, "-x" if os.environ.get("CENSUS_FAILFAST") else "-q",
-                           "-p", "no:cacheprovider", *tests],
+                           "-p", "no:cacheprovider", "-p", "fleet_shims_pytest_plugin", *tests],
                           cwd=kit, env=env)
     print(f"\ncensus[{rows_mode}]: {len(tests)} test file(s), exit={proc.returncode}; "
           f"MANUAL rows (no automated probe): {manual}")
