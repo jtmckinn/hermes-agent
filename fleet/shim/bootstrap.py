@@ -57,12 +57,28 @@ def _init():
         resolution all behave stock); get_code reads the SHIM bytes and compiles
         with the stock filename. Cache keyed by shim-content hash, never by the
         stock mtime (which intentionally does not move when a shim is rebuilt).
+        exec_module additionally publishes the SHIM source into linecache under
+        the stock name, so inspect.getsource / traceback line numbers match the
+        code actually executing (source-introspecting consumers must see the
+        shim, not the stock bytes the filename names).
         """
 
         def __init__(self, fullname, path, *, shim_path, key):  # pragma: no cover - trivial
             super().__init__(fullname, str(path))
             self._shim_path = str(shim_path)
             self._key = key
+
+        def exec_module(self, module):
+            code = self.get_code(module.__name__)
+            try:
+                import linecache
+
+                with open(self._shim_path, "r", encoding="utf-8") as f:
+                    lines = f.readlines()
+                linecache.cache[self.path] = (len("".join(lines)), None, lines, self.path)
+            except OSError:
+                pass
+            return super(importlib.machinery.SourceFileLoader, self).exec_module(module)
 
         def get_code(self, fullname):
             cache_file = cache_dir / (self._key + ".pyc")
