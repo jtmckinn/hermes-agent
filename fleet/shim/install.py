@@ -20,7 +20,11 @@ PLUGIN_ID = "fleet-core-shims"
 
 
 def home():
-    return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+    """SHARED fleet home (~/.hermes), never a profile home: the seam is
+    interpreter-global (one bundle, one .pth, shared plugin config, profile
+    overlays under <home>/profiles/*/). A profile-session HERMES_HOME must not
+    relocate it (t_c6822b1d swap caught exactly this)."""
+    return Path.home() / ".hermes"
 
 
 def bundle_dir():

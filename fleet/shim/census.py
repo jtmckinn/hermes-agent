@@ -23,7 +23,9 @@ PLUGIN_ID = "fleet-core-shims"
 
 
 def home():
-    return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+    # Staging may pin a bundle home via FLEET_SHIMS_HERMES_HOME; the default is
+    # the SHARED fleet home, never the profile home of the invoking session.
+    return Path(os.environ.get("FLEET_SHIMS_HERMES_HOME") or Path.home() / ".hermes")
 
 
 def manifest():
