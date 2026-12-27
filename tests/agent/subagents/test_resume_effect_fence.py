@@ -342,6 +342,49 @@ def test_continuation_transient_lineage_failure_does_not_strand_child(remote, tm
         effect_fence.release(child_sid)
 
 
+def test_fence_record_carries_a_joinable_non_secret_occurrence_locator(remote):
+    """t_b109917e: a fence row must let the owner or the resumed child join the fenced operation
+    to the exact transcript call/result WITHOUT carrying the call's arguments."""
+    fenced = effect_fence.reconcile(SID, OWNER, SESSION, _killed_after_write())
+    op = fenced[0]
+    assert op["occurrence"] == "call_1:0"  # pending occurrence uid + call index = the locator
+    record = effect_fence._load(SID)
+    rec_op = next(o for o in record["ops"] if o["operation"] == op["operation"])
+    assert rec_op["occurrence"] == "call_1:0"
+    note = effect_fence.fence_note(fenced)
+    assert "call_1:0" in note
+    receipt = json.loads(effect_fence.refusal(SESSION, "remote_submit", {"ticket": "T-1"}))
+    assert receipt["status"] == "blocked" and receipt["occurrence"] == "call_1:0"
+    # The locator identifies; it must not smuggle the secret-bearing arguments anywhere.
+    assert "T-1" not in json.dumps(record) and "T-1" not in note and "T-1" not in json.dumps(receipt)
+
+
+def test_fence_note_holds_only_the_uncertain_call_not_the_whole_assignment(remote):
+    """t_b109917e: the resume note must scope the hold to the fenced call and work that depends
+    on its effect, so unrelated research continues; a blanket 'finish BLOCKED' abort (the
+    2026-12-27 llmops incident, op d5e47bbd324553779a0b2152) is the regression."""
+    fenced = effect_fence.reconcile(SID, OWNER, SESSION, _killed_after_write())
+    note = effect_fence.fence_note(fenced).lower()
+    assert "only" in note
+    assert "unrelated" in note or "everything else" in note
+    assert "blocked:" in note  # the BLOCKED path survives, but conditional on dependency
+
+
+def test_legacy_fence_record_without_locator_still_notes_and_refuses(remote):
+    """Records persisted before the locator existed must keep fencing (no KeyError, no drop)."""
+    fenced = effect_fence.reconcile(SID, OWNER, SESSION, _killed_after_write())
+    record = effect_fence._load(SID)
+    for op in record["ops"]:
+        op.pop("occurrence", None)
+    effect_fence._save(SID, record)
+    effect_fence._fences.clear()
+    # A legacy record (no locator) re-derived from the same history re-attaches the locator and keeps fencing.
+    fresh = effect_fence.reconcile(SID, OWNER, SESSION, _killed_after_write())
+    assert fresh and "occurrence" in fresh[0]  # re-derivation re-attaches the locator
+    assert json.loads(effect_fence.refusal(SESSION, "remote_submit", {"ticket": "T-1"}))["status"] == "blocked"
+    assert effect_fence.fence_note(fresh)
+
+
 def test_uncertain_mcp_write_outcome_is_fenced_on_resume(remote):
     """A tool result reporting outcome_uncertain=true (e.g. lost MCP acknowledgment) is NOT
     conclusive; resuming the child must fence and block an identical replay."""

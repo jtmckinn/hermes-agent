@@ -9,7 +9,9 @@ child can look the effect up. Only a readback proving absence or the owner's :fu
 
 The record is durable and owner-scoped: ``<profile home>/subagents/effect_fences/<subagent id>.json`` names the
 owning parent session and stores only a redacted operation identity (a digest of tool + arguments, never the
-arguments), so a second crash before resolution keeps the fence.
+arguments) plus the call's transcript occurrence id — a non-secret locator that joins the row to the original
+call/result so the owner or the resumed child can recover what ran (t_b109917e). A second crash before
+resolution keeps the fence.
 """
 
 from __future__ import annotations
@@ -166,7 +168,7 @@ def reconcile(
             continue
         ops[operation] = {
             "operation": operation, "digest": digest, "digests": digests,
-            "tool": tool, "status": _readback(tool, args),
+            "tool": tool, "occurrence": occurrence, "status": _readback(tool, args),
         }
     fenced = [o for o in ops.values() if o["status"] in _FENCED]
     home_str = str(home) if home is not None else None
@@ -196,13 +198,23 @@ def approve(sid: str, owner: str, operation: str, *, home: Optional[Path] = None
 
 
 def fence_note(fenced: list[dict[str, Any]]) -> str:
-    """The sentence the resume message carries for fenced calls ('' when none)."""
+    """The sentence the resume message carries for fenced calls ('' when none). The hold covers exactly the
+    fenced call and work whose outcome depends on its effect (t_b109917e): a resumed child that cannot
+    establish the effect keeps every unrelated assignment step running and names the unresolved call in its
+    final result, instead of abandoning the whole assignment on a stale uncertain call."""
     if not fenced:
         return ""
-    names = ", ".join(f"{o['tool']} (operation {o['operation']}, {o['status']})" for o in fenced)
-    return (f" These calls may already have taken effect and are fenced: {names}. Repeating one identically is "
-            "refused; check its effect with a read instead. If you cannot establish it, finish with a result that "
-            "starts with \"BLOCKED:\" naming it.")
+    names = ", ".join(
+        f"{o['tool']} (operation {o['operation']}, occurrence {o['occurrence']}, {o['status']})"
+        if o.get("occurrence") else f"{o['tool']} (operation {o['operation']}, {o['status']})"
+        for o in fenced)
+    return (f" These calls may already have taken effect and are fenced: {names}. The fence holds only that exact "
+            "call and work whose outcome depends on its effect; everything unrelated continues normally. The call "
+            "is the transcript occurrence named above — usually your last call that ended without a conclusive "
+            "result (a timeout or a lost receipt); look its effect up with a read. Repeating one identically is "
+            "refused. If you cannot establish the effect, do not abandon the rest of your assignment: finish what "
+            "does not depend on it, and start your final result with \"BLOCKED:\" naming the call only when the "
+            "assignment cannot land without knowing that effect.")
 
 
 def has_fence(session_id: Optional[str]) -> bool:
@@ -227,6 +239,7 @@ def refusal(session_id: Optional[str], tool: str, args: Any) -> Optional[str]:
                 _refused.setdefault(session_id, set()).add(cand_tool)
                 return json.dumps({
                     "status": "blocked", "operation": op["operation"], "tool": cand_tool, "readback": op["status"],
+                    **({"occurrence": op["occurrence"]} if op.get("occurrence") else {}),
                     "error": (f"BLOCKED: this exact {cand_tool} call may already have run before the restart ({op['status']}); "
                               "it was not submitted again. Look its effect up with a read, or report BLOCKED to your parent."),
                 })
