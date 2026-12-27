@@ -45,9 +45,8 @@ from agent.model_metadata import (
     estimate_native_anthropic_request_tokens_rough,
     estimate_request_tokens_rough,
 )
-from agent.compaction.image_token_cost import bind_image_token_cost
+from agent.compaction.context_accounting import anchored_context_tokens, bind_image_token_cost, restore_usage_anchor
 from tools.connectors.data_use import record_data_use
-from agent.compaction.usage_anchor import anchored_context_tokens, restore_usage_anchor
 from agent.turn_author import parse_turn_author
 
 logger = logging.getLogger(__name__)
@@ -997,7 +996,7 @@ def _hydrate_from_history(agent: Any, conversation_history: Optional[list[Any]])
     # optional hook.
     if agent._user_turn_count == 0:
         # A fresh process has no in-memory anchor; the persisted one is honored only while the
-        # restored transcript still carries the priced prefix (see agent/compaction/usage_anchor.py).
+        # restored transcript still carries the priced prefix (see agent/compaction/context_accounting.py).
         restore_usage_anchor(agent, conversation_history)
         note_checkpoint = getattr(
             getattr(agent, "context_compressor", None),
@@ -1016,7 +1015,7 @@ def _hydrate_from_history(agent: Any, conversation_history: Optional[list[Any]])
                     note_checkpoint()
                     # Restored usage can describe the input that produced this
                     # checkpoint rather than its compacted replay.
-                    from agent.compaction.usage_anchor import set_usage_anchor
+                    from agent.compaction.context_accounting import set_usage_anchor
 
                     set_usage_anchor(agent, None)
             except Exception:
@@ -1269,7 +1268,7 @@ def _previous_user_message_text(conversation_history: Optional[list[Any]]) -> st
     the search with ``""``. A multimodal turn's injected context sits in its parts, so its ask is read from
     the ``TYPED_ASK`` stamp; an older row without one has only the memory fence stripped."""
     from agent.context_compressor import user_originated_turn_view
-    from agent.compaction.conversation_compression_scaffolding import is_user_role_scaffolding, without_merged_todo_snapshot
+    from agent.compaction._scaffolding import is_user_role_scaffolding, without_merged_todo_snapshot
     from agent.prompt_builder import STEER_MARKER_OPEN
     from gateway.message_timestamps import strip_leading_message_timestamps
 
