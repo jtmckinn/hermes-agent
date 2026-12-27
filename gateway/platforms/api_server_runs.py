@@ -1122,14 +1122,38 @@ def _make_approval_notify(self, run: _RunLaunch, *, _api_server) -> Callable[[di
     return _approval_notify
 
 
+async def _withdraw_live_delivery(self, run_id, home, record):
+    """A stop landed while this run's chat queue entry was still live: withdraw that admission
+    (the same lane POST /stop uses) and keep tracking the receipt until it settles, so the run's
+    status never reads ``cancelled`` ahead of the chat giving up on the turn. Without an
+    admission to withdraw — the legacy mailbox lane, where a claimed record has no recall — the
+    receipt is returned as it stands and the caller's early cancel is the old behavior.
+    """
+    from gateway.platforms.api_server_bot_chat import await_live_delivery
+    from gateway.platforms.api_server_authority_runs import stop_run_delivery
+    try:
+        stopped = await stop_run_delivery(self, run_id, record["delivery_id"])
+    except Exception:
+        logger.exception("[api_server] run %s: stop could not withdraw delivery %s",
+                         run_id, record["delivery_id"])
+        stopped = None
+    if stopped is None:
+        return record
+    # The receipt, not the flag, now decides the run's end: a re-armed flag would cut this
+    # second wait short again with a pending receipt and the early cancel's old answer.
+    self._stopping_run_ids.discard(run_id)
+    return await await_live_delivery(self, home, record, None)
+
+
 async def _execute_run_via_live_owner(self, run: _RunLaunch, home, record: dict[str, Any], *, _api_server) -> None:
     """Drive a run whose turn a live Bot Chat owner is executing, from that owner's mailbox receipt.
 
     The receipt is the only truth about the turn: ``settled`` completes the run with the owner's
-    reply, a failed receipt fails it with the owner's classified reason. ``/stop`` cannot reach the
-    owner's turn — the mailbox has no recall once a record is claimed — so a stop ends this run
-    as ``cancelled`` while the chat finishes on its own; the stop handler already reports that a
-    run without an in-process agent is not interruptible here.
+    reply, a failed receipt fails it with the owner's classified reason. A stop withdraws the
+    chat's queue entry through the delivery lane (``stop_run_delivery``) and this waiter then
+    reads the run's end from the receipt that withdraw settles into; only the legacy mailbox
+    lane — where a claimed record has no recall — still ends the run as ``cancelled`` while the
+    chat finishes on its own.
     """
     from gateway.platforms.api_server_bot_chat import await_live_delivery
 
@@ -1150,8 +1174,14 @@ async def _execute_run_via_live_owner(self, run: _RunLaunch, home, record: dict[
         record = await await_live_delivery(
             self, home, record, None, should_stop=lambda: run_id in self._stopping_run_ids)
         if record["status"] in ("queued", "claimed"):
-            _finish("cancelled", completed=False, partial=False, interrupted=True)
-            return
+            # The stop flag ended the wait, not the chat's queue entry. While the flag is up,
+            # withdraw that entry (same lane as POST /stop) and keep reading the receipt it
+            # settles into; ending the run from the flag alone would report ``cancelled`` while
+            # the message kept its place in the chat.
+            record = await _withdraw_live_delivery(self, run_id, home, record)
+            if record["status"] in ("queued", "claimed"):
+                _finish("cancelled", completed=False, partial=False, interrupted=True)
+                return
         if record["status"] == "settled":
             _finish("completed", completed=True, partial=False, interrupted=False,
                     output=record.get("reply") or "", usage={})
@@ -1623,7 +1653,9 @@ async def _handle_stop_run(self, request: web.Request, *, _api_server) -> web.Re
     if err is not None:
         return err
     # A run whose turn a live Bot Chat owns (``_execute_run_via_live_owner``) is not an API
-    # admission: its stop is the legacy in-process task cancel below, never ``stop_run``.
+    # admission: ``stop_run`` below is for the API's own queue; a delivered run stops by
+    # withdrawing the chat's queue entry (the delivery lane below), or, with no admission to
+    # withdraw, by cancelling the in-process waiter as before.
     if (getattr(self.gateway_runner, 'session_authority', None) is not None
             and not (task is not None and status.get("delivery_id"))):
         from gateway.platforms.api_server_authority_runs import stop_run, store_error_response
@@ -1633,6 +1665,19 @@ async def _handle_stop_run(self, request: web.Request, *, _api_server) -> web.Re
             return store_error_response(_openai_error, exc)
     if status.get("status") in TERMINAL_STATUSES:
         return web.json_response(status)
+    if task is not None and status.get("delivery_id") and \
+            getattr(self.gateway_runner, 'session_authority', None) is not None:
+        # The waiting task is not the work: the chat's FIFO holds this run's queue entry, and
+        # cancelling only the waiter settled the run ``cancelled`` while the message stayed
+        # queued or ran once the chat was free. Withdraw that admission; the run's end then
+        # comes from the receipt the withdraw settles into.
+        from gateway.platforms.api_server_authority_runs import stop_run_delivery, store_error_response
+        try:
+            stopped = await stop_run_delivery(self, run_id, status["delivery_id"])
+        except AuthorityRefusal as exc:
+            return store_error_response(_openai_error, exc)
+        if stopped is not None:
+            return web.json_response(stopped)
     if agent is None and task is None:
         return _json_error(
             _openai_error, f"Run is not active in this gateway process: {run_id}",

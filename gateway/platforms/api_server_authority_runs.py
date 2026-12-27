@@ -206,6 +206,56 @@ async def stop_run(adapter, run_id):
     return run_projection(adapter, run_id)
 
 
+async def stop_run_delivery(adapter, run_id, delivery_id):
+    """``POST /stop`` for a run whose turn is an admitted Bot Chat delivery: withdraw that
+    admission itself. The local waiting task is not the work — the chat's own queue entry is
+    what runs, and stopping only the waiter left the message queued (or running the moment the
+    chat was free) while the run reported ``cancelled``. The withdraw is the sender's own lane
+    (``session_bot_cancel``), so the decisions proven there against the drain's claim races
+    apply unchanged: a queued entry is hole-punched to ``cancelled`` and never runs, a started
+    one is stopped at its exact generation, and a retry not yet admitted is refused for good.
+
+    ``cancel``'s sender check is not this boundary: the edge proved *run* ownership before
+    calling, and the delivery id is the gateway's own record of what that run admitted, never
+    a caller-chosen value — so the withdraw acts as the delivery's own principal with a
+    ``session:control`` actor naming the run as its transport. The run's end comes from the
+    receipt the withdraw settles into (its waiter settles with the admission), never ahead of
+    it. Returns the stop response, or None when this lane cannot settle the stop (a legacy
+    mailbox record with no admission, or one aged out of the receipt store): the caller's
+    in-process cancel then answers exactly as it did before.
+    """
+    import asyncio
+    authority = _authority(adapter)
+    if authority is None:
+        return None
+    from bots.live_delivery import read_delivery_result
+    from gateway.session_authorities import served_profile_name
+    from gateway.session_bot_cancel import cancel
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_persistence import authority_persistence
+    home = authority_persistence(authority).scope.profile_dir
+    record = await asyncio.to_thread(read_delivery_result, home, delivery_id)
+    if record is None or not record.get('admission_id'):
+        return None  # legacy mailbox delivery: no FIFO entry exists to withdraw
+    connection = AuthorityConnection(authority, object(), {'user_id': 'api-run-stop'})
+    connection.actor = SessionActor(record['principal_id'], authority.profile_id,
+                                    frozenset({'session:submit', 'session:read', 'session:control'}),
+                                    'api-run-stop:' + run_id)
+    # Stamp 'stopping' before the withdraw: a queued settle is synchronous and wakes the run's
+    # waiter, whose terminal write must not be overwritten by a late stop stamp.
+    adapter._set_run_status(run_id, 'stopping', last_event='run.stopping')
+    try:
+        answer = await cancel(connection, {'id': delivery_id,
+                                           'profile': served_profile_name(home),
+                                           'author_id': (record.get('author') or {}).get('id')})
+    except AuthorityRefusal as exc:
+        if exc.reason in {'not_found', 'permission_denied'}:
+            return None  # aged out, or not this lane's admission: the prior answer stands
+        raise
+    return {'run_id': run_id, 'status': 'stopping', 'delivery_id': delivery_id,
+            'admission_id': record['admission_id'], 'delivery_status': answer['status']}
+
+
 async def resolve_unknown_run(adapter, run_id, body):
     """Resolve only the exact unknown admission durably bound to an owned API run."""
     owned = run_admission(adapter, run_id)
