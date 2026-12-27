@@ -179,6 +179,28 @@ class TestExtractCacheBustingConfig:
         assert sig({}) == sig({"compression": {"threshold_tokens": default_cap}}) == default_cap
         assert sig({"compression": {"threshold_tokens": other_cap}}) == other_cap != sig({})
 
+    def test_api_retry_knobs_bust_the_cached_agent(self):
+        """The API-retry hold knobs (api_max_retries / auto_recovery_cycles /
+        offline_wait_minutes) decide the caller-visible failure behavior at build time
+        (agent_init reads them once). A config edit must therefore rebuild the resident
+        cached agent, or an operator's fail-fast edit never reaches live sessions
+        (HTPC hold incident 2026-12-27: resident session kept denominator 5)."""
+        from gateway.run import GatewayRunner
+
+        for key, edited in (("api_max_retries", 1), ("auto_recovery_cycles", 0),
+                            ("offline_wait_minutes", 0)):
+            extracted = GatewayRunner._extract_cache_busting_config({"agent": {key: edited}})
+            assert f"agent.{key}" in extracted, f"agent.{key} missing from cache-busting keys"
+            assert extracted[f"agent.{key}"] == edited
+            runtime = {"api_key": "k", "base_url": "u", "provider": "p"}
+            base = GatewayRunner._agent_config_signature(
+                "m", runtime, [], "",
+                cache_keys=GatewayRunner._extract_cache_busting_config({}))
+            edited_sig = GatewayRunner._agent_config_signature(
+                "m", runtime, [], "",
+                cache_keys=GatewayRunner._extract_cache_busting_config({"agent": {key: edited}}))
+            assert base != edited_sig, f"changing agent.{key} does not bust the agent cache"
+
     def test_legacy_checkpoints_bool_carries_defaults_for_the_other_keys(self):
         """`checkpoints: true` builds the agent with DEFAULT_CONFIG's limits (`_checkpoint_agent_kwargs`), so
         migrating to `checkpoints: {enabled: true}` must not change the signature."""
