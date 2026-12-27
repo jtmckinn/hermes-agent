@@ -187,7 +187,7 @@ from terminal_backends.environment import EnvironmentConnectionError
 # Tool description for LLM
 TERMINAL_TOOL_DESCRIPTION = """Run shell commands on the OS/shell/backend named in your environment section. The cwd and env persist between calls: activate a virtualenv or export once. Output is truncated, full text saved to a file; never pipe through head/tail just to shorten output.
 
-Foreground (default) returns when done; to wait a fixed time, sleep in the foreground, never a background or polling loop. Health-check background servers separately; use process_manage for jobs. Trust the result's "cwd" after a cd."""
+Foreground (default) returns when done. `sleep` in the foreground only for a SHORT FIXED WAIT (a settle, a cooldown) — anything you are WAITING ON (a job, a run, async state) is a background case: run it with `background=true` and `notify=true` and watch it with `process_manage`. Health-check background servers separately; use process_manage for jobs. Trust the result's "cwd" after a cd."""
 
 # Appended by tools.schemas._rewrite_terminal only when the session has the tools they name: a
 # terminal-only session must not be told to avoid its only file route. Kept last in the description
