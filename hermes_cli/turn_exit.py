@@ -36,6 +36,15 @@ def turn_exit_code(
         if reason in transient_reasons:
             from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
             return KANBAN_RATE_LIMIT_EXIT_CODE
+        if result.get("compression_deferred") and not result.get("compression_exhausted"):
+            # Soft compression deferral: the producer keeps ``failed`` False — a transient pause
+            # that self-heals when the compression cooldown lapses. Ride the same retry-later
+            # sentinel as a quota wall: the dispatcher requeues WITHOUT counting a failure and
+            # the respawn-guard cooldown outlasts the pause, so the next launch lands after it
+            # heals. Exit 0 was rejected deliberately: rc 0 while the card still runs is booked
+            # as a protocol violation with its own 3-strike budget and no spacing.
+            from hermes_cli.kanban_db import KANBAN_RATE_LIMIT_EXIT_CODE
+            return KANBAN_RATE_LIMIT_EXIT_CODE
         if reason in terminal_reasons:
             from hermes_cli.kanban_db import KANBAN_TERMINAL_PROVIDER_EXIT_CODE
             return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
