@@ -806,6 +806,24 @@ def _job_parent_context() -> str:
         return "parent unknown"
 
 
+def _job_membership(kernel32, job) -> "bool | None":
+    """Whether this process is a member of the job ``job`` (True/False), or None when the query
+    itself is unavailable/fails. A None never flips the kernel's own answer either way."""
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        kernel32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE,
+                                            ctypes.POINTER(ctypes.c_int)]
+        kernel32.IsProcessInJob.restype = wintypes.BOOL
+        flag = ctypes.c_int(0)
+        if not kernel32.IsProcessInJob(kernel32.GetCurrentProcess(), job, ctypes.byref(flag)):
+            return None
+        return bool(flag.value)
+    except (OSError, ctypes.ArgumentError, AttributeError, TypeError):
+        return None
+
+
 def attach_self_to_kill_on_close_job() -> bool:
     """Place this process in a kill-on-close job of its own. Windows-only, idempotent.
 
@@ -820,6 +838,11 @@ def attach_self_to_kill_on_close_job() -> bool:
     closes the kernel kills it with no exit path and no WER event. The line is the whole
     difference between grepping for that death and doing forensics on it (owner ruling
     2026-12-27: log-and-continue, abnormal-case-only; the success path stays at debug).
+    A successful assign is also VERIFIED: Windows 11-era multi-job builds accept the assign from
+    a process that was born inside a foreign job and leave it a member of BOTH jobs, so an
+    accepted assign that did not actually make us a member of our own job also warns and
+    returns False; what the legacy API cannot see (the foreign membership that remains) is
+    documented in the t_5a7c7277 fixtures, not silently trusted.
     """
     global _JOB_HANDLE
     if not _IS_WINDOWS or _JOB_HANDLE is not None:
@@ -843,6 +866,17 @@ def attach_self_to_kill_on_close_job() -> bool:
                 "launcher's job object and the kernel kills it when that job's handle closes; %s",
                 ctypes.get_last_error(), _job_parent_context())
             kernel32.CloseHandle(job)
+            return False
+        # Accepted is not the same as belonging. Windows 11-era builds keep a process that was
+        # born inside a foreign job in BOTH jobs: the assign returns TRUE (the multi-job era;
+        # live fixture t_5a7c7277 on the gaming PC) and the launcher's job-close still kills it.
+        # Claim only provable membership: verify we are a member of the job we just created.
+        if _job_membership(kernel32, job) is False:
+            kernel32.CloseHandle(job)
+            logger.warning(
+                "job object self-attach did not take: the assign succeeded but this process is "
+                "not a member of its own kill-on-close job; it stays killable by the launcher's "
+                "job handle; %s", _job_parent_context())
             return False
         _JOB_HANDLE = job  # keep alive for the life of the process — never close
         logger.debug("attached to kill-on-close job object")
