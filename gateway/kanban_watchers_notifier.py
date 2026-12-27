@@ -44,15 +44,20 @@ def _pin_first():
 # "status" covers dashboard drag-drop and `_set_status_direct()`.
 # ``review_requested`` wakes the origin like a block but is not one;
 # the task is not archived so later review cycles keep notifying.
-TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
+# ``skipped_nonspawnable`` (t_b551beb0): a card whose assignee names no spawnable
+# profile is invisible work, not failed work — the dispatcher buckets it every tick and
+# only the periodic liveness census ever noticed. Claim the dispatcher's one-shot event
+# so the CREATOR sees it at the moment it happens, not hours later.
+TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested", "skipped_nonspawnable")
 # Kinds that hand a decision back to the origin, which must take a turn.
-# status/archived/unblocked are bookkeeping.
-_WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
+# status/archived/unblocked are bookkeeping. ``skipped_nonspawnable`` wakes like
+# gave_up: the card advances only after the creator reassigns it or archives it.
+_WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected", "skipped_nonspawnable")
 
 
 def diagnostic_event(ev) -> bool:
     """Infrastructure attention is distinct from an explicit owner decision."""
-    if ev.kind in {"crashed", "timed_out", "gave_up"}:
+    if ev.kind in {"crashed", "timed_out", "gave_up", "skipped_nonspawnable"}:
         return True
     if ev.kind in {"blocked", "block_loop_detected"}:
         return (ev.payload or {}).get("kind") != "needs_input"
@@ -485,6 +490,37 @@ def _fmt_timed_out(ev, n) -> tuple:
     return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
 
 
+# Fleet EN fallback (t_b551beb0): the boot checkout is stock-frozen and the shim
+# bundle can serve modules but not locales, so catalog keys introduced for a NEW
+# event kind are missing there; ``t()`` miss-falls back to the raw key, which would
+# print ``gateway.kanban.*`` prose at the subscriber. New kinds word themselves
+# through this table; delete a row once the upstream PR ships its catalog keys.
+_EN_FALLBACK = {
+    "gateway.kanban.ping.skipped_nonspawnable": (
+        "🚫 {head} cannot dispatch — assignee @{assignee} is not a spawnable profile. "
+        "The card stays ready forever; reassign it to a profile id "
+        "(`hermes kanban assignees`) or archive it."
+    ),
+    "gateway.kanban.wake.skipped_nonspawnable": (
+        "assignee is not a spawnable profile; the card cannot dispatch"
+    ),
+}
+
+
+def _t_or(key: str, **kw: Any) -> str:
+    """``t(key, **kw)`` with the in-module EN fallback for kinds the stock catalog lacks."""
+    v = t(key, **kw)
+    if v != key:
+        return v
+    en = _EN_FALLBACK.get(key)
+    if en is None:
+        return v
+    try:
+        return en.format(**kw)
+    except (KeyError, IndexError, ValueError):
+        return en
+
+
 # archived / unblocked are claimed (so the cursor advances past them) but
 # intentionally silent (no formatter), and excluded from _WAKE_KINDS so they
 # never wake the creator.
@@ -501,6 +537,9 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
     "review_requested": _fmt_review_requested,
     "changes_requested": _fmt_changes_requested,
     "block_loop_detected": _fmt_block_loop_detected,
+    "skipped_nonspawnable": lambda ev, n: (
+        _t_or("gateway.kanban.ping.skipped_nonspawnable",
+              head=n.head, assignee=_payload(ev, "assignee") or "<unset>"), None, None),
 }
 
 
@@ -605,7 +644,7 @@ class _KanbanNotification:
             # for child tasks; use it only for legacy rows.
             self.session_key = sub["chat_id"] or getattr(task, "session_id", None) or ""
         # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
-        _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
+        _parts = [_t_or(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
         synth = t(
             "gateway.kanban.wake.message",
