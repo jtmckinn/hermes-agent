@@ -21,6 +21,12 @@ def kanban_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    # The CLI validates --assignee as a profile id (kanban_assignee.assignee_error,
+    # t_9da1b1a7); tests below create cards for this synthetic profile, so it must
+    # be a live profile (dir + identity marker) in this home.
+    broken_model = home / "profiles" / "broken-model"
+    broken_model.mkdir(parents=True)
+    (broken_model / "config.yaml").write_text("display:\n  interface: cli\n", encoding="utf-8")
     kb.init_db()
     return home
 

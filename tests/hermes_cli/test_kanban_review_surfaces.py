@@ -125,6 +125,11 @@ def test_review_cli_round_trip_preserves_handoff(
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    # The CLI validates --reviewer as a profile id (kanban_assignee.assignee_error,
+    # t_9da1b1a7), so the round-trip reviewer must be a live profile in this home.
+    reviewer_home = home / "profiles" / "reviewer"
+    reviewer_home.mkdir(parents=True)
+    (reviewer_home / "config.yaml").write_text("display:\n  interface: cli\n", encoding="utf-8")
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
 
