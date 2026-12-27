@@ -3737,6 +3737,11 @@ class GatewayRunner(
         ("compression", "proactive_prune_min_result_chars"),
         ("compression", "proactive_prune_min_reclaim_tokens"),
         ("compression", "min_tail_user_messages"), ("agent", "disabled_toolsets"),
+        # API-retry hold knobs are read once at agent build (agent_init); an operator's
+        # fail-fast/hold edit must rebuild the resident cached agent, not wait for a new
+        # session (HTPC hold incident 2026-12-27: resident sessions kept the old retry ladder).
+        ("agent", "api_max_retries"), ("agent", "auto_recovery_cycles"),
+        ("agent", "offline_wait_minutes"),
         ("memory", "provider"), ("checkpoints", "enabled"), ("checkpoints", "max_snapshots"),
         ("checkpoints", "max_total_size_mb"), ("checkpoints", "max_file_size_mb"))
 
