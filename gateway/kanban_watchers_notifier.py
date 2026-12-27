@@ -490,11 +490,12 @@ def _fmt_timed_out(ev, n) -> tuple:
     return t("gateway.kanban.ping.timed_out", head=n.head, span=span), None, None
 
 
-# Fleet EN fallback (t_b551beb0): the boot checkout is stock-frozen and the shim
-# bundle can serve modules but not locales, so catalog keys introduced for a NEW
-# event kind are missing there; ``t()`` miss-falls back to the raw key, which would
-# print ``gateway.kanban.*`` prose at the subscriber. New kinds word themselves
-# through this table; delete a row once the upstream PR ships its catalog keys.
+# Fleet EN last-resort (t_b551beb0): new kinds' catalog keys ride the bundle's
+# locales overlay (built from this tree's locales/ delta, installed into every
+# profile home by install.py). This table is the bare-host last resort where no
+# overlay was installed: ``t()`` miss-falls back to the raw key, which would print
+# ``gateway.kanban.*`` prose at the subscriber. Delete a row once the upstream PR
+# ships its catalog keys in the bundled ``locales/en.yaml``.
 _EN_FALLBACK = {
     "gateway.kanban.ping.skipped_nonspawnable": (
         "🚫 {head} cannot dispatch — assignee @{assignee} is not a spawnable profile. "
