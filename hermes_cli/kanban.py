@@ -23,6 +23,7 @@ from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_swarm as ks
 from hermes_cli import kanban_workflow
+from hermes_cli.kanban_assignee import assignee_error
 from hermes_cli.kanban_output import (
     _ATTACHMENT_FIELDS, _RUNS_RUN_FIELDS, _SHOW_RUN_FIELDS, _bulk_apply, _err,
     _fmt_counts, _fmt_task_line, _fmt_ts, _json_out, _obj_dict, _print_json,
@@ -360,6 +361,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
+    assignee_err = assignee_error(args.assignee, field="--assignee")
+    if assignee_err:
+        return _err(f"kanban: {assignee_err}", 2)
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
@@ -399,6 +403,14 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
         return _err(f"kanban swarm: {exc}", 2)
     if not workers:
         return _err("kanban swarm: at least one --worker is required", 2)
+    for w in workers:
+        err = assignee_error(w.profile, field="swarm --worker profile")
+        if err:
+            return _err(f"kanban: {err}", 2)
+    for flag, value in (("--verifier", args.verifier), ("--synthesizer", args.synthesizer)):
+        err = assignee_error(value, field=f"swarm {flag}")
+        if err:
+            return _err(f"kanban: {err}", 2)
     with kbc.connect_closing() as conn:
         created = ks.create_swarm(
             conn, goal=args.goal, workers=workers, verifier_assignee=args.verifier,
@@ -572,6 +584,9 @@ def _cmd_show(args: argparse.Namespace) -> int:
 
 def _cmd_assign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
+    assignee_err = assignee_error(profile, field="assign <profile>")
+    if assignee_err:
+        return _err(f"kanban: {assignee_err}", 2)
     with kbc.connect_closing() as conn:
         ok = kb.assign_task(conn, args.task_id, profile)
     return _ok_or_err(ok, f"no such task: {args.task_id}",
@@ -607,6 +622,9 @@ def _cmd_reclaim(args: argparse.Namespace) -> int:
 
 def _cmd_reassign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
+    assignee_err = assignee_error(profile, field="reassign <profile>")
+    if assignee_err:
+        return _err(f"kanban: {assignee_err}", 2)
     reclaim = bool(getattr(args, "reclaim", False))
     with kbc.connect_closing() as conn:
         ok = kb.reassign_task(conn, args.task_id, profile, reclaim_first=reclaim, reason=getattr(args, "reason", None))
@@ -1043,6 +1061,10 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
 def _cmd_request_review(args: argparse.Namespace) -> int:
     tid = args.task_id
     summary = _stripped_or_none(getattr(args, "summary", None))
+    reviewer = getattr(args, "reviewer", None)
+    reviewer_err = assignee_error(reviewer, field="request-review --reviewer")
+    if reviewer_err:
+        return _err(f"kanban: {reviewer_err}", 2)
     metadata, rc = _parse_metadata_flag(getattr(args, "metadata", None))
     if rc:
         return rc
@@ -1054,7 +1076,7 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
         if gate_err:
             return _err(gate_err)
         ok, reason = kb.request_review(
-            conn, tid, summary=summary, metadata=metadata, reviewer=getattr(args, "reviewer", None),
+            conn, tid, summary=summary, metadata=metadata, reviewer=reviewer,
             expected_run_id=_worker_run_id_for(tid), force=bool(getattr(args, "force", False)), with_reason=True)
         if not ok:
             return _err(f"cannot request review for {tid}: {reason or 'not running/ready?'}")

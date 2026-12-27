@@ -335,6 +335,11 @@ class TestCLI:
 
     def test_per_board_task_isolation_via_cli(self, tmp_path):
         env = {"HERMES_HOME": str(tmp_path)}
+        # CLI now validates --assignee as a profile id (t_9da1b1a7); 'dev' is this
+        # test's synthetic assignee, so make it a live profile in this home.
+        dev = tmp_path / "profiles" / "dev"
+        dev.mkdir(parents=True)
+        (dev / "config.yaml").write_text("display:\n  interface: cli\n", encoding="utf-8")
         assert _cli(["boards", "create", "projA"], env_extra=env).returncode == 0
         assert _cli(["boards", "create", "projB"], env_extra=env).returncode == 0
 

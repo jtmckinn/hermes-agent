@@ -28,6 +28,11 @@ def kanban_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    # CLI now validates --assignee as a profile id (t_9da1b1a7); 'baxter' below is the
+    # body-file test's synthetic assignee, so make it a live profile in this home.
+    baxter = home / "profiles" / "baxter"
+    baxter.mkdir(parents=True)
+    (baxter / "config.yaml").write_text("display:\n  interface: cli\n", encoding="utf-8")
     kb.init_db()
     return home
 
