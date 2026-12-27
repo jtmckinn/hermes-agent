@@ -25,8 +25,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from run_agent import AIAgent
 
-from agent.compaction.turn_compaction_guard import TurnCompactionGuard
-from agent.turn_preflight import PreflightGateVerdict, run_preflight_compression
+from agent.compaction.turn.compaction_guard import TurnCompactionGuard
+from agent.compaction.turn.preflight import PreflightGateVerdict, run_preflight_compression
 
 # A payload big enough to be unmistakably "the un-summarised body" if it reaches the
 # provider, and small enough to stay inside the fixture's 262k-token window.
