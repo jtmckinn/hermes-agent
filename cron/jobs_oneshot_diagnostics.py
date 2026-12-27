@@ -1,5 +1,7 @@
-"""Operator-visible traces left in a job's output dir when the due scan or the dispatch-limit
-guard removes a one-shot that never completed (``cron/jobs.py`` late-imports these)."""
+"""Operator-visible traces left when the due scan or the dispatch-limit guard removes a
+one-shot that never completed (``cron/jobs.py`` late-imports these): a diagnostic file in the
+job's output dir, and for a past-grace retire also ONE owner-lane notice through the durable
+delivery queue (file traces alone reach no one)."""
 import logging
 from typing import Any
 
@@ -75,3 +77,40 @@ def write_missed(job: dict[str, Any], next_run: str) -> None:
         "without running; recreate it (or use the Run button) to "
         "schedule it again.\n",
         "missed-oneshot")
+
+
+def notify_retired_oneshot(job: dict[str, Any], next_run: str) -> None:
+    """Queue ONE owner-lane notice when a past-grace one-shot is retired (t_9e7ba361).
+
+    The output-dir diagnostic and the ``missed ×1`` ledger row are invisible to the job's
+    owner: nothing on the retire path delivers, so a self-rescheduling one-shot chain stopped
+    silently whenever the scheduler was down past the grace window (agentops 2026-12-20: three
+    days unnoticed). Queue the notice through the durable delivery queue keyed by the job id
+    (``<job_id>:oneshot-retired``): the queue's INSERT-OR-IGNORE + tombstones make it exactly
+    one per job id even across persist retries or a recreated id. ``for_failure=True`` routes
+    it the failure lane — ``failure_deliver`` when the job carries one, else ``deliver`` — and
+    keeps it out of the run-outcome bookkeeping a retired job no longer has. A ``local`` job
+    has no lane: the gateway drain settles the row silently. Best-effort: a queue failure must
+    never break the due scan (the file trace and ledger row already recorded the retire).
+    """
+    from cron.delivery_queue import enqueue
+
+    job_id = str(job.get("id") or "")
+    if not job_id:
+        return
+    content = (
+        "One-shot cron job retired without running\n\n"
+        f"- job: {job.get('name') or job_id}\n"
+        f"- job id: {job_id}\n"
+        f"- scheduled run time: {next_run}\n"
+        "- reason: the run time passed more than the grace window while the scheduler was\n"
+        "  down, and catch-up is off for this job.\n\n"
+        "If this job was the next link of a checkpoint chain, the chain has stopped. To keep\n"
+        "downtime from ending a chain: recreate the follow-up now, and create future links\n"
+        "with `--catch-up on`, or use a recurring job for open-ended checks.\n"
+    )
+    try:
+        enqueue(f"{job_id}:oneshot-retired", dict(job), content, for_failure=True)
+    except Exception:
+        logger.warning("Job '%s': could not queue the retired-oneshot notice",
+                       job_id, exc_info=True)
