@@ -122,12 +122,14 @@ def retire_expired_oneshot(d: Any) -> bool:
     (``catch_up: true``); otherwise it never fires (create/update/resume reject such schedules and
     recovery never revives them). With no claim stamped, retire it with a diagnostic and a
     ``missed ×1`` ledger row (never silently delete). A claim may mean a run is still in flight
-    elsewhere — skip but keep the record so its mark_job_run can land."""
+    elsewhere — skip but keep the record so its mark_job_run can land. A real retire also queues
+    one owner-lane notice (``notify_retired_oneshot``): file traces alone left chains dead and
+    silent."""
     from cron import store_health
     from cron.jobs import (
         ONESHOT_GRACE_SECONDS, _current_cron_store, _elapsed_seconds, record_cron_missed)
     from cron.dispatch_hold import grace_starts_at
-    from cron.jobs_oneshot_diagnostics import write_missed
+    from cron.jobs_oneshot_diagnostics import notify_retired_oneshot, write_missed
 
     if _elapsed_seconds(d.scan.now, d.next_run_dt) <= ONESHOT_GRACE_SECONDS:
         return False
@@ -156,4 +158,7 @@ def retire_expired_oneshot(d: Any) -> bool:
         d.scan.on_saved.append(lambda job=d.job: record_cron_missed(job))
         d.scan.on_saved.append(lambda job=d.job, first=d.next_run: _book_missed(
             job, 1, first, "one-shot past its grace window; catch-up off", capped=False))
+        # The file trace and ledger row reach no one: tell the job's failure lane its
+        # one-shot died (idempotent per job id; see notify_retired_oneshot).
+        d.scan.on_saved.append(lambda job=d.job, first=d.next_run: notify_retired_oneshot(job, first))
     return True
