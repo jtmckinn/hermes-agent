@@ -847,7 +847,10 @@ def _terminate_bound_worker_sessions(
         return rows
     # ``current_run_id`` at this instant IS the successor for a card a new run has
     # already taken; for a card still held by the reclaimed run it names the run
-    # that continues to own it.
+    # that continues to own it. It is legitimately NULL for ``kanban_respawn``:
+    # ``_orphan_spawn_gate`` runs before the successor is claimed, so no successor
+    # run id exists yet at the teardown instant (t_9967a377; do not reorder the
+    # gate to fill it). ``terminal_worker_reap`` normally names the successor.
     try:
         successor = _kb._current_run_id(conn, task_id)
     except Exception:  # health: allow BLE001 -- naming context must never change the termination outcome

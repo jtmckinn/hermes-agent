@@ -501,6 +501,21 @@ def _preserved_record(entry: dict[str, Any], profile_home: str = "") -> dict[str
     }
 
 
+# Identity fields ``bind_worker_fence`` writes into the active record. The
+# dispatcher's teardown event (``reclaimed_worker_session_terminated``,
+# t_96759dd4) names the session from the *terminal receipt* only — the active
+# file is unlinked at the same instant — so every terminal receipt writer must
+# copy these fields verbatim or the event logs ``session_id=null`` (t_9967a377).
+# Empty/absent values are omitted so a receipt from an old bind loads with
+# exactly the keys its writer knew about.
+_RECEIPT_IDENTITY_FIELDS = ("session_id", "execution_id", "task_id", "run_id", "profile_home")
+
+
+def _carried_identity(data: dict[str, Any]) -> dict[str, Any]:
+    """The session-identity fields an active fence record carries, for the terminal receipt."""
+    return {key: data[key] for key in _RECEIPT_IDENTITY_FIELDS if data.get(key)}
+
+
 def release_worker_fence() -> bool:
     """Write a durable clean-release receipt before removing active state."""
     global _state
@@ -525,6 +540,7 @@ def release_worker_fence() -> bool:
                 "status": "clean_release",
                 "worker_identity": identity,
                 "released_at": time.time(),
+                **_carried_identity(data),
                 "preserved": [
                     _preserved_record(entry, data.get("profile_home", ""))
                     for entry in data.get("entries", {}).values()
@@ -1037,6 +1053,16 @@ def terminate_bound_worker_sessions(
     from that call: a session is signalled only once that call returned a durable
     terminal receipt for that exact incarnation, i.e. it provably cannot start new
     fence-owned work. Never raises — every input yields exactly one named row.
+
+    Session naming (t_9967a377): the worker-bound identity fields
+    (``session_id``/``task_id``/``run_id``/``execution_id``/``profile_home``) live
+    in the active fence file, which the writers unlink at the same instant they
+    publish the terminal receipt — so the receipt is the only carrier the event
+    can read, and all three receipt writers copy the fields present at bind time.
+    Receipts written before that carry no such keys and still load (every read is
+    ``.get``-tolerant); their rows name the run at worst, never crash the reap.
+    ``board`` stays in the read list for forward compatibility; the event already
+    lives inside the owning board's own database.
     """
     rows: list[dict[str, Any]] = []
     for identity, fence in fences:
@@ -1069,8 +1095,13 @@ def terminate_bound_worker_sessions(
             receipt_path = _receipt_path(pid, start_ticks)
             if receipt_path.exists():
                 receipt = _load_object(receipt_path)
-                for key in ("session_id", "task_id", "run_id", "profile", "board"):
-                    if receipt.get(key) is not None:
+                # Fill-only: the dispatcher annotates ``run_id``/``task_id`` from
+                # the database (typed), which outranks the bind-time string the
+                # fence recorded; the receipt is the sole carrier for the
+                # session-side fields the dispatcher never sees.
+                for key in ("session_id", "task_id", "run_id", "execution_id",
+                            "profile_home", "profile", "board"):
+                    if row.get(key) is None and receipt.get(key) is not None:
                         row[key] = receipt.get(key)
         except Exception:  # health: allow BLE001 -- naming context is optional; the kill decision already holds
             pass
@@ -1133,6 +1164,7 @@ def fence_lost_worker(
                 terminal = {
                     "version": FENCE_VERSION, "status": "fenced", "worker_identity": target,
                     "fenced_at": time.time(), "reason": reason, "prior_boot": True,
+                    **_carried_identity(data),
                     "preserved": [],
                 }
                 _atomic_write(receipt_path, terminal)
@@ -1196,6 +1228,7 @@ def fence_lost_worker(
                 terminal = {
                     "version": FENCE_VERSION, "status": "fenced", "worker_identity": target,
                     "fenced_at": time.time(), "reason": reason,
+                    **_carried_identity(data),
                     "fenced": summary["fenced"], "preserved": summary["preserved"],
                 }
                 _atomic_write(receipt_path, terminal)

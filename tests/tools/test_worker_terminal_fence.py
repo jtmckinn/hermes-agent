@@ -536,25 +536,32 @@ def test_terminal_worker_reap_fences_orphan_before_clearing_evidence(conn, fence
             orphan.wait()
 
 
-def _live_bound_session_with_fence(kbd, conn, task_id, fence_home, bound: subprocess.Popen):
+def _live_bound_session_with_fence(kbd, conn, task_id, fence_home, bound: subprocess.Popen,
+                                   session_id: str = "s-bound-session"):
     """Model the t_96759dd4 shape: the submitter is gone, the bound SESSION lives.
 
     The run row carries the dispatcher submitter pid; the ``worker_bound`` event
     carries the run-scoped bound interpreter (the session process) whose fence is
-    the only thing containing its terminals.
+    the only thing containing its terminals. The active fence record carries the
+    bind-time identity fields exactly as ``bind_worker_fence`` writes them, so a
+    teardown event must name the session (t_9967a377).
     """
     from hermes_cli import kanban_db as kb
     from gateway.status import get_process_start_time
     submitter = subprocess.Popen(["sleep", "0.2"])
     ticks = get_process_start_time(bound.pid)
     assert ticks is not None
+    run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
     (fence_home / f"{bound.pid}-{int(ticks)}.json").write_text(json.dumps({
         "version": 2, "state": "active", "worker_pid": bound.pid,
         "worker_start_ticks": int(ticks), "boot_id": wtf._live_boot_id(),
-        "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"), "entries": {},
+        "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
+        "profile_home": str(Path.home()), "session_id": session_id,
+        "execution_id": "e-bound-exec", "task_id": task_id,
+        "run_id": str(run_id),
+        "entries": {},
     }))
     kbd._set_worker_pid(conn, task_id, submitter.pid)
-    run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
     kb._append_event(conn, task_id, "worker_bound", {
         "pid": bound.pid, "fence_version": 2, "start_ticks": int(ticks),
         "boot_id": wtf._live_boot_id(),
@@ -587,6 +594,10 @@ def test_spawn_gate_terminates_live_bound_session_of_superseded_run(conn, fence_
         assert payload["reason"] == "kanban_respawn"
         assert [item["pid"] for item in payload["sessions"]] == [bound.pid]
         assert payload["sessions"][0]["run_id"] == old_run
+        # t_9967a377: the teardown event must name the session carried by the
+        # active fence, not just the pid — receipts keep the bind-time identity.
+        assert payload["sessions"][0]["session_id"] == "s-bound-session"
+        assert payload["sessions"][0]["task_id"] == tid
     finally:
         if _alive(bound.pid):
             bound.kill()
@@ -627,6 +638,8 @@ def test_terminal_reap_terminates_live_bound_session_and_names_successor(conn, f
         assert payload["reclaimed_run_id"] == old_run
         assert payload["successor_run_id"] == second.current_run_id
         assert payload["sessions"][0]["pid"] == bound.pid
+        # t_9967a377: the reap path names the session too (same receipt carrier).
+        assert payload["sessions"][0]["session_id"] == "s-bound-session"
     finally:
         if _alive(bound.pid):
             bound.kill()
@@ -971,6 +984,96 @@ def test_clean_release_receipt_distinguishes_absence_from_lost_state(fence_home)
     released = wtf.fence_lost_worker(os.getpid(), **_worker_identity(), reason="after-clean-release")
     assert released.get("receipt") == "clean_release"
     assert not released.get("error")
+
+
+def test_terminal_receipts_carry_bind_identity(fence_home):
+    """Every terminal receipt writer keeps the active fence's session identity.
+
+    The dispatcher's ``reclaimed_worker_session_terminated`` event reads only the
+    durable receipt — the active file is unlinked at the same instant — so a
+    dropped field here is an unnameable session in every board's history
+    (t_9967a377: 93/93 events logged session_id=null). Covers all three writers:
+    ``clean_release``, normal ``fenced``, and prior-boot ``fenced``.
+    """
+    # 1. clean_release writer (release_worker_fence).
+    assert wtf.bind_worker_fence(
+        {"session_id": "s-clean", "execution_id": "e-clean"},
+        home=str(Path.home()), task_id="t-clean", run_id=77,
+    )
+    assert wtf.release_worker_fence()
+    receipt = json.loads(next(fence_home.glob("receipts/*.json")).read_text(encoding="utf-8"))
+    assert receipt["status"] == "clean_release"
+    assert receipt["session_id"] == "s-clean" and receipt["execution_id"] == "e-clean"
+    assert receipt["task_id"] == "t-clean" and receipt["run_id"] == "77"
+    assert receipt["profile_home"] == str(Path.home())
+
+    # 2. normal fenced writer (fence_lost_worker closing an active fence).
+    assert wtf.bind_worker_fence(
+        {"session_id": "s-fenced", "execution_id": "e-fenced"},
+        home=str(Path.home()), task_id="t-fenced", run_id=78,
+    )
+    result = wtf.fence_lost_worker(os.getpid(), **_worker_identity(), reason="test_loss")
+    assert result.get("receipt") == "fenced" and not result.get("error")
+    receipt = json.loads(next(fence_home.glob("receipts/*.json")).read_text(encoding="utf-8"))
+    assert receipt["session_id"] == "s-fenced" and receipt["task_id"] == "t-fenced"
+
+    # 3. prior-boot fenced writer.
+    path = fence_home / f"{os.getpid()}-2.json"
+    path.write_text(json.dumps({
+        "version": 2, "state": "active", "worker_pid": os.getpid(),
+        "worker_start_ticks": 2, "boot_id": "previous-boot",
+        "clock_ticks_per_second": os.sysconf("SC_CLK_TCK"),
+        "session_id": "s-prior", "execution_id": "e-prior", "task_id": "t-prior",
+        "run_id": "79", "profile_home": str(Path.home()), "entries": {},
+    }), encoding="utf-8")
+    result = wtf.fence_lost_worker(
+        os.getpid(), start_ticks=2, boot_id="previous-boot",
+        clock_ticks_per_second=os.sysconf("SC_CLK_TCK"), reason="test_loss",
+    )
+    assert result.get("receipt") == "fenced"
+    receipt = json.loads((fence_home / "receipts" / f"{os.getpid()}-2.json")
+                         .read_text(encoding="utf-8"))
+    assert receipt.get("prior_boot") is True
+    assert receipt["session_id"] == "s-prior" and receipt["run_id"] == "79"
+
+
+def test_terminate_bound_sessions_names_identity_from_receipt(fence_home, monkeypatch):
+    """The receipt is the teardown event's only carrier; old receipts still load (t_9967a377)."""
+    monkeypatch.setattr(wtf, "_terminate_session_identity", lambda identity: "killed")
+    fence = {"receipt": "fenced"}
+
+    # Pre-identity (old-shape) receipt: loads, keeps the passed-in run naming,
+    # session stays null — never a crash on a missing key.
+    old_pid, old_ticks = 9999998, 4242
+    old_receipt = wtf._receipt_path(old_pid, old_ticks)
+    old_receipt.parent.mkdir(parents=True, exist_ok=True)
+    old_receipt.write_text(json.dumps({
+        "version": 2, "status": "fenced",
+        "worker_identity": {"pid": old_pid, "start_ticks": old_ticks},
+    }), encoding="utf-8")
+    rows = wtf.terminate_bound_worker_sessions(
+        [({"pid": old_pid, "start_ticks": old_ticks, "run_id": 11}, fence)],
+        reason="terminal_worker_reap",
+    )
+    assert rows[0]["outcome"] == "killed"
+    assert rows[0]["session_id"] is None and rows[0]["run_id"] == 11
+
+    # New-shape receipt carrying the bind identity: every field lands on the row.
+    new_pid, new_ticks = 9999997, 4243
+    wtf._receipt_path(new_pid, new_ticks).write_text(json.dumps({
+        "version": 2, "status": "fenced",
+        "worker_identity": {"pid": new_pid, "start_ticks": new_ticks},
+        "session_id": "s-named", "task_id": "t-9", "run_id": "12",
+        "execution_id": "e-9", "profile_home": str(Path.home()),
+    }), encoding="utf-8")
+    rows = wtf.terminate_bound_worker_sessions(
+        [({"pid": new_pid, "start_ticks": new_ticks}, fence)], reason="kanban_respawn",
+    )
+    assert rows[0]["outcome"] == "killed"
+    assert rows[0]["session_id"] == "s-named"
+    assert rows[0]["task_id"] == "t-9" and rows[0]["run_id"] == "12"
+    assert rows[0]["execution_id"] == "e-9"
+    assert rows[0]["profile_home"] == str(Path.home())
 
 
 def test_fence_files_are_owner_only_and_never_persist_raw_command(fence_home):
