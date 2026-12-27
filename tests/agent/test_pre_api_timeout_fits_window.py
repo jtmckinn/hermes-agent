@@ -121,7 +121,7 @@ def _verdict(agent):
 
 
 def _run_gate(agent, v, *, pressure=96_370, provider_overflow_preflight=False):
-    with patch("agent.turn_preflight.ensure_compression_feasibility_checked"):
+    with patch("agent.compaction.turn.preflight.ensure_compression_feasibility_checked"):
         return run_preflight_compression(
             agent,
             v,
