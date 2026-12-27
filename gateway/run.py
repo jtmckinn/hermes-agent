@@ -4678,6 +4678,24 @@ def _guard_corrupt_user_config() -> None:
         raise SystemExit(2) from exc
 
 
+def _attach_kill_on_close_job_or_warn() -> bool:
+    """Boot step: join our own kill-on-close job (Windows); when a launcher already holds this
+    process in ITS job, say so ONCE in gateway.log. A refusal means the kernel can kill this
+    gateway with no exit path and no WER event when that launcher's job handle closes — the one
+    fact that separates those deaths from OOM/SIGKILL in the lifecycle ledger. The hermes_cli
+    warning alone would never appear here: gateway.log carries gateway-component record names
+    only (t_5a7c7277, owner ruling 2026-12-27: log-and-continue, abnormal-case-only)."""
+    from hermes_cli.process_identity import attach_self_to_kill_on_close_job
+
+    attached = attach_self_to_kill_on_close_job()
+    if sys.platform == "win32" and not attached:
+        logger.warning(
+            "job object self-attach refused: this gateway runs inside its launcher's job object "
+            "and can be killed with it without an exit path; see 'self-attach refused' in "
+            "errors.log for the parent process")
+    return attached
+
+
 def main():
     """CLI entry point for the gateway."""
     # Before any config-dependent startup (watchdog, DB opens, provider resolution).
@@ -4691,9 +4709,10 @@ def main():
 
     def _register_identity() -> None:
         # Ledger registration + Windows job-object attach so update-time reapers can identify this gateway.
-        from hermes_cli.process_identity import attach_self_to_kill_on_close_job, register_self
+        from hermes_cli.process_identity import register_self
+
         register_self("gateway")
-        attach_self_to_kill_on_close_job()
+        _attach_kill_on_close_job_or_warn()
 
     def _arm_watchdog() -> None:
         # Armed before config load / DB opens so a pre-loop deadlock is respawned by the supervisor instead

@@ -788,6 +788,24 @@ def _kill_process_tree_windows(proc) -> None:
             pass
 
 
+def _job_parent_context() -> str:
+    """Best-effort ``parent pid=N name=X`` for the process that launched this one. Printed on a
+    job-membership refusal so the boot self-reports WHICH launcher's job it lives in — the fact
+    that separates a job-killed gateway from OOM/SIGKILL in the lifecycle ledger (t_5a7c7277).
+    Diagnostic-only: any psutil failure degrades to ``parent unknown``, never raises."""
+    try:
+        import psutil
+    except ImportError:
+        return "parent unknown"
+    try:
+        parent = psutil.Process(os.getpid()).parent()
+        if parent is None:
+            return "parent unknown"
+        return f"parent pid={parent.pid} name={parent.name()}"
+    except (psutil.Error, OSError):  # psutil's own error class + pid/syscall failures
+        return "parent unknown"
+
+
 def attach_self_to_kill_on_close_job() -> bool:
     """Place this process in a kill-on-close job of its own. Windows-only, idempotent.
 
@@ -796,6 +814,12 @@ def attach_self_to_kill_on_close_job() -> bool:
     browser the dashboard opens must outlive the dashboard), and ``CREATE_BREAKAWAY_FROM_JOB``
     children (gateway relaunch during update, detached watchers) escape exactly as before. A child
     that must die with this process is owned through :func:`spawn_owned`.
+
+    A refusal is abnormal and logs ONE warning line naming the launcher's process: the process
+    then keeps living inside that parent's kill-on-close job, and when the parent's job handle
+    closes the kernel kills it with no exit path and no WER event. The line is the whole
+    difference between grepping for that death and doing forensics on it (owner ruling
+    2026-12-27: log-and-continue, abnormal-case-only; the success path stays at debug).
     """
     global _JOB_HANDLE
     if not _IS_WINDOWS or _JOB_HANDLE is not None:
@@ -814,14 +838,17 @@ def attach_self_to_kill_on_close_job() -> bool:
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         job = new_kill_on_close_job(0x0800 | 0x1000)  # BREAKAWAY_OK | SILENT_BREAKAWAY_OK
         if not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
-            logger.debug("job object self-attach refused: winerror %s", ctypes.get_last_error())
+            logger.warning(
+                "job object self-attach refused (winerror %s): this process stays inside the "
+                "launcher's job object and the kernel kills it when that job's handle closes; %s",
+                ctypes.get_last_error(), _job_parent_context())
             kernel32.CloseHandle(job)
             return False
         _JOB_HANDLE = job  # keep alive for the life of the process — never close
         logger.debug("attached to kill-on-close job object")
         return True
     except Exception:
-        logger.debug("job object self-attach failed", exc_info=True)
+        logger.warning("job object self-attach failed", exc_info=True)
         return False
 
 
@@ -860,7 +887,10 @@ def _bind_owned_child(proc: subprocess.Popen) -> None:
     try:
         assign_to_job(_owned_children_job(), proc)
     except OSError as exc:
-        logger.debug("owned child %s not bound to the owned-children job: %s", proc.pid, exc)
+        # Abnormal: an unbound owned child may outlive this process — the exact orphan class the
+        # job exists to prevent. Visible without debug, like every other job-membership refusal.
+        logger.warning("owned child %s not bound to the owned-children job (it may outlive this "
+                       "process): %s", proc.pid, exc)
     resume_suspended_child(proc)
 
 
