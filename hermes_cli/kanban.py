@@ -783,8 +783,27 @@ def _cmd_claim(args: argparse.Namespace) -> int:
             if existing.status in ("ready", "review") and (holder := kbw.workspace_holder(conn, args.task_id)):
                 return _err(f"cannot claim {args.task_id}: the worker of {holder} is still in the same directory "
                             f"({existing.workspace_path})")
+            detail = ""
+            if existing.status == "ready":
+                # A ready, unlocked card that still refused the claim was denied by an
+                # admission guard (per-profile lane cap / census failure) — name the
+                # reason instead of printing a status line that reads like a lost race.
+                row = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'claim_rejected' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (args.task_id,),
+                ).fetchone()
+                try:
+                    rej = json.loads(row["payload"]) if row and row["payload"] else {}
+                except (TypeError, ValueError):
+                    rej = {}
+                if rej.get("reason") in {"CAP_NOT_HOLDING", "CENSUS_ERROR"}:
+                    detail = (
+                        f" ({rej['reason']}: lane={rej.get('lane')} cap={rej.get('cap')} "
+                        f"live={rej.get('live', '?')})"
+                    )
             return _err(f"cannot claim {args.task_id}: status={existing.status} "
-                        f"lock={existing.claim_lock or '(none)'}")
+                        f"lock={existing.claim_lock or '(none)'}{detail}")
         workspace = kbw.resolve_workspace(task)
         kbw.set_workspace_path(conn, task.id, str(workspace))
     print(f"Claimed {task.id}\nWorkspace: {workspace}")

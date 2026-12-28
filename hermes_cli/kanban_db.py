@@ -2120,6 +2120,49 @@ def _claim_and_open_run(
     return run_id
 
 
+def _lane_admission_refusal(
+    conn: sqlite3.Connection, task_id: str, lock: str, *, source_status: str,
+) -> Optional[dict]:
+    """CAP_NOT_HOLDING guard for explicit (unticked) claims.
+
+    Lane caps were enforced only at tick selection; an explicit claim (the
+    ``hermes kanban claim`` CLI, a dashboard claim, or any library caller)
+    reached ``claim_task`` with no census, so a cap-1 lane could hold two
+    live workers while the dispatcher tick truthfully refused a third. The
+    verdict comes from
+    :func:`hermes_cli.kanban_db_dispatch.lane_admission_verdict`; this
+    wrapper adds the one log line naming lane, cap, live count, occupant
+    task#run ids and claimer, and fails CLOSED when even the verdict
+    helper cannot run.
+    """
+    try:
+        assignee = conn.execute(
+            "SELECT assignee FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+    except sqlite3.Error:
+        assignee = None
+    if assignee is None or not assignee["assignee"]:
+        return None
+    try:
+        from hermes_cli.kanban_db_dispatch import lane_admission_verdict
+
+        verdict = lane_admission_verdict(conn, task_id=task_id, assignee=assignee["assignee"])
+    except Exception as exc:  # health: allow BLE001 -- a dead seam must not admit blind
+        verdict = {"reason": "CENSUS_ERROR", "lane": assignee["assignee"], "error": str(exc)[:200]}
+    if verdict is None:
+        return None
+    verdict.setdefault("lane", assignee["assignee"])
+    verdict["claimer"] = lock
+    _log.warning(
+        "kanban %s: lane=%s cap=%s live=%s occupants=%s claimer=%s task=%s source=%s — claim refused",
+        verdict.get("reason", "CAP_NOT_HOLDING"), verdict.get("lane"), verdict.get("cap"),
+        verdict.get("live"),
+        ",".join(f"{o['task']}#{o['run']}" for o in verdict.get("occupants", [])) or "-",
+        lock, task_id, source_status,
+    )
+    return verdict
+
+
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
@@ -2144,6 +2187,10 @@ def claim_task(
                 "WHERE id = ? AND status = 'ready'", (task_id,),
             )
             _append_event(conn, task_id, "claim_rejected", {"reason": "parents_not_done"})
+            return None
+        refusal = _lane_admission_refusal(conn, task_id, lock, source_status="ready")
+        if refusal is not None:
+            _append_event(conn, task_id, "claim_rejected", refusal)
             return None
         # Close a leaked prior run so the CAS below doesn't strand it.
         _reclaim_dangling_run(
@@ -2180,6 +2227,10 @@ def claim_review_task(
                     conn, task_id, "dependency_wait",
                     {"reason": "parent_reopened", "source_status": "review"},
                 )
+            return None
+        refusal = _lane_admission_refusal(conn, task_id, lock, source_status="review")
+        if refusal is not None:
+            _append_event(conn, task_id, "claim_rejected", {**refusal, "source_status": "review"})
             return None
         run_id = _claim_and_open_run(
             conn, task_id, "review", lock, expires, now, event_extra={"source_status": "review"},

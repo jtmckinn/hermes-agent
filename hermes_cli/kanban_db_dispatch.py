@@ -1721,6 +1721,56 @@ def resolve_dispatch_caps(max_spawn: Optional[int] = None) -> dict:
             "default_assignee": a.strip() or None if isinstance(a := cfg.get("default_assignee"), str) else None}
 
 
+def lane_admission_verdict(
+    conn: sqlite3.Connection, *, task_id: str, assignee: str,
+) -> Optional[dict]:
+    """CAP_NOT_HOLDING verdict for one explicit (unticked) claim.
+
+    The per-profile cap (#21582) is enforced at tick selection; the claim
+    primitives carry no capacity concept, so any explicit claim — the
+    ``hermes kanban claim`` CLI, a dashboard claim, or a library caller —
+    could admit a worker into a lane the dispatcher tick would refuse.
+    This is the admission-leg seam check, and it is idempotent for the
+    ticked claim: it counts the lane's OTHER running rows (the claiming
+    task is not ``running`` yet, so the tick's own claim never counts
+    itself) and admits exactly when the tick's selection would have.
+
+    Occupancy is the same population the tick census uses: ``running``
+    rows for this assignee on this board. Assignees the tick cannot spawn
+    (not a profile) were never cap-checked on the tick path either, so
+    they are not capped here either. Fails CLOSED on census read errors:
+    an unprovable lane is not an empty lane. Returns None to admit, else
+    the refusal payload (recorded verbatim as the ``claim_rejected``
+    event).
+    """
+    try:
+        cap = _positive_int(_kanban_config().get("max_in_progress_per_profile"), 0) or None
+        if cap is None:
+            return None  # no per-profile cap configured: the tick wouldn't cap either
+        exists = _profile_exists_fn()
+        if exists is not None and not exists(assignee):
+            return None  # control-plane lane: the tick neither spawns nor caps it
+        try:
+            occupants = [
+                {"task": r["id"], "run": r["current_run_id"]}
+                for r in conn.execute(
+                    "SELECT id, current_run_id FROM tasks "
+                    "WHERE status = 'running' AND assignee = ? AND id != ?",
+                    (assignee, task_id),
+                )
+            ]
+            live = len(occupants)
+        except Exception as exc:
+            return {"reason": "CENSUS_ERROR", "lane": assignee, "cap": cap,
+                    "error": str(exc)[:200]}
+        if live >= cap:
+            return {"reason": "CAP_NOT_HOLDING", "lane": assignee, "cap": cap,
+                    "live": live, "occupants": occupants[:50]}
+        return None
+    except Exception as exc:  # health: allow BLE001 -- fail CLOSED: an unprovable lane is not empty
+        return {"reason": "CENSUS_ERROR", "lane": assignee, "error": str(exc)[:200]}
+
+
 def count_running_tasks(conn: sqlite3.Connection) -> int:
     """Number of tasks in ``status='running'``.
 
