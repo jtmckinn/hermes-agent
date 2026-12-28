@@ -361,6 +361,68 @@ def live_discovery():
     return checks, "gateway pid %d exe %s; %d interpreters discovered" % (pid, gateway_exe, len(found))
 
 
+def store_digest_scenario():
+    """t_4645e54d: our .pth inside pm's managed Python must not read as damage (which makes any sync
+    re-extract the shared tree), and real damage must still read as damage. Drives the checkout's real
+    pm against a synthetic store (HERMES_RUNTIME_DIR); the live store is never opened."""
+    checks, home = [], Path.home() / ".hermes"
+    ck = home / "hermes-agent"
+    if not (ck / "pm" / "store.py").is_file():
+        return checks
+    root = Path(tempfile.mkdtemp(prefix="fleet-shims-digest-")).resolve()
+    try:
+        lib = root / "tools" / "python-9.9-test" / "lib" / "python3.14"
+        (lib / "site-packages").mkdir(parents=True)
+        (lib / "os.py").write_text("stock\n")
+        spec = importlib.util.spec_from_file_location("fleet_shim_install", INSTALL)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        exe = mod.resolve_launcher(ck / ".hermes" / "bin" / "hermes")[0]
+        env = dict(os.environ, HERMES_RUNTIME_DIR=str(root / "tools"))
+        digest = ("import sys; sys.path.insert(0, sys.argv[1]); from pathlib import Path; "
+                  "from pm.store import tree_digest; print(tree_digest(Path(sys.argv[2])))")
+
+        def tree():
+            return run([exe, "-I", "-B", "-c", digest, str(ck), str(lib.parent.parent)]).stdout.strip()
+
+        facts = root / "tools" / "facts.json"
+        row = {"entry": "python-9.9-test", "version": "9.9", "env": {"PATH": ["{{store}}/python-9.9-test/bin"]},
+               "target": "linux-x64", "artifacts": ["a" * 64], "digest": tree(), "owners": ["other-install"]}
+        facts.write_text(json.dumps({"schema": 1, "packages": {"python": row}}))
+
+        def settle():
+            r = run([sys.executable, str(INSTALL), "--settle-store"], env=env)
+            return r.returncode, r.stdout + r.stderr, json.loads(facts.read_text())["packages"]["python"]
+
+        rc, out, got = settle()
+        checks.append(("digest/untouched tree is left alone", rc == 0 and got == row, out[-200:]))
+        pth = lib / "site-packages" / "fleet_core_shims.pth"
+        pth.write_text(mod.pth_text(mod.home()))
+        checks.append(("digest/red: our .pth reads as damage to pm", tree() != row["digest"], ""))
+        rc, out, got = settle()
+        same = {k: v for k, v in got.items() if k not in ("digest", "owners")} == \
+            {k: v for k, v in row.items() if k not in ("digest", "owners")}
+        checks.append(("digest/green: settled, rest of the row and its owners kept",
+                       rc == 0 and got["digest"] == tree() and same and "other-install" in got["owners"], out[-200:]))
+        settled = got
+        (lib / "os.py").write_text("damaged\n")
+        rc, out, got = settle()
+        checks.append(("digest/damaged stdlib is never blessed", rc == 3 and got == settled, out[-200:]))
+        (lib / "os.py").write_text("stock\n")
+        facts.write_text(json.dumps({"schema": 1, "packages": {"python": row}}))
+        pth.write_text(mod.pth_text(mod.home()) + "import evil\n")
+        rc, out, got = settle()
+        checks.append(("digest/an edited .pth is never blessed", rc == 3 and got == row, out[-200:]))
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    return checks
+
+
+def test_store_digest_covers_only_our_pth():
+    failed = [c for c in store_digest_scenario() if not c[1]]
+    assert not failed, "\n".join("  %s: %s" % (s, d) for s, _, d in failed)
+
+
 def test_red_green_anchor_scenario():
     failed = [c for c in scenario() if not c[1]]
     assert not failed, "failing stages:\n" + "\n".join("  %s: %s" % (s, d) for s, _, d in failed)
@@ -375,7 +437,7 @@ def test_live_discovery_names_the_production_interpreter():
 
 def main():
     ok = True
-    stages = scenario() + live_discovery()[0]
+    stages = scenario() + store_digest_scenario() + live_discovery()[0]
     for stage, passed, detail in stages:
         ok &= passed
         print("%-5s %-62s %s" % ("PASS" if passed else "FAIL", stage, "" if passed else "-> " + str(detail)[:240]))

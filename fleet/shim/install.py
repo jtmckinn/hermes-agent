@@ -472,6 +472,87 @@ def write_pths(h, rows):
     return out
 
 
+# Runs IN THE MANAGED INTERPRETER, against the checkout's own package manager (pm).
+SETTLE = r"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+want = sys.argv[2]
+from pm import paths, store as S
+from pm.lock import Facts
+store = S.Store(paths.store_root())
+with store.install_lock():
+    facts = Facts(store.root / "facts.json")
+    fact = facts.get("python") or {}
+    entry = store.entry(fact["entry"]) if fact.get("entry") else None
+    if entry is None or not entry.is_dir() or not fact.get("digest"):
+        out = "no-recorded-python"
+    elif S.digest_matches(entry, fact["digest"]):
+        out = "current"
+    else:
+        # Is our own file the ONLY difference? Hash the tree as if it were not there.
+        ours = {p for p in entry.glob("lib/python*/site-packages/fleet_core_shims.pth")
+                if not p.is_symlink() and p.read_text(encoding="utf-8", errors="replace") == want}
+        stock = S._is_os_metadata
+        S._is_os_metadata = lambda p: p in ours or stock(p)
+        try:
+            only_ours = S.tree_digest(entry) == fact["digest"]
+        finally:
+            S._is_os_metadata = stock
+        if ours and only_ours:
+            # record() writes the row it is given, so carry the row's own env and identity over unchanged.
+            facts.record("python", fact["version"], fact["entry"], facts.env_for("python", store.root), store.root,
+                         target=fact.get("target"), artifacts=fact.get("artifacts"), digest=S.tree_digest(entry))
+            row = Facts(facts.path).get("python") or {}
+            out = "settled" if S.digest_matches(entry, row.get("digest")) else "record did not take"
+        else:
+            out = "foreign-drift"
+print(json.dumps({"entry": str(entry), "result": out}))
+"""
+
+
+def settle_store_digest(h, timeout):
+    """Make pm's recorded digest of the managed Python cover our .pth (t_4645e54d).
+
+    pm hashes that tree on every explicit sync (``hermes update``, ``hermes pm install``, and the first
+    launch of any OTHER Hermes home that borrows this checkout). Our .pth made the hash differ, so each
+    of those re-extracted the SHARED interpreter under the running gateway and dropped the seam until
+    the heal cron put it back (2026-12-28 15:25:41 -> 15:32:21). Any other difference is left alone:
+    that is real damage, and pm's own repair is the right answer to it.
+
+    Returns (result, detail). Never affects an exit code: a gateway start must not depend on it."""
+    ck = checkout_root(h)
+    if not (ck / "pm" / "store.py").is_file():
+        return "no-pm", ""
+    exe = next(iter(resolve_launcher(ck / ".hermes" / "bin" / "hermes")), None)
+    if exe is None:
+        return "error", "boot launcher names no interpreter"
+    env = dict(os.environ, HERMES_HOME=str(h))
+    for var in ("PYTHONPATH", "PYTHONHOME"):
+        env.pop(var, None)
+    try:
+        r = subprocess.run([exe, "-I", "-B", "-c", SETTLE, str(ck), pth_text(h)],
+                           capture_output=True, text=True, timeout=timeout, env=env)
+        got = json.loads((r.stdout or "").strip().splitlines()[-1])
+        return got["result"], got["entry"]
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return "error", "%s: %s" % (type(exc).__name__, exc)
+    except (ValueError, IndexError, KeyError):
+        return "error", (r.stderr or "").strip()[-300:] or "exit %d, no output" % r.returncode
+
+
+def report_settle(h, timeout, quiet=False):
+    result, detail = settle_store_digest(h, timeout)
+    if result == "settled":
+        print("store digest: settled for our .pth in %s" % detail)
+    elif result not in ("current", "no-pm", "no-recorded-python"):
+        print("WARNING: managed Python store digest %s (%s): the next hermes update or pm sync re-extracts it"
+              % (result, detail))
+    elif not quiet:
+        print("store digest:", result)
+    return result
+
+
 def legacy_site_dirs(h):
     """Every interpreter shape any past installer version ever wrote to, so --undo
     and the stale-copy check cover leftovers (a .pth in a retired interpreter is
@@ -601,6 +682,8 @@ def main():
     ap.add_argument("--check", action="store_true", help="audit only: exit 3 when a REQUIRED interpreter lacks a verified seam")
     ap.add_argument("--fix", action="store_true", help="with --check: write missing .pth files first (pth placement only)")
     ap.add_argument("--production-only", action="store_true", help="restrict to launcher/live-gateway interpreters")
+    ap.add_argument("--settle-store", action="store_true",
+                    help="only make pm's recorded digest of the managed Python cover our .pth; exit 3 if it cannot")
     ap.add_argument("--no-verify", action="store_true", help="do not run the target interpreters")
     ap.add_argument("--no-kill-switch", dest="kill_switch", action="store_false",
                     help="do NOT report the live gateway's own interpreter (/proc scan)")
@@ -624,6 +707,10 @@ def main():
                           "interpreters": rows}, indent=1))
         return 0
 
+    if a.settle_store:
+        return 0 if report_settle(h, max(a.timeout, 60), a.quiet) in (
+            "current", "settled", "no-pm", "no-recorded-python") else 3
+
     if a.undo:
         rows = inspect_all(h, a.timeout, live=live, production_only=a.production_only, do_verify=False)
         print("removed pth:", json.dumps(remove_pths(h, rows), indent=1))
@@ -634,6 +721,8 @@ def main():
         changed = write_pths(h, rows) if a.fix else []
         if a.fix and changed:
             rows = inspect_all(h, a.timeout, live=live, production_only=a.production_only, do_verify=verify)
+        if a.fix and not a.json:
+            report_settle(h, a.timeout, quiet=a.quiet)
         probs = problems(rows)
         if a.json:
             print(json.dumps({"home": str(h), "changed": changed, "problems": probs,
@@ -656,6 +745,7 @@ def main():
     changed = write_pths(h, rows)
     if changed:
         print("pth:", json.dumps(changed, indent=1))
+    report_settle(h, a.timeout)
     print("plugin:", enable_plugin(h))
     print("overlays:", apply_overlays(h))
     print("anchor:", install_anchor(h))
