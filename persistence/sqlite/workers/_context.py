@@ -29,10 +29,9 @@ def worker_prompt(holder, conn, session_id, payload):
         raise AuthorityRefusal('invalid_params', field='payload', detail='session.prompt takes exactly system_prompt')
     if not (payload['system_prompt'] is None or isinstance(payload['system_prompt'], str)):
         raise AuthorityRefusal('invalid_params', field='system_prompt', detail='must be a string or null')
-    conn.execute('UPDATE sessions SET system_prompt_hash=?, system_prompt=NULL WHERE id=?',
-                 (holder._store_system_prompt(conn, payload['system_prompt']), session_id))
-    from ..conversation._store.core import _delete_unreferenced_system_prompts
-    _delete_unreferenced_system_prompts(conn)
+    from ..conversation._store.prompt_refs import point_session_at_stored_text
+    point_session_at_stored_text(conn, session_id, 'system_prompt_hash',
+                                  holder._store_system_prompt(conn, payload['system_prompt']))
     return {'value': None}
 
 
@@ -83,10 +82,8 @@ def worker_tool_names(holder, conn, session_id, payload):
     encoded = None if pin is None else json.dumps(pin)
     if encoded is not None and len(encoded) > 4 * 1024 * 1024:
         raise AuthorityRefusal('invalid_params')
-    conn.execute('UPDATE sessions SET tool_names=? WHERE id=?',
-                 (holder._store_system_prompt(conn, encoded), session_id))
-    from ..conversation._store.core import _delete_unreferenced_system_prompts
-    _delete_unreferenced_system_prompts(conn)
+    from ..conversation._store.prompt_refs import point_session_at_stored_text
+    point_session_at_stored_text(conn, session_id, 'tool_names', holder._store_system_prompt(conn, encoded))
     return {'value': None}
 
 
