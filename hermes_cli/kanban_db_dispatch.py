@@ -2538,13 +2538,104 @@ def resolve_max_in_progress(configured: Optional[int]) -> Optional[int]:
     return derive_default_max_in_progress()
 
 
+def _bus_kanban_section() -> Optional[dict]:
+    """``kanban.*`` resolved for the shared board bus, or None when unresolvable.
+
+    The dispatch caps (``max_in_progress``, ``max_in_progress_per_profile`` and its
+    ``*_overrides``) are properties of the shared board and the host, not of the
+    process that happens to run a tick. A profile-scoped caller (a bot terminal
+    running ``hermes kanban …``, whose ``HERMES_HOME`` is its profile dir) must not
+    resolve them from ITS profile config: t_4f08cced, 2026-12-28 08:37:28 — a
+    one-shot ``hermes kanban --board default dispatch`` from the live worker's own
+    profile saw ``max_in_progress_per_profile_overrides={}`` (the key exists only
+    in the bus config), read the profile's uniform cap instead, and admitted a
+    second live worker into the cap-1 lane the resident gateway tick was correctly
+    holding.
+
+    The bus root is the account-default Hermes root whenever the process home IS
+    that root or a profile under it; any other explicit root (e.g. a staging home)
+    stays authoritative for itself. Returns the bus config's kanban section
+    (default-overlaid so unset keys behave as the merged reader's do), or None
+    when the bus config does not exist or cannot be read/parsed.
+    """
+    try:
+        import os
+        from pathlib import Path
+
+        from hermes_constants import account_default_hermes_home
+
+        account_root = account_default_hermes_home()
+        bus_root = account_root
+        current_raw = os.environ.get("HERMES_HOME", "").strip()
+        if current_raw:
+            cur = Path(current_raw).expanduser()
+            try:
+                cur_r, acct_r = cur.resolve(), account_root.resolve()
+                if cur_r != acct_r and (acct_r / "profiles").resolve() not in cur_r.parents:
+                    bus_root = cur  # an unrelated explicit root (e.g. a staging home)
+            except OSError:
+                bus_root = cur
+        cfg_path = bus_root / "config.yaml"
+        if not cfg_path.is_file():
+            return None
+        text = cfg_path.read_text(encoding="utf-8")
+        try:
+            import hermes_yaml
+
+            data = hermes_yaml.safe_load(text)
+        except ImportError:
+            import yaml
+
+            data = yaml.safe_load(text)
+        file_section = data.get("kanban") if isinstance(data, dict) else None
+        if file_section is not None and not isinstance(file_section, dict):
+            file_section = None
+        try:
+            from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+            merged = dict(DEFAULT_CONFIG.get("kanban") or {})
+        except Exception:  # health: allow BLE001 -- defaults are a convenience, not a requirement
+            merged = {}
+        if file_section:
+            merged.update(file_section)
+        return merged
+    except Exception:  # health: allow BLE001 -- an unreadable bus config falls back to the process config
+        return None
+
+
 def _kanban_config() -> dict:
+    """The ``kanban`` section that governs dispatch on the shared board bus.
+
+    A process running at the bus root (the gateway, a global-HOME dashboard) keeps
+    the exact merged read it always had — unchanged bytes, unchanged semantics,
+    including env expansion and managed scope. A process running *elsewhere* (a
+    profile home, a per-run caller) resolves the caps from the bus config first
+    (:func:`_bus_kanban_section`) and only falls back to its own merged config when
+    the bus config is absent or unreadable — a profile must never dispatch a shared
+    board with caps the shared dispatcher does not use (t_4f08cced).
+    """
     try:
         from hermes_cli.config import load_config_readonly
-        section = (load_config_readonly() or {}).get("kanban")
+        local_section = (load_config_readonly() or {}).get("kanban")
+        local_section = local_section if isinstance(local_section, dict) else {}
     except Exception:  # health: allow BLE001 -- an unreadable config must not stop a dispatch tick
-        return {}
-    return section if isinstance(section, dict) else {}
+        local_section = {}
+    try:
+        from hermes_constants import account_default_hermes_home
+
+        account_root = account_default_hermes_home()
+        current_raw = os.environ.get("HERMES_HOME", "").strip()
+        at_bus_root = True
+        if current_raw:
+            from pathlib import Path
+
+            at_bus_root = Path(current_raw).expanduser().resolve() == account_root.resolve()
+    except Exception:  # health: allow BLE001 -- cannot tell where we run -> behave as before
+        at_bus_root = True
+    if at_bus_root:
+        return local_section
+    bus_section = _bus_kanban_section()
+    return bus_section if bus_section is not None else local_section
 
 
 def resolve_dispatch_caps(max_spawn: Optional[int] = None) -> dict:
@@ -3143,13 +3234,12 @@ def per_profile_cap_overrides() -> dict[str, int]:
 
     Same key and meaning as upstream PR #121098: a named profile uses its own cap, everyone else keeps
     ``max_in_progress_per_profile``. Read here, not in each caller, so the gateway, ``kanban daemon`` and the
-    dashboard's dispatch all enforce it. Drop this once upstream ships the key.
+    dashboard's dispatch all enforce it. Resolved from the shared bus config, never from a profile's own
+    section (t_4f08cced): the override population is a property of the board, not of the caller. Drop
+    this once upstream ships the key.
     """
-    try:
-        from hermes_cli.config import load_config_readonly
-        raw = ((load_config_readonly() or {}).get("kanban") or {}).get("max_in_progress_per_profile_overrides")
-    except Exception:
-        return {}
+    section = _kanban_config()
+    raw = section.get("max_in_progress_per_profile_overrides")
     if not isinstance(raw, dict):
         return {}
     caps = {}
@@ -3172,8 +3262,16 @@ class ProfileCaps(dict):
         return cap is not None and running.get(assignee, 0) >= cap
 
 
-def _running_on_other_boards(assignees: set[str], board: Optional[str]) -> dict[str, int]:
-    """Running tasks per assignee on every board except ``board``, so an override holds across the host."""
+def _running_on_other_boards(
+    assignees: set[str], board: Optional[str], *, exclude_path: Optional[str] = None,
+) -> dict[str, int]:
+    """Running tasks per assignee on every board except ``board``, so an override holds across the host.
+
+    ``exclude_path`` (a resolved kanban.db path) is also excluded — the authoritative
+    identity of "the board I am already counting via my own connection", since the
+    caller's env board slug can disagree with the connection it holds (t_4f08cced:
+    the claim seam double-counted its own board when ``HERMES_KANBAN_BOARD`` named a
+    different board than the connection under the tick)."""
     counts: dict[str, int] = {}
     try:
         current = str(_kb.kanban_db_path(board=board).expanduser().resolve())
@@ -3181,6 +3279,8 @@ def _running_on_other_boards(assignees: set[str], board: Optional[str]) -> dict[
     except Exception:
         return counts
     seen = {current}
+    if exclude_path:
+        seen.add(str(exclude_path))
     for meta in boards:
         try:
             path = _kb.kanban_db_path(board=meta.get("slug") or _kb.DEFAULT_BOARD).expanduser().resolve()
@@ -3226,6 +3326,84 @@ def _per_profile_admission_state(
         for name, n in (_running_on_other_boards(set(caps), board) if caps else {}).items():
             per_profile_running[name] = per_profile_running.get(name, 0) + n
     return per_profile_cap, per_profile_running
+
+
+def lane_admission_verdict(
+    conn: sqlite3.Connection, *, task_id: str, assignee: str,
+) -> Optional[dict]:
+    """CAP_NOT_HOLDING verdict for one explicit (unticked) claim (t_4f08cced).
+
+    Lane caps are enforced at tick selection; explicit claim entry points — the
+    ``hermes kanban claim`` CLI, library callers, or any dispatcher run whose
+    process resolved a different config than the gateway's bus config — reach
+    ``claim_task`` with no census at all, so a cap-1 lane can hold two live
+    workers. This is the admission-leg seam check, and it is idempotent for the
+    ticked claim: it counts the lane's OTHER running rows (the claiming task is
+    not ``running`` yet, so the tick's own claim never counts itself), and admits
+    exactly when the tick's own selection would have.
+
+    Occupancy is the same population the tick census uses: ``running`` rows for
+    this assignee on the ticking board, plus the same assignee's ``running`` rows
+    on every other board (an override holds across the host). Control-plane
+    assignees the tick cannot spawn (not a profile) were never cap-checked on the
+    tick path either, so they are not capped here either. The urgent lane's burst
+    buys slots above the HOST cap but never above a per-profile cap
+    (``test_burst_still_respects_the_per_profile_cap``), so urgency does not open
+    this seam.
+
+    Fails CLOSED on census read errors: an unprovable lane is not an empty lane.
+    Returns None to admit, else the refusal payload (recorded verbatim as the
+    ``claim_rejected`` event).
+    """
+    try:
+        caps = per_profile_cap_overrides()
+        default = _positive_int(_kanban_config().get("max_in_progress_per_profile"), 0) or None
+        cap = caps.get(assignee, default)
+        if cap is None:
+            return None
+        exists = _profile_exists_fn()
+        if exists is not None and not exists(assignee):
+            return None  # control-plane lane: the tick neither spawns nor caps it
+        try:
+            occupants = [
+                {"task": r["id"], "run": r["current_run_id"]}
+                for r in conn.execute(
+                    "SELECT id, current_run_id FROM tasks "
+                    "WHERE status = 'running' AND assignee = ? AND id != ?",
+                    (assignee, task_id),
+                )
+            ]
+            live = len(occupants)
+            own_path = ""
+            try:
+                for _row in conn.execute("PRAGMA database_list"):
+                    if _row[2]:
+                        from pathlib import Path
+
+                        own_path = str(Path(_row[2]).expanduser().resolve())
+                        break
+            except Exception:  # health: allow BLE001 -- without the path fall back to the slug census
+                own_path = ""
+            if own_path:
+                extra = _running_on_other_boards({assignee}, None, exclude_path=own_path)
+            else:
+                try:
+                    board = _kb.get_current_board()
+                except Exception:  # health: allow BLE001 -- fall back to the default-board census
+                    board = None
+                extra = _running_on_other_boards({assignee}, board)
+            for name, n in extra.items():
+                if name == assignee:
+                    live += int(n)
+        except Exception as exc:
+            return {"reason": "CENSUS_ERROR", "lane": assignee, "cap": cap,
+                    "error": str(exc)[:200]}
+        if live >= cap:
+            return {"reason": "CAP_NOT_HOLDING", "lane": assignee, "cap": cap,
+                    "live": live, "occupants": occupants[:50]}
+        return None
+    except Exception as exc:  # health: allow BLE001 -- fail CLOSED: an unprovable lane is not empty
+        return {"reason": "CENSUS_ERROR", "lane": assignee, "error": str(exc)[:200]}
 
 
 def _urgent_burst_admissions(
