@@ -172,17 +172,20 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
             conn, task_id, statuses=("scheduled",), now=now,
             note="invariant recovery on scheduled wake",
         )
-        landing = _kb._landing_status_after_parents(conn, task_id)
         resume = parked_resume_status(conn, task_id)
-        if landing == "ready":
-            landing = resume
+        if _kb.is_loop_parked(conn, task_id):
+            landing = "triage"
+        else:
+            landing = _kb._landing_status_after_parents(conn, task_id)
+            if landing == "ready":
+                landing = resume
         conn.execute(
             "UPDATE tasks SET status = ?, scheduled_until = NULL, current_run_id = NULL, "
             "consecutive_failures = 0, last_failure_error = NULL WHERE id = ?", (landing, task_id),
         )
         _kb._append_event(conn, task_id, "unblocked", {
             "reason": SCHEDULED_WAKE_REASON, "status": landing,
-            "deadline": row["scheduled_until"],
+            "deadline": row["scheduled_until"], "automatic": True,
             **({"resume_status": resume} if resume != "ready" else {}),
         })
     return len(rows)
