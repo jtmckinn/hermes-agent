@@ -662,3 +662,70 @@ def test_v4a_addition_only_hunk_with_context_hint_and_disambiguation(tmp_path):
     assert "def first():\n    x = 1" in text
     assert "def second():\n    x = 2" in text
 
+
+# ── '*** Move to:' dialect and loud unknown headers (t_0b32d4a7) ─────────
+
+def test_v4a_move_to_edits_and_renames_in_one_step(tmp_path):
+    """The Anthropic apply_patch dialect home-network emitted on 2026-12-30: stock
+    silently swallowed the header, edited the title in place and never moved."""
+    fops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
+    src = tmp_path / "manus.md"
+    dst = tmp_path / "backfill.md"
+    src.write_text("# Old Title\nbody\n", encoding="utf-8")
+    patch_text = (
+        "*** Begin Patch\n"
+        f"*** Update File: {src}\n"
+        f"*** Move to: {dst}\n"
+        "@@\n"
+        "-# Old Title\n"
+        "+# New Title\n"
+        "*** End Patch\n"
+    )
+    ops_list, err = parse_v4a_patch(patch_text)
+    assert err is None, err
+    assert ops_list[0].new_path == str(dst)
+    result = apply_v4a_operations(ops_list, fops)
+    assert result.success is True, result.error
+    assert not src.exists() and dst.exists()
+    assert dst.read_text(encoding="utf-8") == "# New Title\nbody\n"
+    assert f"{src} -> {dst}" in result.files_modified[0]
+
+
+def test_v4a_move_to_pure_rename_needs_no_hunks(tmp_path):
+    fops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
+    src = tmp_path / "keep.txt"
+    dst = tmp_path / "kept.txt"
+    src.write_text("same\n", encoding="utf-8")
+    ops_list, err = parse_v4a_patch(
+        f"*** Begin Patch\n*** Update File: {src}\n*** Move to: {dst}\n*** End Patch\n")
+    assert err is None, err
+    result = apply_v4a_operations(ops_list, fops)
+    assert result.success is True, result.error
+    assert not src.exists() and dst.read_text(encoding="utf-8") == "same\n"
+
+
+def test_v4a_move_to_rejects_occupied_destination_atomically(tmp_path):
+    fops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
+    src = tmp_path / "s.txt"
+    dst = tmp_path / "d.txt"
+    src.write_text("a\n", encoding="utf-8")
+    dst.write_text("b\n", encoding="utf-8")
+    ops_list, err = parse_v4a_patch(
+        f"*** Begin Patch\n*** Update File: {src}\n*** Move to: {dst}\n@@\n-a\n+A\n*** End Patch\n")
+    assert err is None, err
+    result = apply_v4a_operations(ops_list, fops)
+    assert result.success is False
+    assert "destination already exists" in result.error
+    assert src.read_text(encoding="utf-8") == "a\n" and dst.read_text(encoding="utf-8") == "b\n"
+
+
+def test_v4a_move_to_needs_an_update_and_unknown_headers_fail_loudly(tmp_path):
+    _, err = parse_v4a_patch(
+        "*** Begin Patch\n*** Move to: /w/b.txt\n*** End Patch\n")
+    assert err is not None and "must follow a '*** Update File:'" in err
+
+    _, err2 = parse_v4a_patch(
+        f"*** Begin Patch\n*** Update File: /w/a.txt\n@@\n-x\n+y\n"
+        "*** Rename File: /w/a.txt -> /w/b.txt\n*** End Patch\n")
+    assert err2 is not None and "Unknown V4A header" in err2
+

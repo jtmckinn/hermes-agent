@@ -540,6 +540,7 @@ def _append_subdir_hint_to_multimodal(value: dict[str, Any], hint: str) -> None:
 # accept ``***Update File:`` with no space.
 _V4A_FILE_HEADER = re.compile(r'^\*\*\*\s*(?:Update|Add|Delete)\s+File:\s*(.+)$', re.MULTILINE)
 _V4A_MOVE_HEADER = re.compile(r'^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)$', re.MULTILINE)
+_V4A_MOVE_TO_HEADER = re.compile(r'^\*\*\*\s*Move\s+to:\s*(.+)$', re.MULTILINE)
 
 
 def _extract_file_mutation_targets(tool_name: str, args: dict[str, Any]) -> list[str]:
@@ -557,6 +558,7 @@ def _extract_file_mutation_targets(tool_name: str, args: dict[str, Any]) -> list
     paths = [m.group(1).strip() for m in _V4A_FILE_HEADER.finditer(body)]
     for m in _V4A_MOVE_HEADER.finditer(body):
         paths.extend((m.group(1).strip(), m.group(2).strip()))
+    paths.extend(m.group(1).strip() for m in _V4A_MOVE_TO_HEADER.finditer(body))
     return [p for p in paths if p]
 
 

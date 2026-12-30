@@ -1,6 +1,8 @@
 """V4A patch parser/applier (codex, cline). ``*** Begin Patch``/``*** End Patch`` wrap ops:
 ``*** Update File: p`` + hunks (``@@ hint @@``, `` ctx``, ``-old``, ``+new``); ``*** Add File: n``
-+ ``+`` lines; ``*** Delete File: o``; ``*** Move File: a -> b``. Entry points:
++ ``+`` lines; ``*** Delete File: o``; ``*** Move File: a -> b``; ``*** Move to: b`` directly
+after an ``Update File`` header edits and renames that file (the Anthropic apply_patch dialect).
+Unrecognized ``***`` headers are a parse error, never silent context. Entry points:
 ``parse_v4a_patch(text) -> (ops, error)`` and ``apply_v4a_operations(ops, file_ops)``."""
 
 import contextlib
@@ -76,7 +78,7 @@ class Hunk:
 class PatchOperation:
     operation: OperationType
     file_path: str
-    new_path: Optional[str] = None  # MOVE only
+    new_path: Optional[str] = None  # MOVE, or UPDATE carrying '*** Move to:'
     hunks: list[Hunk] = field(default_factory=list)
 
 
@@ -90,6 +92,16 @@ _OP_MARKERS: list[tuple[OperationType, re.Pattern]] = [
     (OperationType.DELETE, re.compile(r'\*\*\*\s*Delete\s+File:\s*(.+)')),
     (OperationType.MOVE, re.compile(r'\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)'))]
 _HINT_RE = re.compile(r'@@\s*(.+?)\s*@@')
+# Anthropic apply_patch dialect: '*** Move to: dst' renames the file the enclosing
+# '*** Update File:' names. Observed in the wild (2026-12-30 intake): silently ignored,
+# which edited the title in place and never moved — hence explicit handling plus the
+# unknown-header error below.
+_MOVE_TO_RE = re.compile(r'^\*\*\*\s*Move\s+to:\s*(.+?)\s*$')
+_UNKNOWN_HEADER_RE = re.compile(r'^\*\*\*\s*\w')
+_UNKNOWN_HEADER_HELP = (
+    "Unknown V4A header {line!r}. Supported: '*** Begin Patch', '*** End Patch', "
+    "'*** Update File: p', '*** Add File: p', '*** Delete File: p', "
+    "'*** Move File: src -> dst', and '*** Move to: dst' directly after an Update File.")
 
 
 def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[str]]:
@@ -107,6 +119,7 @@ def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[
     operations: list[PatchOperation] = []
     current_op: Optional[PatchOperation] = None
     current_hunk: Optional[Hunk] = None
+    header_errors: list[str] = []
 
     def _flush_hunk() -> None:
         if current_op and current_hunk and current_hunk.lines:
@@ -132,11 +145,26 @@ def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[
             if kind in (OperationType.DELETE, OperationType.MOVE):
                 operations.append(current_op)
                 current_op = None
+        elif (mt := _MOVE_TO_RE.match(line)):
+            if current_op is None or current_op.operation is not OperationType.UPDATE:
+                header_errors.append(
+                    f"'*** Move to: {mt.group(1).strip()}' must follow a '*** Update File:' header "
+                    "(it renames the file being updated); to move without editing content use "
+                    "'*** Move File: source -> destination'.")
+            elif current_op.new_path:
+                header_errors.append(f"{current_op.file_path}: duplicate 'Move to' header")
+            else:
+                current_op.new_path = mt.group(1).strip()
         elif line.startswith('@@'):
             if current_op:
                 _flush_hunk()
                 hint_match = _HINT_RE.match(line)
                 current_hunk = Hunk(context_hint=hint_match.group(1) if hint_match else None)
+        elif (_UNKNOWN_HEADER_RE.match(line)
+              and not (_BEGIN_MARKER.match(line) or _END_MARKER.match(line))):
+            # A header-shaped line nobody owns: silently swallowing it once let a
+            # 'Move to' dialect edit apply while the move itself vanished. Fail loudly.
+            header_errors.append(_UNKNOWN_HEADER_HELP.format(line=line.strip()))
         elif current_op and line:
             if current_hunk is None:
                 current_hunk = Hunk()
@@ -145,11 +173,12 @@ def parse_v4a_patch(patch_content: str) -> tuple[list[PatchOperation], Optional[
             elif line[0] != '\\':  # "\ No newline at end of file" marker is skipped
                 current_hunk.lines.append(HunkLine(' ', line))  # implicit context line
     _flush()
-    parse_errors: list[str] = []
+    parse_errors: list[str] = list(header_errors)
     for op in operations:
         if not op.file_path:
             parse_errors.append("Operation with empty file path")
-        if op.operation is OperationType.UPDATE and not op.hunks:
+        # An Update carrying 'Move to' may be a pure rename: no hunks is legitimate then.
+        if op.operation is OperationType.UPDATE and not op.hunks and not op.new_path:
             parse_errors.append(f"UPDATE {op.file_path!r}: no hunks found")
         if op.operation is OperationType.MOVE and not op.new_path:
             parse_errors.append(
@@ -237,7 +266,7 @@ def _entry_refusal(op: PatchOperation, file_ops: Any) -> Optional[str]:
     so a refused entry fails validation before any operation of the patch runs (#156063)."""
     if op.operation == OperationType.DELETE:
         return file_ops.entry_write_denied(op.file_path, verb="Delete")
-    if op.operation == OperationType.MOVE:
+    if op.operation in (OperationType.MOVE, OperationType.UPDATE) and op.new_path:
         return next(filter(None, (file_ops.entry_write_denied(p, verb="Move") for p in (op.file_path, op.new_path) if p)),
                     None)
     return None
@@ -340,9 +369,37 @@ def _validate_operations(operations: list[PatchOperation], file_ops: Any) -> lis
         removed_paths.add(key)
         pending_content.pop(key, None)
 
+    def _validate_rename(op: PatchOperation) -> None:
+        """Validation for a 'Move to' attached to an Update File: the destination must be
+        free and the rename allowed, mirroring the standalone MOVE guards (the content
+        hunks themselves were validated by ``_validate_update``)."""
+        nonlocal real_change_count
+        if denied := _entry_refusal(op, file_ops):
+            errors.append(denied)
+            return
+        dst_taken = _occupied(op.new_path)
+        if dst_taken == "exists":
+            errors.append(f"{op.new_path}: destination already exists — move would overwrite")
+            return
+        if dst_taken:
+            errors.append(f"{op.new_path}: {dst_taken}")
+            return
+        real_change_count += 1  # a rename is a real change even when every hunk was inert
+        src_key, new_key = _overlay_key(op.file_path, file_ops), _overlay_key(op.new_path, file_ops)
+        if src_key in moved_from or src_key not in pending_content:
+            moved_from[new_key] = moved_from.pop(src_key, op.file_path)
+        pending_content[new_key] = pending_content.get(src_key, "")
+        _remove(op.file_path)
+
     for op in operations:
         if op.operation == OperationType.UPDATE:
+            _errs_before = len(errors)
             _validate_update(op)
+            # A 'Move to' on an Update File renames after the content edit; skip the
+            # rename guards when the content hunks already failed (the overlay would
+            # carry content that never lands).
+            if op.new_path and len(errors) == _errs_before:
+                _validate_rename(op)
             continue
         real_change_count += 1
         if denied := _entry_refusal(op, file_ops):
@@ -456,7 +513,8 @@ def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> Pat
             prefix = f"Failed to {verb}" if ok is False else "Error processing"
             errors.append(f"{prefix} {op.file_path}: {payload}")
             continue
-        is_move = op.operation is OperationType.MOVE
+        is_move = op.operation is OperationType.MOVE or (
+            op.operation is OperationType.UPDATE and op.new_path)
         files[bucket].append(f"{op.file_path} -> {op.new_path}" if is_move else op.file_path)
         all_diffs.append(payload)
         if write:
@@ -610,6 +668,13 @@ def _apply_update(op: PatchOperation, file_ops: Any) -> ApplyResult:
     # A hunk found by a similarity strategy may have landed a line off; say so, per file.
     if note := boundary_note(strategies, "the hunk's", f" in {op.file_path}"):
         notes.append(note)
+    if op.new_path:
+        # 'Move to' on an Update File: rename after the content write, re-checking the
+        # destination here (validation's answer is stale once the write has landed).
+        moved = _apply_move(op, file_ops)
+        if not moved.ok:
+            return _fail(f"content written but rename failed: {moved.payload}")
+        result = result._replace(payload=result.payload + "\n" + moved.payload)
     return result._replace(notes=tuple(notes))
 
 
