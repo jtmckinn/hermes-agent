@@ -509,6 +509,10 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
     by text: compaction may have folded the handoff into that row or re-stated it, and the row is still
     exported when the request it carries (framing removed) is this turn's verbatim. A delivery whose row
     is gone or no longer carries the request exports nothing, so the result stays unbound.
+
+    That delivery check runs BEFORE the staged-UID branch: rebuilding a row can drop the ``message_uid``
+    it was staged with while the delivery id survives, and a uid-only early return would abandon a row
+    the receiving fence can still verify (1up pc-daily, 2026-12-30). The uid stamps still ride along.
     """
     if not isinstance(result, dict) or result.get("turn_exit_reason") == "context_compression_timeout":
         return result
@@ -519,6 +523,21 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
     from session_rules.turns import carried_request_content, is_inbound_bot_delivery_id, user_originated_turn_view
     from session_rules.turns import turn_row_index
 
+    platform_message_id = getattr(agent, "_persist_user_message_platform_id", None)
+    if is_inbound_bot_delivery_id(platform_message_id):
+        # Exact delivery identity is checked first: a rebuilt row can have lost the uid it was staged
+        # with while the ``bot:<delivery_id>`` survives, and a uid-first early return would abandon a
+        # row the receiving fence can still verify. The uid stamps still ride along for hosts.
+        if isinstance(turn_uid := getattr(agent, "_current_turn_message_uid", None), str) and turn_uid:
+            result["current_turn_message_uid"] = turn_uid
+            result["current_turn_message_uids"] = sorted(getattr(agent, "_current_turn_uids", set()) | {turn_uid})
+        idx = _inbound_delivery_row_idx(messages, platform_message_id)
+        if idx < 0 or carried_request_content(messages[idx]) != user_message:
+            return result  # the executing delivery's row is gone or rewritten: never bind another row
+        result["turn_id"] = turn_id
+        result["current_turn_user_idx"] = idx
+        return result
+
     if isinstance(turn_uid := getattr(agent, "_current_turn_message_uid", None), str) and turn_uid:
         # The staged UID is authoritative even when compaction summarized the opening row.
         result["current_turn_message_uid"] = turn_uid
@@ -526,15 +545,6 @@ def export_current_turn_boundary(agent: Any, result: Any, user_message: Any) -> 
         if (idx := turn_row_index(messages, turn_uid)) >= 0:
             result["turn_id"] = turn_id
             result["current_turn_user_idx"] = idx
-        return result
-
-    platform_message_id = getattr(agent, "_persist_user_message_platform_id", None)
-    if is_inbound_bot_delivery_id(platform_message_id):
-        idx = _inbound_delivery_row_idx(messages, platform_message_id)
-        if idx < 0 or carried_request_content(messages[idx]) != user_message:
-            return result  # the executing delivery's row is gone or rewritten: never bind another row
-        result["turn_id"] = turn_id
-        result["current_turn_user_idx"] = idx
         return result
     idx = reanchor_current_turn_user_idx(messages, user_message)
     if idx < 0 or idx >= len(messages):
