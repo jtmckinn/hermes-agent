@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 
 import psutil
 from agent.image_replay import retain_tool_image
+from agent.redact import redact_sensitive_text
 from hermes_cli import browser_connect
 from hermes_cli.process_identity import (
     SPAWN_ENV_VAR, own_process_groups, own_running_process, parse_spawn_tag, register_child,
@@ -45,7 +46,7 @@ from browser.session import REAL_PROFILE_SUFFIX, keeps_sign_ins, register_real_p
 from browser.session_lifecycle import record_session_created_targets
 from browser.session_real_profile import superseded_copy_endpoints
 from terminal_backends.local import served_profile_child_env
-from tools.browser_use_shot import ACTIVATE_NEVER, CREATED_TARGETS_ENV, harness_command
+from tools.browser_use_shot import ACTIVATE_BOT_DESKTOP, ACTIVATE_NEVER, CREATED_TARGETS_ENV, harness_command
 from utils import is_truthy_value
 from approval.gate import check_execute_code_guard
 from browser.exec_workspace import UnshowableWorkspaceFile, WorkspaceSnapshot
@@ -76,6 +77,9 @@ _LOCAL_FALLBACK_SENTINEL = "_HERMES_BU_LOCAL_FALLBACK"
 _REAL_PROFILE_KEY_SENTINEL = "_HERMES_BU_REAL_PROFILE_KEY"
 # Where new/hidden tabs may be brought to the front: a browser_use_shot.ACTIVATE_* mode. Popped before launch.
 _CLOUD_BROWSER_SENTINEL = "_HERMES_BU_CLOUD_BROWSER"
+# The cloud provider failed and this call drives a local browser instead: the note its result carries.
+_CLOUD_FALLBACK_SENTINEL = "_HERMES_BU_CLOUD_FALLBACK"
+_CLOUD_FALLBACK_REASON_CHARS = 300
 
 # Prepended to the model's code for named sessions on SHARED browsers (a /browser connect CDP override): the
 # harness daemon attaches to the first existing page at startup, so two fresh named daemons can land on the
@@ -422,6 +426,8 @@ def _mark_local_browser(env: dict, session: dict, key: str) -> None:
     env[_BOT_DESKTOP_BROWSER_SENTINEL] = "lightpanda" if features.get("lightpanda") else "local"
     if not session.get("shared_profile") and not features.get("real_profile"):
         env[_PRIVATE_BROWSER_SENTINEL] = "1"
+    if session.get("bot_desktop"):  # recorded at launch: a screen that came up later moves no open browser onto it
+        env[_CLOUD_BROWSER_SENTINEL] = ACTIVATE_BOT_DESKTOP
     _export_real_profile_note(env, key)
 
 
@@ -449,6 +455,20 @@ def _resolve_local_cdp(env: dict, task_id: Optional[str], session_name: str = ""
     if err is None:
         _mark_local_browser(env, session, key)
     return err
+
+
+def _take_cloud_fallback_note(env: dict) -> dict:
+    """The result field for a call whose cloud provider failed (else nothing); its note leaves ``env``, which the
+    harness gets."""
+    note = env.pop(_CLOUD_FALLBACK_SENTINEL, None)
+    return {"cloud_fallback": note} if note else {}
+
+
+def _short_reason(reason: str) -> str:
+    """A provider error fit for a tool result: secrets masked first, so a cut never leaves half of one. Credentials
+    in its URLs go too: nobody has to open those."""
+    masked = redact_sensitive_text(reason, force=True, redact_url_credentials=True)
+    return masked if len(masked) <= _CLOUD_FALLBACK_REASON_CHARS else masked[:_CLOUD_FALLBACK_REASON_CHARS] + "…"
 
 
 def _resolve_backend_cdp(env: dict, task_id: Optional[str], session_name: str = "",
@@ -521,6 +541,10 @@ def _resolve_backend_cdp(env: dict, task_id: Optional[str], session_name: str = 
                        provider_name, session.get("fallback_reason"))
         if err is None:
             _mark_local_browser(env, session, key)
+            reason = str(session.get("fallback_reason") or "no reason given")
+            env[_CLOUD_FALLBACK_SENTINEL] = (
+                f"The cloud browser ({provider_key or provider_name}) could not be started, so this ran in a local browser on Hermes's "
+                f"own network instead. Tell the user. Reason: {_short_reason(reason)}")
         return err
     if err is None:
         from tools.browser_use_shot import ACTIVATE_ALWAYS
@@ -1306,7 +1330,6 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
                  task_id: Optional[str] = None, local: bool = False, conversation: Optional[str] = None):
     """Run Python code through the browser-use CLI, and return its output. ``conversation`` (default
     ``task_id``) owns the tab a call without ``session`` drives."""
-    from agent.redact import redact_sensitive_text
     from tools.context import hosted_tool_refusal
     from tools.registry import tool_error, tool_result
     # A direct (non-dispatch) entry meets the same allowlist, before any setup.
@@ -1352,10 +1375,11 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     # SHARED browser (/browser connect CDP override): pin each named session to its own tab (see
     # _OWN_TAB_PREAMBLE). Private per-name browsers skip this â€” nothing to collide with.
     private_browser = env.pop(_PRIVATE_BROWSER_SENTINEL, None)  # always pop: never exported to the CLI
+    cloud_fallback = _take_cloud_fallback_note(env)
     if session and not private_browser:
         code = _OWN_TAB_PREAMBLE + code
     # Every backend: capture_screenshot() falls back to jpeg instead of hanging on a png a hidden tab never
-    # renders; only on a cloud browser does it (and new_tab) bring the tab to the front (tools/browser_use_shot.py).
+    # renders; only on a cloud or Bot Desktop browser are tabs brought to the front (tools/browser_use_shot.py).
     cmd = harness_command(cmd, activate=env.pop(_CLOUD_BROWSER_SENTINEL, None) or ACTIVATE_NEVER,
                           pins=pins)
     session_cache_key = (env.pop(_REAL_PROFILE_KEY_SENTINEL, None)
@@ -1372,6 +1396,7 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
 
     timeout = _clamp_timeout(timeout_s)
     started = time.time()
+    voided: dict[str, Any] = {}  # added to a takeover's result, which replaces this call's own
 
     def dispatch() -> dict[str, Any]:
         if bot_desktop_browser and _real_profile_consented():
@@ -1399,6 +1424,7 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
                 # Browser setup can take seconds, and the CLI never polls the interrupt once started.
                 if hard_stop_pending():
                     return {"error_result": tool_error(_STOPPED_BEFORE_START)}
+                voided.update(cloud_fallback)  # from here on the script may act in that browser
                 return {"proc": _run_cli_killing_process_group(cmd, code, env, timeout)}
             except subprocess.TimeoutExpired:
                 return {"error_result": tool_error(
@@ -1406,7 +1432,8 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
                     "effect, and the daemon may still be working. Check the page for confirmation; an unchanged page "
                     "does not prove failure. Do not repeat an action that could have a second effect while its outcome is unknown. For "
                     f"longer work use a larger timeout_s (max {_MAX_TIMEOUT_S}), or split it into several calls that "
-                    "append to workspace files â€” anything already written to the workspace is preserved."
+                    "append to workspace files — anything already written to the workspace is preserved.",
+                    **cloud_fallback,  # the script may have acted in that browser
                 )}
             except OSError as e:
                 return {"error_result": tool_error(f"Failed to launch browser-use CLI: {e}")}
@@ -1433,7 +1460,7 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     if "proc" not in dispatched:
         if "error_result" in dispatched:
             return dispatched["error_result"]
-        return tool_result(dispatched)
+        return tool_result({**dispatched, **voided})
     proc = dispatched["proc"]
 
     # browser_vault fill registers injected values with this forced model-egress
@@ -1448,6 +1475,7 @@ def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT
     if session:
         result["session"] = session
     result.update(_take_real_profile_note(route_key))
+    result.update(cloud_fallback)
     stderr = redact_sensitive_text((proc.stderr or "").strip(), force=True)
     if len(stderr) > _STDERR_CAP_CHARS:
         stderr = stderr[:_STDERR_CAP_CHARS] + "\nâ€¦ (stderr truncated)"
