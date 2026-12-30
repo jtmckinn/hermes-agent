@@ -219,6 +219,67 @@ def test_a_second_clean_exiting_hermes_sweeps_earlier_orphans(standin, dead_spaw
         assert orphan.wait(timeout=15) == 0, "an orphan was killed instead of shutting itself down"
 
 
+# ── In-life reap routes ───────────────────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def janitor(monkeypatch):
+    """This process's browser janitor, not yet started; stopped after the test."""
+    from browser import session, session_lifecycle
+    session_lifecycle.stop_cleanup_thread()
+    monkeypatch.setattr(session, "_cleanup_thread", None)
+    monkeypatch.setattr(session, "_cleanup_running", False)
+    yield session
+    session_lifecycle.stop_cleanup_thread()
+
+
+def _gateway_boot(monkeypatch):
+    """The gateway's housekeeping thread body, for its first tick only; no browser call is made."""
+    import threading
+    from gateway import run
+    stop = threading.Event()
+    monkeypatch.setattr("gateway.run_delivery_queue_watch.wait_for_next_tick", lambda *_a: stop.set())
+    run._start_gateway_housekeeping(stop)
+
+
+def _operator_endpoint(monkeypatch):
+    """BU_CDP_* already in the call's env: how an operator-override (and once, real-profile) call arrives."""
+    env = {"BU_CDP_WS": "ws://127.0.0.1:9/devtools/browser/x"}
+    assert browser_use_cli._resolve_backend_cdp(env, "task-1") is None
+
+
+def _configured_cdp_url(monkeypatch):
+    monkeypatch.setattr("browser.session_cdp.get_cdp_override", lambda: "ws://127.0.0.1:9/devtools/browser/x")
+    env: dict = {}
+    assert browser_use_cli._resolve_backend_cdp(env, "task-1") is None
+    assert env["BU_CDP_WS"].endswith("/x")
+
+
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.parametrize("trigger", [_gateway_boot, _operator_endpoint, _configured_cdp_url])
+def test_a_living_hermes_reaps_orphans_whatever_its_browser_route(standin, dead_spawner_tag, janitor,
+                                                                   monkeypatch, trigger):
+    """An orphan must not wait for some Hermes to exit cleanly: a gateway sweeps at boot, and the routes
+    that skip the session layer start the same janitor. A daemon whose Hermes is alive stays."""
+    start, _runtime = standin
+    orphan = start(dead_spawner_tag, name="orphan")
+    live = start(process_identity.spawn_env("browser-harness-daemon"), name="live")
+
+    trigger(monkeypatch)
+
+    assert orphan.wait(timeout=30) == 0, "the orphan was killed instead of shutting itself down"
+    assert _alive(live)
+    first = janitor._cleanup_thread
+    trigger(monkeypatch)
+    assert janitor._cleanup_thread is first, "a second trigger started a second janitor"
+
+
+def test_a_janitor_that_cannot_start_never_fails_the_browser_call(monkeypatch):
+    def refuse():
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr("browser.session_lifecycle.start_cleanup_thread", refuse)
+    _operator_endpoint(monkeypatch)
+
+
 # ── Task-scoped lifetime ───────────────────────────────────────────────────────────────────────────────
 
 @pytest.fixture

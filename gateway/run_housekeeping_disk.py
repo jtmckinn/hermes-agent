@@ -18,6 +18,14 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+def housekeeping_browser_janitor() -> None:
+    """Keep the browser janitor running (idempotent): its first pass and every
+    ``BROWSER_ORPHAN_REAP_INTERVAL`` after it stop what a dead Hermes left behind, whether or not
+    this gateway ever browses (routes that skip the session layer arm it at the call instead)."""
+    from browser.session_lifecycle import start_cleanup_thread
+    start_cleanup_thread()
+
+
 def housekeeping_media_caches() -> None:
     """Hourly media-cache prune (24h max age); spillover (None) keeps the session retention window."""
     from gateway.platforms.base import (

@@ -487,7 +487,11 @@ def _resolve_backend_cdp(env: dict, task_id: Optional[str], session_name: str = 
 
     ``force_local_sidecar`` skips step (3): the call runs on the local engine under the ``::local`` cache
     key (hybrid routing; see ``browser_url_policy.hybrid_routes_locally``). It sits BELOW the two operator overrides, and the
-    sidecar verdict never fires while a CDP override is set."""
+    sidecar verdict never fires while a CDP override is set.
+
+    Every route arms the browser janitor (its orphan reap included): the two operator overrides return
+    before the session layer that otherwise starts it, yet each can leave a harness daemon behind."""
+    _lazy_call("browser.session_lifecycle", "start_cleanup_thread", None, "browser janitor start failed")
     if _has_cdp_env(env):
         return None
     from browser.session import get_session_info

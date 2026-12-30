@@ -4057,8 +4057,9 @@ def _start_gateway_housekeeping(
     from gateway.run_delivery_queue_watch import DRAIN_LABEL, DeliveryQueueWatch, wait_for_next_tick
     from gateway.run_profile_reconcile import _mcp_config_reconciler, profile_scoped_chore
     from gateway.run_housekeeping_disk import (
-        housekeeping_media_caches, housekeeping_paste_sweep, housekeeping_settled_results,
-        housekeeping_scratch_prune, maybe_post_auto_prune_prompt, tend_reserve)
+        housekeeping_browser_janitor, housekeeping_media_caches, housekeeping_paste_sweep,
+        housekeeping_settled_results, housekeeping_scratch_prune, maybe_post_auto_prune_prompt,
+        tend_reserve)
     from hermes_cli.plugins_idle_tasks import IdleTaskFence
     chores: list[tuple[int, str, Any]] = [
         # First every tick: re-stamp ``updated_at`` in gateway_state.json so it is a real heartbeat.
@@ -4101,6 +4102,9 @@ def _start_gateway_housekeeping(
         # One ``stat`` per served home, then a detached child: cheap enough for every tick, and the
         # stamp, not the tick count, owns the hourly cadence. Path-based: it needs no profile scope.
         (1, "Scratch prune tick", lambda: housekeeping_scratch_prune(runner)),
+        # First tick: reap the browsers and harness daemons a crashed Hermes left, whether or not this
+        # gateway ever browses; later ticks only restart a janitor that ended (start is idempotent).
+        (1, "Browser janitor", housekeeping_browser_janitor),
         # Last: a real prune can hold this thread; per served profile, as store and marker are (#145267).
         (1, "Checkpoint prune tick", profile_scoped_chore(runner, _housekeeping_checkpoint_prune))]
 
