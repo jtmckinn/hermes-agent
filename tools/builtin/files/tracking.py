@@ -322,6 +322,26 @@ def _file_version(resolved: str) -> tuple | None:
         return None
 
 
+def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for s, e in sorted(ranges):
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _covers(merged: list[tuple[int, int]], total_lines) -> bool:
+    return (
+        isinstance(total_lines, int)
+        and total_lines > 0
+        and bool(merged)
+        and merged[0][0] <= 1
+        and merged[0][1] >= total_lines
+    )
+
+
 def _note_read_coverage(
     task_data: dict,
     resolved: str,
@@ -333,29 +353,25 @@ def _note_read_coverage(
 ) -> tuple[bool, bool]:
     """Merge page ``start..end`` into this task's coverage of *resolved* at *version*.
 
-    Returns ``(complete, redacted_any)``. Lock must be held.
+    Returns ``(complete, redacted_any)``. Lock must be held. Redaction is tracked
+    per range, not per file: a page read with ``full=true`` contributes *unclamped*
+    coverage, so an earlier clamped page is cured once unclamped pages cover the
+    whole file. A version change resets the entry, so post-write proof can't be
+    earned by stale pre-write reads.
     """
     coverage = task_data.setdefault("read_coverage", {})
     entry: dict[str, Any] | None = coverage.get(resolved)
     if entry is None or entry["version"] != version or len(entry["ranges"]) > _READ_COVERAGE_RANGES_CAP:
-        entry = {"version": version, "ranges": [], "redacted": False}
+        entry = {"version": version, "ranges": [], "unclamped": [], "redacted": False}
         coverage[resolved] = entry
-    entry["redacted"] = bool(entry["redacted"] or redacted)
-    existing_ranges: list[tuple[int, int]] = list(entry["ranges"])
-    merged: list[tuple[int, int]] = []
-    for s, e in sorted(existing_ranges + [(start, end)]):
-        if merged and s <= merged[-1][1] + 1:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
-        else:
-            merged.append((s, e))
-    entry["ranges"] = merged
-    complete = (
-        isinstance(total_lines, int)
-        and total_lines > 0
-        and merged[0][0] <= 1
-        and merged[0][1] >= total_lines
-    )
-    return complete, bool(entry["redacted"])
+    if "unclamped" not in entry:  # entry written by an older shape: redaction was file-level
+        entry["unclamped"] = [] if entry.get("redacted", False) else list(entry["ranges"])
+    entry["ranges"] = _merge_ranges(list(entry["ranges"]) + [(start, end)])
+    if not redacted:
+        entry["unclamped"] = _merge_ranges(list(entry.get("unclamped", [])) + [(start, end)])
+    entry["redacted"] = bool(entry["ranges"]) and not _covers(entry["unclamped"], total_lines)
+    complete = _covers(entry["ranges"], total_lines)
+    return complete, entry["redacted"]
 
 
 def _mark_verification_stale(

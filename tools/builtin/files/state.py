@@ -336,7 +336,9 @@ class FileLedger:
                     Refusal.PARTIAL,
                     f"{path} was last read with offset/limit pagination "
                     "(partial view). Read the remaining pages, or use patch, "
-                    "before overwriting it.",
+                    "before overwriting it. If pages ended in '... [truncated]' "
+                    "clamped lines, re-read with full=true — clamped pages never "
+                    "count as a full read. ",
                 )
             return None
 

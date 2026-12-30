@@ -110,8 +110,13 @@ class FileOperations(ABC):
     """Abstract interface for file operations across terminal backends."""
 
     @abstractmethod
-    def read_file(self, path: str, offset: int = 1, limit: int = 2000) -> ReadResult:
-        """Read a file with pagination support."""
+    def read_file(self, path: str, offset: int = 1, limit: int = 2000, *,
+                  line_limit: Optional[int] = None) -> ReadResult:
+        """Read a file with pagination support.
+
+        ``line_limit`` overrides the per-line display clamp (chars): ``None``
+        uses the configured cap, ``0`` returns every line unclamped — the
+        whole-file-replacement proof route (see the tool's ``full`` flag)."""
 
     @abstractmethod
     def read_file_raw(self, path: str) -> ReadResult:
@@ -766,7 +771,8 @@ class ShellFileOperations(FileOperations):
         return ShellFileOperations._numbered_page(content, start_line)[0]
 
     @staticmethod
-    def _numbered_page(content: str, start_line: int, cut_lines: Optional[dict[int, str]] = None) -> tuple[str, bool]:
+    def _numbered_page(content: str, start_line: int, cut_lines: Optional[dict[int, str]] = None,
+                       line_limit: Optional[int] = None) -> tuple[str, bool]:
         """Prefix each line with a compact ``<n>|`` gutter, clamping long lines. Not
         fixed-width: padding cost ~16% more tokens per line for no accuracy gain in
         A/B, while dropping numbers regressed line-referencing."""
@@ -776,17 +782,20 @@ class ShellFileOperations(FileOperations):
         # Exactly ONE terminator is dropped, so a genuinely selected trailing
         # blank line in a page keeps its own number.
         lines = content.removesuffix('\n').split('\n')
-        return ShellFileOperations._number_lines(lines, start_line, cut_lines)
+        return ShellFileOperations._number_lines(lines, start_line, cut_lines, line_limit)
 
     @staticmethod
     def _number_lines(lines: list[str], start_line: int,
-                      cut_lines: Optional[dict[int, str]] = None) -> tuple[str, bool]:
+                      cut_lines: Optional[dict[int, str]] = None,
+                      line_limit: Optional[int] = None) -> tuple[str, bool]:
         """Number a private page list in place, retaining even the last selected blank row. *cut_lines*
-        collects what followed each clamped line, so the caller can find a secret the clamp split."""
-        max_line_length = _results.get_max_line_length()
+        collects what followed each clamped line, so the caller can find a secret the clamp split.
+        *line_limit* overrides the display clamp in chars; ``0`` disables clamping entirely (the
+        ``full`` read route — no line is cut, so no proof of completeness is lost)."""
+        max_line_length = _results.get_max_line_length() if line_limit is None else line_limit
         truncated = False
         for index, line in enumerate(lines):
-            if len(line) > max_line_length:
+            if max_line_length and len(line) > max_line_length:
                 if cut_lines is not None:
                     cut_lines[index + start_line] = line[max_line_length:max_line_length + CONTEXT_CHARS]
                 line = line[:max_line_length] + CUT_LINE_MARK
@@ -978,7 +987,7 @@ class ShellFileOperations(FileOperations):
         )
 
     def _try_read_utf16(self, path: str, offset: int, limit: int,
-                        file_size: int) -> Optional[ReadResult]:
+                        file_size: int, line_limit: Optional[int] = None) -> Optional[ReadResult]:
         """Read ``path`` as UTF-16 transcoded to UTF-8, or None (caller falls back
         to the binary-file error). Skips known-binary extensions and files over
         10 MiB. ``path`` must already be expanded."""
@@ -1053,17 +1062,20 @@ class ShellFileOperations(FileOperations):
                 f"Use offset={end_line + 1} to continue reading "
                 f"(showing {offset}-{end_line} of {total_lines} lines)")
         cut_lines: dict[int, str] = {}
-        numbered, truncated_lines = self._number_lines(page_lines, offset, cut_lines)
+        numbered, truncated_lines = self._number_lines(page_lines, offset, cut_lines, line_limit)
         return PageResult(
             _cut_lines=cut_lines,
             content=numbered, total_lines=total_lines,
             file_size=file_size, truncated=truncated, hint=" ".join(hint_parts),
             truncated_lines=True if truncated_lines else None)
 
-    def read_file(self, path: str, offset: int = 1, limit: int = 2000) -> ReadResult:
+    def read_file(self, path: str, offset: int = 1, limit: int = 2000, *,
+                  line_limit: Optional[int] = None) -> ReadResult:
         """Read a file with pagination, binary detection, and line numbers.
 
         ``offset`` is 1-indexed; ``limit`` is clamped by ``normalize_read_pagination``.
+        ``line_limit`` overrides the per-line display clamp (``0`` = no clamp; the
+        ``full`` read route).
         One shell round-trip answers every question the read needs (existence, size,
         binary sample, page, line count, trailing newline; see ``_read_probe_cmd``).
         An unparseable reply falls back to ``_read_file_sequential`` (one probe per
@@ -1074,15 +1086,16 @@ class ShellFileOperations(FileOperations):
         offset, limit = normalize_read_pagination(offset, limit)
 
         if self._native_read_enabled():
-            return self._read_file_native(path, offset, limit)
+            return self._read_file_native(path, offset, limit, line_limit=line_limit)
 
         # Images / known-binary extensions never inline content; the sequential
         # path stops at the probes for them, so don't stream their bytes.
         if self._is_image(path) or has_binary_extension(path):
-            return self._read_file_sequential(path, offset, limit)
+            return self._read_file_sequential(path, offset, limit, line_limit=line_limit)
 
         from tools.results import get_max_line_length
-        line_clamp_bytes = 4 * get_max_line_length() + 1 + CONTEXT_CHARS
+        line_clamp_bytes = (4 * get_max_line_length() + 1 + CONTEXT_CHARS
+                            if line_limit is None else (0 if line_limit == 0 else 4 * line_limit + 1))
         end_line = offset + limit - 1
         sentinel = _new_sentinel(_READ_SENTINEL_PREFIX)
         probe = self._exec(self._read_probe_cmd(path, offset, end_line, line_clamp_bytes, sentinel))
@@ -1099,7 +1112,7 @@ class ShellFileOperations(FileOperations):
                 "read_file: compound probe reply for %s has no sentinel "
                 "(exit %s, %d chars); falling back to sequential probes",
                 path, probe.exit_code, len(output))
-            return self._read_file_sequential(path, offset, limit)
+            return self._read_file_sequential(path, offset, limit, line_limit=line_limit)
 
         segments = _split_segments(output, sentinel)
         if probe.exit_code != 0 or len(segments) != 6:
@@ -1107,7 +1120,7 @@ class ShellFileOperations(FileOperations):
                 "read_file: compound probe for %s returned exit %s with %d "
                 "segments (want 6); falling back to sequential probes",
                 path, probe.exit_code, len(segments))
-            return self._read_file_sequential(path, offset, limit)
+            return self._read_file_sequential(path, offset, limit, line_limit=line_limit)
         size_seg, sample_seg, page_seg, wc_seg, tail_seg, status_seg = segments
 
         status = _strip_terminal_fence_leaks(status_seg).split()
@@ -1117,7 +1130,7 @@ class ShellFileOperations(FileOperations):
             logger.debug(
                 "read_file: compound probe for %s has unparseable status %r; "
                 "falling back to sequential probes", path, status_seg[-40:])
-            return self._read_file_sequential(path, offset, limit)
+            return self._read_file_sequential(path, offset, limit, line_limit=line_limit)
 
         try:
             file_size = int(_strip_terminal_fence_leaks(size_seg).strip())
@@ -1136,7 +1149,8 @@ class ShellFileOperations(FileOperations):
             sample_output = _strip_terminal_fence_leaks(self._head(path, 1000).stdout)
             is_binary = self._is_likely_binary(path, sample_output)
         if is_binary:
-            return self._read_binary_file(path, offset, limit, file_size, sample_bytes)
+            return self._read_binary_file(path, offset, limit, file_size, sample_bytes,
+                                          line_limit=line_limit)
 
         if read_rc != 0:
             return ReadResult(error=f"Failed to read file: {_strip_terminal_fence_leaks(page_seg)}")
@@ -1149,7 +1163,8 @@ class ShellFileOperations(FileOperations):
         file_ends_with_newline = tail_flag == "1" if tail_flag in ("0", "1") else None
         return self._assemble_read_result(
             read_output, offset=offset, end_line=end_line, total_lines=total_lines,
-            file_size=file_size, file_ends_with_newline=file_ends_with_newline)
+            file_size=file_size, file_ends_with_newline=file_ends_with_newline,
+            line_limit=line_limit)
 
     def _native_read_enabled(self) -> bool:
         return self.shell.native_read_enabled()
@@ -1162,12 +1177,14 @@ class ShellFileOperations(FileOperations):
         # Ordinary reads stream to EOF. Only tails need a boundary tied to the open handle.
         return path_stat if tail is None else os.fstat(fh.fileno())
 
-    def _native_binary_page(self, path, sample, offset, limit, file_size, tail):
+    def _native_binary_page(self, path, sample, offset, limit, file_size, tail,
+                            line_limit: Optional[int] = None):
         if not (has_binary_extension(path) or self._is_likely_binary_bytes(sample)):
             return None
         if tail is not None:  # Non-text tails use the ordinary counted path.
             return ReadResult(is_binary=True)
-        return self._read_binary_file(path, offset, limit, file_size, sample)
+        return self._read_binary_file(path, offset, limit, file_size, sample,
+                                      line_limit=line_limit)
 
     def read_tail(self, path: str, lines: int, limit: int) -> tuple[int, ReadResult]:
         """Read a bounded native tail when possible, otherwise count and settle as on remote shells."""
@@ -1178,7 +1195,8 @@ class ShellFileOperations(FileOperations):
         offset = tail_offset(self, path, lines, 1)
         return settle_tail(self, path, lines, offset, limit, self.read_file(path, offset, limit))
 
-    def _read_file_native(self, path: str, offset: int, limit: int, tail: Optional[int] = None) -> ReadResult:
+    def _read_file_native(self, path: str, offset: int, limit: int, tail: Optional[int] = None,
+                          line_limit: Optional[int] = None) -> ReadResult:
         """``read_file`` without a shell — same contract as the shell path, byte for
         byte. ``os.stat`` is the ``[ -f ]`` guard (a stat, never an open, so FIFOs and
         devices are refused before anything touches them); the first 1000 bytes drive
@@ -1201,7 +1219,7 @@ class ShellFileOperations(FileOperations):
                 return self._not_regular_error(path)
             return self._read_file_missing(path, offset, limit)
         except OSError:
-            return self._read_file_sequential(path, offset, limit)
+            return self._read_file_sequential(path, offset, limit, line_limit=line_limit)
         if not _stat.S_ISREG(st.st_mode):
             return self._not_regular_error(path)
         file_size = st.st_size
@@ -1209,13 +1227,14 @@ class ShellFileOperations(FileOperations):
             return self._image_redirect_result(file_size)
 
         from tools.results import get_max_line_length
-        clamp = 4 * get_max_line_length() + 1 + CONTEXT_CHARS
+        clamp = (4 * get_max_line_length() + 1 + CONTEXT_CHARS
+                 if line_limit is None else (None if line_limit == 0 else 4 * line_limit + 1))
         end_line = offset + limit - 1
 
         page: list[bytes] = []
         total_lines = 0
         lineno = 1              # the line currently being scanned
-        kept = bytearray()      # first ``clamp`` bytes of that line
+        kept = bytearray()      # first ``clamp`` bytes of that line (all of it when ``clamp`` is None)
         have_partial = False    # that line has bytes but no newline yet
         last_byte = b""
         digest = hashlib.sha256()
@@ -1224,7 +1243,8 @@ class ShellFileOperations(FileOperations):
                 sample = fh.read(1000)
                 st = self._page_stat(fh, st, tail)
                 file_size = st.st_size
-                binary = self._native_binary_page(path, sample, offset, limit, file_size, tail)
+                binary = self._native_binary_page(path, sample, offset, limit, file_size, tail,
+                                                  line_limit=line_limit)
                 if binary is not None:
                     return binary
                 for prefix, chunk in page_chunks(fh, file_size, tail, sample):
@@ -1250,12 +1270,14 @@ class ShellFileOperations(FileOperations):
                         nl = chunk.find(b"\n", pos)
                         in_page = offset <= lineno
                         if nl < 0:
-                            if in_page and len(kept) < clamp:
-                                kept += chunk[pos:pos + (clamp - len(kept))]
+                            if in_page and (clamp is None or len(kept) < clamp):
+                                kept += chunk[pos:] if clamp is None else chunk[pos:pos + (clamp - len(kept))]
                             have_partial = True
                             break
                         if in_page:
-                            if len(kept) < clamp:
+                            if clamp is None:
+                                kept += chunk[pos:nl]
+                            elif len(kept) < clamp:
                                 kept += chunk[pos:min(nl, pos + (clamp - len(kept)))]
                             page.append(bytes(kept) + b"\n")
                         kept = bytearray()
@@ -1264,7 +1286,7 @@ class ShellFileOperations(FileOperations):
                         lineno += 1
                         pos = nl + 1
         except OSError:
-            return self._read_file_sequential(path, offset, limit)
+            return self._read_file_sequential(path, offset, limit, line_limit=line_limit)
         except EOFError:  # truncated under the read; fall back to the counted path
             return ReadResult()
         if have_partial and offset <= lineno <= end_line:
@@ -1275,7 +1297,8 @@ class ShellFileOperations(FileOperations):
         result = self._assemble_read_result(
             read_output, offset=offset, end_line=end_line, total_lines=total_lines,
             file_size=file_size,
-            file_ends_with_newline=(last_byte == b"\n") if file_size else None)
+            file_ends_with_newline=(last_byte == b"\n") if file_size else None,
+            line_limit=line_limit)
         if tail is not None and tail_start(result.total_lines, tail, 1) != offset:
             return ReadResult()  # Line count changed after locating the suffix; retry via the counted path.
         result._tail_offset = offset if tail is not None else None
@@ -1303,12 +1326,14 @@ class ShellFileOperations(FileOperations):
         segment. The byte clamp is ``4 * max_line_length + 1`` plus the text the redaction check reads; see ``_read_file_sequential``."""
         arg = self._escape_shell_arg(path)
         mark = f"echo {sentinel}"
+        page_stage = f"sed -n '{offset},{end_line}p' {arg} 2>/dev/null"
+        if line_clamp_bytes:  # ``0`` (the ``full`` route) drops the cut stage: lines cross whole
+            page_stage += f" | cut -b1-{line_clamp_bytes} 2>/dev/null"
         return (
             f"if [ -f {arg} ]; then "
             f"wc -c < {arg} 2>/dev/null; {mark}; "
             f"head -c 1000 {arg} 2>/dev/null | base64 2>/dev/null; __hs=$?; {mark}; "
-            f"sed -n '{offset},{end_line}p' {arg} 2>/dev/null"
-            f" | cut -b1-{line_clamp_bytes} 2>/dev/null; __hr=$?; {mark}; "
+            f"{page_stage}; __hr=$?; {mark}; "
             f"wc -l < {arg} 2>/dev/null; {mark}; "
             f"tail -c 1 {arg} 2>/dev/null | wc -l; {mark}; "
             f'echo "$__hs $__hr"; '
@@ -1333,7 +1358,8 @@ class ShellFileOperations(FileOperations):
         return self._suggest_similar_files(path)
 
     def _read_binary_file(self, path: str, offset: int, limit: int,
-                          file_size: int, sample_bytes: Optional[bytes]) -> ReadResult:
+                          file_size: int, sample_bytes: Optional[bytes],
+                          line_limit: Optional[int] = None) -> ReadResult:
         """Binary branch shared by every read path: UTF-16 text (Notepad, PowerShell
         ``>``) trips the binary guard; transcode it, else refuse with the type name.
 
@@ -1342,14 +1368,16 @@ class ShellFileOperations(FileOperations):
         mangled with U+FFFD and trips the binary guard. Probe the raw bytes via the backend's Python and
         transcode to UTF-8 when a BOM or the zero-byte parity heuristic identifies UTF-16.
         """
-        utf16_result = self._try_read_utf16(path, offset, limit, file_size)
+        utf16_result = self._try_read_utf16(path, offset, limit, file_size,
+                                            line_limit=line_limit)
         if utf16_result is not None:
             return utf16_result
         return ReadResult(
             is_binary=True, file_size=file_size,
             error=describe_binary_file(sample_bytes, file_size))
 
-    def _read_file_sequential(self, path: str, offset: int, limit: int) -> ReadResult:
+    def _read_file_sequential(self, path: str, offset: int, limit: int,
+                              line_limit: Optional[int] = None) -> ReadResult:
         """One-probe-per-call read: the pre-compound form, kept as fallback for
         image / known-binary extensions and unparseable compound replies. ``path`` is
         already expanded and ``offset``/``limit`` normalized."""
@@ -1364,7 +1392,8 @@ class ShellFileOperations(FileOperations):
             return self._image_redirect_result(file_size)
         is_binary, sample_bytes = self._detect_binary(path)
         if is_binary:
-            return self._read_binary_file(path, offset, limit, file_size, sample_bytes)
+            return self._read_binary_file(path, offset, limit, file_size, sample_bytes,
+                                          line_limit=line_limit)
 
         # Clamp each line to a byte budget IN THE SHELL so a 400MB single-line file
         # never crosses the exec transport. 4*max+1 BYTES (not max+1): ``cut -b`` can
@@ -1373,11 +1402,13 @@ class ShellFileOperations(FileOperations):
         # (silent truncation). UTF-8 codepoints are ≤4 bytes, so every over-long
         # line still trips the char clamp, which also drops a boundary-split U+FFFD.
         from tools.results import get_max_line_length
-        line_clamp_bytes = 4 * get_max_line_length() + 1 + CONTEXT_CHARS
+        line_clamp_bytes = (4 * get_max_line_length() + 1 + CONTEXT_CHARS
+                            if line_limit is None else (0 if line_limit == 0 else 4 * line_limit + 1))
         end_line = offset + limit - 1
-        read_result = self._exec(
-            f"sed -n '{offset},{end_line}p' {self._escape_shell_arg(path)}"
-            f" | cut -b1-{line_clamp_bytes}")
+        page_stage = f"sed -n '{offset},{end_line}p' {self._escape_shell_arg(path)}"
+        if line_clamp_bytes:
+            page_stage += f" | cut -b1-{line_clamp_bytes}"
+        read_result = self._exec(page_stage)
         if read_result.exit_code != 0:
             return ReadResult(error=f"Failed to read file: {read_result.stdout}")
         read_output = _strip_terminal_fence_leaks(read_result.stdout)
@@ -1397,11 +1428,13 @@ class ShellFileOperations(FileOperations):
                 file_ends_with_newline = _strip_terminal_fence_leaks(tail_result.stdout).strip() != "0"
         return self._assemble_read_result(
             read_output, offset=offset, end_line=end_line, total_lines=total_lines,
-            file_size=file_size, file_ends_with_newline=file_ends_with_newline)
+            file_size=file_size, file_ends_with_newline=file_ends_with_newline,
+            line_limit=line_limit)
 
     def _assemble_read_result(self, read_output: str, *, offset: int, end_line: int,
                               total_lines: int, file_size: int,
-                              file_ends_with_newline: Optional[bool]) -> ReadResult:
+                              file_ends_with_newline: Optional[bool],
+                              line_limit: Optional[int] = None) -> ReadResult:
         """Turn a raw ``sed | cut`` page into the final ``ReadResult``. Shared by every
         read path so the BOM strip, pagination hint, ``cut`` newline-artifact fix and
         the ambiguous-silence guards never drift apart. ``file_ends_with_newline`` is
@@ -1435,7 +1468,7 @@ class ShellFileOperations(FileOperations):
                     f"({total_lines} lines total). Retry with offset <= "
                     f"{total_lines}."))
         cut_lines: dict[int, str] = {}
-        numbered, truncated_lines = self._numbered_page(read_output, offset, cut_lines)
+        numbered, truncated_lines = self._numbered_page(read_output, offset, cut_lines, line_limit)
         return PageResult(
             _cut_lines=cut_lines,
             content=numbered, total_lines=total_lines,

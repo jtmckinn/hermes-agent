@@ -781,7 +781,9 @@ def _stale_write_refusal(filepath: str, reason: str, resolved: str | None = None
         "error": (
             f"Refusing to overwrite {filepath}: {reason} "
             "The file was NOT modified. Reload the current contents with read_file "
-            "(every page, for a file that needs offset/limit), merge the requested "
+            "(every page, for a file that needs offset/limit; pass full=true when "
+            "pages show '... [truncated]' clamped lines — clamped pages never prove "
+            "a full read), merge the requested "
             "change, then call write_file again. For small edits, prefer patch so "
             "existing unrelated changes are preserved."),
         "stale_write_blocked": True,

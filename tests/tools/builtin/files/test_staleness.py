@@ -506,3 +506,94 @@ def test_document_read_fingerprints_only_a_host_file(tmp_path, monkeypatch, on_h
     # Only a host fingerprint can disagree with another version of the file.
     verdict = file_state.get_ledger().decide(task, str(doc), Version("other"), whole_file=True)
     assert (verdict is not None) is on_host
+
+
+# ── full-read proof on line-truncated files (t_0b32d4a7) ──────────────────
+
+def _long_line_fixture(tmp_path, name="wide.csv", rows=30, cell=1200):
+    """Lines far past the per-line display clamp: every clamped page shows
+    '... [truncated]' markers, so paging alone can never prove a full read."""
+    target = tmp_path / name
+    target.write_text("".join(
+        ",".join(ch * cell for ch in "XYZ") + str(i) + "\n" for i in range(rows)),
+        encoding="utf-8")
+    return target
+
+
+def _page_until_done(task_id, target, monkeypatch, full=False, budget=20_000):
+    monkeypatch.setattr(file_tools, "_get_max_read_chars", lambda: budget)
+    offset, pages = 1, 0
+    while True:
+        out = _j(read_file_tool(str(target), offset=offset, limit=2000, task_id=task_id, full=full))
+        assert not out.get("error"), out
+        pages += 1
+        assert pages < 200, "paging never ended"
+        if not out.get("truncated"):
+            return pages
+        offset = out.get("next_offset")
+        assert offset is not None, out
+
+
+def test_clamped_paging_of_line_truncated_file_still_refuses_overwrite(tmp_path, monkeypatch):
+    """The retained guard: a file whose lines are display-clamped is, by every
+    clamped page, not fully seen — write_file must keep refusing."""
+    _bind_local(monkeypatch, tmp_path)
+    target = _long_line_fixture(tmp_path)
+    _page_until_done("tclamp", target, monkeypatch)
+    refusal = _j(write_file_tool(str(target), "gone\n", task_id="tclamp"))
+    assert refusal.get("stale_write_blocked") is True
+    assert "full=true" in refusal["error"]  # the refusal teaches the supported route
+    assert target.read_text(encoding="utf-8") != "gone\n"
+
+
+def test_full_read_route_earns_write_proof_on_line_truncated_file(tmp_path, monkeypatch):
+    """The fix: paging the same fixture with full=true (no clamp, nothing hidden)
+    establishes the whole-file baseline; the write then lands."""
+    _bind_local(monkeypatch, tmp_path)
+    target = _long_line_fixture(tmp_path)
+    pages = _page_until_done("tfull", target, monkeypatch, full=True)
+    assert pages > 1, "fixture must actually page under the char budget"
+    done = _j(read_file_tool(str(target), offset=1, limit=1, task_id="tfull", full=True))
+    assert "[truncated]" not in done["content"]  # full pages are byte-complete
+    ok = _j(write_file_tool(str(target), "replaced\n", task_id="tfull"))
+    assert not ok.get("error"), ok
+    assert target.read_text(encoding="utf-8") == "replaced\n"
+
+
+def test_unclamped_reread_cures_earlier_clamped_pages(tmp_path, monkeypatch):
+    """Redaction is tracked per range, not per file: after clamped pages leave the
+    entry redacted, a full=true pass over every line cures the proof."""
+    _bind_local(monkeypatch, tmp_path)
+    target = _long_line_fixture(tmp_path)
+    _page_until_done("tcure", target, monkeypatch)  # clamped first
+    _page_until_done("tcure", target, monkeypatch, full=True)  # then byte-complete
+    ok = _j(write_file_tool(str(target), "cured\n", task_id="tcure"))
+    assert not ok.get("error"), ok
+    assert target.read_text(encoding="utf-8") == "cured\n"
+
+
+def test_full_read_proof_still_refuses_after_foreign_change(tmp_path, monkeypatch):
+    """The guard keeps its teeth: proof earned at one version does not survive an
+    outside edit of the same file."""
+    _bind_local(monkeypatch, tmp_path)
+    target = _long_line_fixture(tmp_path)
+    _page_until_done("tforeign", target, monkeypatch, full=True)
+    with open(target, "a", encoding="utf-8") as fh:
+        fh.write("INJECTED\n")
+    refusal = _j(write_file_tool(str(target), "lost\n", task_id="tforeign"))
+    assert refusal.get("stale_write_blocked") is True
+    assert "modified since" in refusal["error"]
+    assert target.read_text(encoding="utf-8").endswith("INJECTED\n")
+
+
+def test_short_line_paging_control_still_earns_proof(tmp_path, monkeypatch):
+    """Control from the intake: short lines clamp-free — plain paging completes the
+    baseline exactly as before the full= route existed."""
+    _bind_local(monkeypatch, tmp_path)
+    target = tmp_path / "plain.csv"
+    target.write_text("".join(("col," * 10) + str(i) + "\n" for i in range(2500)), encoding="utf-8")
+    pages = _page_until_done("tshort", target, monkeypatch)
+    assert pages > 1
+    ok = _j(write_file_tool(str(target), "short-replaced\n", task_id="tshort"))
+    assert not ok.get("error"), ok
+    assert target.read_text(encoding="utf-8") == "short-replaced\n"

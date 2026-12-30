@@ -154,6 +154,11 @@ def _redact_page(content: str, uncut: str, cut_lines: dict[int, str], offset: in
 # Above this size, a wide read (limit > 200) gets a hint toward targeted reads.
 _LARGE_FILE_HINT_BYTES = 512_000
 
+# Above this size, a full=true read proceeds one line per call: an unclamped
+# page is assembled whole before the char budget trims it, so on multi-MB
+# files a wide limit would stream megabytes to discard them.
+_FULL_READ_LINE_AT_A_TIME_BYTES = 4_000_000
+
 def _current_version_for_ops(
     resolved: str | None,
     file_ops,
@@ -194,6 +199,7 @@ def _file_ops_uses_host_paths(file_ops) -> bool:
 # must be checked).
 _V4A_SINGLE_HEADER_RE = re.compile(r'^(\*\*\*\s*(Update|Add|Delete)\s+File:\s*)(.+)$', re.MULTILINE)
 _V4A_MOVE_HEADER_RE = re.compile(r'^(\*\*\*\s*Move\s+File:\s*)(.+?)\s*->\s*(.+)$', re.MULTILINE)
+_V4A_MOVE_TO_HEADER_RE = re.compile(r'^(\*\*\*\s*Move\s+to:\s*)(.+)$', re.MULTILINE)
 
 
 def _rewrite_v4a_patch_paths_for_host(patch: str, path_to_resolved: dict, path_to_entry: dict,
@@ -225,9 +231,12 @@ def _rewrite_v4a_patch_paths_for_host(patch: str, path_to_resolved: dict, path_t
     patch = _V4A_SINGLE_HEADER_RE.sub(
         lambda m: m.group(0) if _as_written(m) else f"{m.group(1)}{_res(m.group(3), entry=m.group(2) == 'Delete')}",
         patch)
-    return _V4A_MOVE_HEADER_RE.sub(
+    patch = _V4A_MOVE_HEADER_RE.sub(
         lambda m: m.group(0) if _as_written(m)
         else f"{m.group(1)}{_res(m.group(2), entry=True)} -> {_res(m.group(3), entry=True)}", patch)
+    return _V4A_MOVE_TO_HEADER_RE.sub(
+        lambda m: m.group(0) if (hosted and not m.group(2).strip().startswith("~"))
+        else f"{m.group(1)}{_res(m.group(2), entry=True)}", patch)
 
 
 def _is_blocked_device(filepath: str, base_dir: str | PurePath | None = None) -> bool:
@@ -472,7 +481,7 @@ def _special_file_kind(path) -> str | None:
 
 
 def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task_id: str,
-                             tail: int | None = None) -> str | None:
+                             tail: int | None = None, full: bool = False) -> str | None:
     """Render an extractable document (.docx/.xlsx/.pdf/...) as paginated text.
 
     Returns the JSON result, a tool_error for an actionable extraction failure
@@ -539,7 +548,8 @@ def _read_extracted_document(path: str, _resolved, offset: int, limit: int, task
     end_line = offset + limit - 1
     # A blank final row is part of the page, not a string terminator.
     cut_lines: dict[int, str] = {}
-    numbered, truncated_lines = ShellFileOperations._number_lines(lines[offset - 1:end_line], offset, cut_lines)
+    numbered, truncated_lines = ShellFileOperations._number_lines(
+        lines[offset - 1:end_line], offset, cut_lines, 0 if full else None)
     result_dict = {
         "content": numbered,
         "total_lines": total_lines,
@@ -681,7 +691,7 @@ def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
     return None
 
 
-def _read_page(file_ops, resolved, path, task_id, offset, limit, tail):
+def _read_page(file_ops, resolved, path, task_id, offset, limit, tail, full: bool = False):
     """Resolve a tail before dedup; defer an ordinary page until we know it isn't cached."""
     host = _file_ops_uses_host_paths(file_ops)
     source = resolved if host else path
@@ -689,19 +699,24 @@ def _read_page(file_ops, resolved, path, task_id, offset, limit, tail):
     result = None
     if tail is not None:
         offset, result = file_ops.read_tail(source, tail, limit)
-    key = (resolved, offset, limit)
+    key = (resolved, offset, limit, "full" if full else "view")
     data, cached, served = _dedup_lookup(task_id, key)
     # A review fork shares its parent's task ID but needs its own read (#95976).
     if (served and not is_background_review() and _is_unchanged(resolved, cached, before)
             and (tail is None or _file_metadata(resolved) == before)):
         return offset, None, before, data, key
     if result is None:
-        result = file_ops.read_file(source, offset, limit)
+        result = file_ops.read_file(source, offset, limit, line_limit=0 if full else None)
     return offset, result, before, data, key
 
 
-def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str:
+def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default",
+                   full: bool = False) -> str:
     """Read a file with pagination and line numbers.
+
+    ``full=True`` removes the per-line display clamp: every returned line is
+    byte-complete, which is what establishes write_file's whole-file
+    replacement proof when the file's lines are too long for a clamped view.
 
     Guard order: NT/device-namespace prefix (raw string, no resolution) →
     device-path blocklist (no I/O) → stat-based special-file guard (host only)
@@ -712,6 +727,18 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         raw_offset = offset
         offset, limit = normalize_read_pagination(offset, limit)
         tail, limit = tail_request(raw_offset, limit)
+        if full and tail is None and limit > 1:
+            # An unclamped page of a file with huge lines would assemble (and
+            # then discard past the char budget) up to `limit` full lines. Over
+            # this threshold read one line per call; below it the char budget
+            # bounds context and the re-assembly cost stays bounded per call.
+            try:
+                _size_probe = os.stat(_resolve_path_for_task(path, task_id)
+                                      if not _read_device_base(path, task_id)[1] else path).st_size
+            except (OSError, ValueError):
+                _size_probe = 0
+            if _size_probe > _FULL_READ_LINE_AT_A_TIME_BYTES:
+                limit = 1
 
         # On the RAW model-supplied string, before any expanduser()/resolve():
         # on Windows resolving \??\UNC\host\share already sends SMB auth (NTLM
@@ -751,7 +778,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         if refused_or_listed is not None:
             return refused_or_listed
 
-        extracted = _read_extracted_document(path, _resolved, offset, limit, task_id, tail=tail)
+        extracted = _read_extracted_document(path, _resolved, offset, limit, task_id, tail=tail, full=full)
         if extracted is not None:
             return extracted
 
@@ -768,7 +795,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
             return cached_not_found
         file_ops = _get_file_ops(task_id)
         offset, result, version_before, task_data, dedup_key = _read_page(
-            file_ops, resolved_str, path, task_id, offset, limit, tail)
+            file_ops, resolved_str, path, task_id, offset, limit, tail, full)
         if result is None:
             return _dedup_stub_or_block(task_data, dedup_key, path)
         result_dict = result.to_dict()
@@ -1170,6 +1197,7 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
 
     headers = [(m.group(3), m.group(2) in ("Update", "Add")) for m in _V4A_SINGLE_HEADER_RE.finditer(patch)]
     headers += [(g, False) for m in _V4A_MOVE_HEADER_RE.finditer(patch) for g in (m.group(2), m.group(3))]
+    headers += [(m.group(2), False) for m in _V4A_MOVE_TO_HEADER_RE.finditer(patch)]
     paths: list[str] = []
     content_paths: list[str] = []
     entry_paths: list[str] = []
@@ -1180,7 +1208,7 @@ def _collect_v4a_header_paths(patch: str) -> tuple[list[str], list[str], list[st
                 f"V4A patch header contains '..' traversal: {v4a_path!r}. "
                 "Use the agent's cwd-relative path (no '..') or an absolute "
                 "path in '*** Update File:' / '*** Add File:' / "
-                "'*** Delete File:' / '*** Move File:' headers.")
+                "'*** Delete File:' / '*** Move File:' / '*** Move to:' headers.")
         paths.append(v4a_path)
         (content_paths if writes_text else entry_paths).append(v4a_path)
     return paths, content_paths, entry_paths
@@ -1467,7 +1495,8 @@ READ_FILE_SCHEMA = {
         "properties": {
             "path": {"type": "string", "description": "File to read, or a directory to list with each entry's type and size (absolute, relative, or ~/path)"},
             "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed); negative reads the last N lines", "default": 1},
-            "limit": {"type": "integer", "description": "Maximum number of lines to read. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000}
+            "limit": {"type": "integer", "description": "Maximum number of lines to read. Reads are additionally capped at a ~100K-character budget with a next_offset continuation.", "default": DEFAULT_READ_LIMIT, "maximum": 2000},
+            "full": {"type": "boolean", "description": "Return every line byte-complete with no '... [truncated]' clamping. Use when you must replace a whole file whose lines are long: only unclamped pages establish the full-read proof write_file requires. Costs more context; page with offset/limit as usual.", "default": False}
         },
         "required": ["path"]
     }
@@ -1545,7 +1574,7 @@ _PATCH_V4A_DESCRIPTION = PATCH_SCHEMA["description"] + (
 
 _PATCH_V4A_PARAM = {
     "type": "string",
-    "description": "V4A patch, sent instead of path, old_string and new_string. Format:\n*** Begin Patch\n*** Update File: path/to/file\n@@ context hint @@\n context line\n-removed line\n+added line\n*** End Patch",
+    "description": "V4A patch, sent instead of path, old_string and new_string. Format:\n*** Begin Patch\n*** Update File: path/to/file\n@@ context hint @@\n context line\n-removed line\n+added line\n*** End Patch\nMove a file: '*** Move File: old -> new' (no hunks), or '*** Move to: new' right after an '*** Update File:' header to edit and rename in one step.",
 }
 
 
@@ -1603,7 +1632,9 @@ SEARCH_FILES_SCHEMA = {
 
 def _handle_read_file(args, **kw):
     tid = kw.get("task_id") or "default"
-    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1), limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid)
+    return read_file_tool(path=args.get("path", ""), offset=args.get("offset", 1),
+                          limit=args.get("limit", DEFAULT_READ_LIMIT), task_id=tid,
+                          full=bool(args.get("full", False)))
 
 
 def _handle_write_file(args, **kw):
