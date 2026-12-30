@@ -504,6 +504,10 @@ def _rearm_parent_quarantine(key: str, attempts: int, park_id: str, root: Path) 
     if int(record["attempts"]) >= _attempt_limit(record):
         record.update(status="quarantined", replayed=True, replay_exhausted=True, error=(
             f"the redrive ladder was spent ({record['attempts']} attempt(s)); kept as evidence"))
+        # Loud, not silent: this is the moment the payload's life ends, so its owner hears it now
+        # rather than at the 72 h retirement pass (Justin 2026-12-29, expiry must be loud).
+        if not record.get("lost_announced"):
+            record["lost_announced"] = _announce_lost(record, str(record["error"]))
     else:
         _arm_next_attempt(record, 0, f"parked hand-off {park_id[:12]} expired unadmitted")
     atomic_json_write(path, record, fsync_dir=True, mode=0o600)
@@ -816,3 +820,177 @@ def drain_legacy_pending() -> None:
             job = record.get("job") or {}
             if record["status"] in ("transferred", "suppressed", "failed") and job.get("execution_id"):
                 _settle_parked(record, job)
+    # Housekeeping leg of the same tick: yesterday's evidence must not be retried forever, and a
+    # payload that is ending its life has to say so before it stops existing in the live store.
+    try:
+        retired = retire_stale()
+    except Exception:  # noqa: BLE001 - retirement never blocks a delivery
+        logger.warning("Bot Chat retirement pass failed", exc_info=True)
+        retired = []
+    for line in retired:
+        logger.info("Bot Chat retirement: %s", line)
+
+
+# ---------------------------------------------------------------------------
+# Retirement: a store that only ever grows is where a dead alert hides.
+#
+# Justin's ruling 2026-12-29 (permission-audit round 2, canonical 23a29d29): a park older than
+# 72 h whose state is superseded retires with a receipt line instead of being retried hundreds of
+# times, and an alert that is about to vanish escalates to its owner chat as LOST instead of
+# disappearing. Records are still never deleted -- they move to ``cron/bot_chat_archive`` carrying
+# a receipt, so the drain leaves the audit trail intact (measured the same day: 479 pending + 40
+# quarantined records across profile stores, 111 of them ``expired``, owner alerts no human saw).
+# ---------------------------------------------------------------------------
+PARK_ARCHIVE_AFTER_S = float(os.environ.get("BOT_CHAT_PARK_ARCHIVE_AFTER_S", 72 * 3600))
+_ANY_STATUS = ("queued", "transferred", "handed_off", "settled", "suppressed", "expired",
+               "failed", "ambiguous", "claimed", "quarantined", "closed", "delivered")
+# Terminal dispositions that provably never reached an admission: the payload was lost.
+_LOST_STATUSES = ("expired", "failed", "ambiguous", "claimed")
+
+
+def _age_of(record: dict, path: Path) -> float | None:
+    """Age in seconds, from the record's own stamp and falling back to the file's mtime.
+
+    Terminal records written before ``parked_at`` existed carry no stamp, and the retirement pass
+    has to date them; their file mtime has not been rewritten, because nothing retries a record
+    that is no longer ``queued``.
+    """
+    age_s = parked_age_s(record)
+    if age_s is not None:
+        return age_s
+    try:
+        return max(0.0, time.time() - path.stat().st_mtime)
+    except OSError:
+        return None
+
+
+def _lost_reason(record: dict) -> str:
+    """Why this record counts as a lost alert, or '' when it was delivered or is still owed."""
+    status = str(record.get("status") or "")
+    if status in _LOST_STATUSES:
+        return f"booked {status!r} without admission: {str(record.get('error') or '')[:160]}"
+    if status == "quarantined" and record.get("replay_exhausted"):
+        return "the redrive ladder was spent without an admission"
+    return ""
+
+
+def _announce_lost(record: dict, reason: str) -> str:
+    """Page the owner chat that a payload is being lost, so expiry is loud instead of silent.
+
+    Sent under a fresh id: the payload's own id may already be burned on the authority, and a
+    replay of a terminal id returns the old receipt instead of waking anyone. The outcome is
+    written back onto the record, so a notice that could not be delivered is evidence rather than
+    a second silent loss.
+    """
+    from bots.live_delivery import deliver_to_live_owner, find_canonical_live_owner
+
+    try:
+        home = Path(str(record.get("home"))).resolve()
+    except (OSError, TypeError, ValueError):
+        return "no usable home"
+    if not (home / "state.db").is_file():
+        return "owner store unreadable"
+    job = record.get("job") or {}
+    age_s = _age_of(record, Path(str(record.get("id") or "")))
+    text = ("ALERT LOST — a Bot Chat alert was never delivered and is being retired; no human or "
+            f"owner bot ever saw it.\nreason: {reason}\nage: "
+            f"{f'{age_s / 3600:.1f} h' if age_s is not None else 'undated'}\n"
+            f"job: {job.get('name') or job.get('id') or '-'}\n"
+            f"attempts: {record.get('attempts') or record.get('refusals') or 0}\n"
+            f"original follows:\n{str(record.get('content') or '')[:1500]}")
+    try:
+        owner = find_canonical_live_owner(home)
+        if owner is None:
+            return "no live owner"
+        receipt = deliver_to_live_owner(
+            home, owner, text, delivery_id=f"{record.get('id')}:lost",
+            notification_category="diagnostic", presentation="notice")
+    except Exception as exc:  # noqa: BLE001 - a loud notice must never break the drain
+        return f"failed: {type(exc).__name__}: {exc}"
+    if receipt.get("admission_id") or receipt.get("status") == "queued":
+        return "announced"
+    return f"refused: {receipt.get('reason') or receipt.get('error') or 'no admission'}"
+
+
+def _superseded_reason(root: Path, record: dict, delivered: list[dict]) -> str:
+    """Why a still-``queued`` park can never be news again, or '' while it is still owed."""
+    job = record.get("job") or {}
+    job_id = job.get("id")
+    if job_id:
+        from cron.jobs import get_job
+
+        try:
+            if get_job(job_id) is None:
+                return f"the job {job_id} it came from no longer exists"
+        except Exception:  # noqa: BLE001 - unknown job state is not proof of supersession
+            pass
+    content = str(record.get("content") or "")
+    stamp = int(record.get("parked_at") or record.get("sequence") or 0)
+    for other in delivered:
+        other_job = other.get("job") or {}
+        if (other_job.get("id") == job_id and str(other.get("content") or "") == content
+                and int(other.get("parked_at") or other.get("sequence") or 0) > stamp):
+            return "the same alert was delivered later"
+    return ""
+
+
+def _archive(path: Path, record: dict, reason: str, receipt: str, notice: str = "") -> None:
+    dest_root = path.parent.parent / "bot_chat_archive"
+    make_user_dir(dest_root, parents=True, exist_ok=True, mode=0o700)
+    record["retirement"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "reason": reason,
+                            "receipt": receipt, "lost_notice": notice}
+    atomic_json_write(dest_root / path.name, record, fsync_dir=True, mode=0o600)
+    path.unlink(missing_ok=True)
+    with (dest_root / "retirements.jsonl").open("a", encoding="utf-8") as handle:
+        handle.write(receipt + "\n")
+
+
+def retire_stale(roots: list[Path] | None = None, *, announce: bool = True) -> list[str]:
+    """Move superseded and terminal parks past 72 h into the archive; announce real losses.
+
+    Returns the receipt lines. Never raises for one bad record: the caller runs on the cron tick,
+    and a retirement failure must leave the record where it is, not stop deliveries.
+    """
+    receipts: list[str] = []
+    for root in (roots if roots is not None else
+                 [*quarantine_roots(), get_hermes_home().resolve() / "cron" / "bot_chat_pending"]):
+        if not root.is_dir():
+            continue
+        try:
+            records = _records(root, _ANY_STATUS)
+        except Exception:  # noqa: BLE001
+            logger.warning("Bot Chat retirement could not read %s", root, exc_info=True)
+            continue
+        delivered = [record for _p, record in records
+                     if record.get("status") in ("transferred", "handed_off", "settled", "delivered")]
+        for path, record in records:
+            try:
+                age_s = _age_of(record, path)
+                if age_s is None or age_s < PARK_ARCHIVE_AFTER_S:
+                    continue
+                reason = _lost_reason(record)
+                if not reason and record.get("status") == "queued":
+                    reason = _superseded_reason(root, record, delivered)
+                    if not reason:
+                        continue  # still owed: the retry ladder, not the archive, owns it
+                    receipt_kind = "superseded"
+                elif reason:
+                    receipt_kind = "lost"
+                else:
+                    receipt_kind = "terminal"
+                lost = announce and receipt_kind != "terminal" and not record.get("lost_announced")
+                notice = _announce_lost(record, reason or f"retired at {age_s / 3600:.0f} h") if lost else "skipped"
+                if lost:
+                    record["lost_announced"] = notice
+                job = record.get("job") or {}
+                line = (f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} archived {path.name} "
+                        f"kind={receipt_kind} status={record.get('status')} "
+                        f"job={job.get('id') or '-'} age={age_s / 3600:.1f}h "
+                        f"reason={reason or 'terminal evidence'} lost_notice={notice}")
+                _archive(path, record, reason or f"terminal evidence past {PARK_ARCHIVE_AFTER_S / 3600:.0f} h", line, notice)
+                receipts.append(line)
+            except Exception as exc:  # noqa: BLE001 - one bad record never stops the pass
+                logger.log(logging.DEBUG if path in _warned else logging.WARNING,
+                           "Bot Chat retirement left %s in place: %s", path, exc, exc_info=True)
+                _warned.add(path)
+    return receipts
