@@ -12,6 +12,36 @@ import pytest
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 
 
+# ── Cold-cache warm: the guard's own first manifest read ───────────────────
+#
+# The guard below inspects every subprocess command through
+# ``gateway.status.gateway_spawn_intent_subcommand``, whose identity matcher calls
+# ``pm.environments.cli_launcher_names()`` — a ``functools.cache``d read of
+# ``<checkout-parent>/manifest.json``. On a host whose checkout lives inside the
+# real Hermes home (the fleet main host: ``/home/justin/.hermes/hermes-agent``)
+# that path is ``/home/justin/.hermes/manifest.json`` — REAL-home I/O, which
+# ``tests/home_io_guard.py`` refuses. A full-suite parent run never notices
+# because an earlier import warms the cache, so the refusal only appears on a
+# cold cache: any single-file pytest run, exactly how a worker debugs one file.
+#
+# It must be warmed HERE, at module-import time (conftest is imported before
+# collection and before any test phase): the home-I/O guard is armed only for the
+# test phase, so a first read from inside a fixture or a test — including a
+# session-scoped warm — is itself refused as real-home I/O. One warm here covers
+# every file on the host condition; do not re-inline it per file (7d2dad4c96 and
+# t_96759dd4 each carried their own copy; t_189da40f hoisted them into this one).
+#
+# Best-effort: hosts whose checkout sits outside the real home resolve a harmless
+# path, and an older tree without the function reads identically to before —
+# either way behaviour is unchanged, so a failure here must never break a run.
+try:
+    from pm.environments import cli_launcher_names as _warm_cli_launcher_names
+
+    _warm_cli_launcher_names()
+except Exception:  # pragma: no cover - warming is best-effort, never a test dependency
+    pass
+
+
 # ── Live-system guard ──────────────────────────────────────────────────────
 #
 # Several test files exercise the gateway-restart / kill code paths

@@ -20,22 +20,13 @@ import pytest
 
 from tools import worker_terminal_fence as wtf
 
-# Warm the payload-manifest lookup during collection (t_96759dd4 verification).
-# On a host whose checkout lives inside the real Hermes home — the fleet main host
-# (/home/justin/.hermes/hermes-agent) — the live-system guard's Popen wrapper calls
-# gateway.status.gateway_spawn_intent_subcommand → pm.environments.cli_launcher_names()
-# → _payload_manifest(), which reads <home>/manifest.json. Uncached, that read lands
-# inside the guarded phase and the home-I/O guard refuses it, so every test in this
-# file that spawns a subprocess fails standalone with "TEST BUG: file I/O against the
-# REAL hermes home"; a full-suite parent masks it because an earlier import warmed the
-# cache. Proven pre-existing (28 failed / 9 passed with this file at HEAD, standalone,
-# same command). Same cold-cache chain the update family was fixed for in 7d2dad4c96.
-try:
-    from pm.environments import cli_launcher_names as _warm_cli_launcher_names
-
-    _warm_cli_launcher_names()
-except Exception:  # pragma: no cover - warming is best-effort, never a test dependency
-    pass
+# No cold-cache warm belongs in this file any more (t_189da40f). This file's
+# standalone green on the fleet main host depends on the guard's launcher-name
+# cache being warm before the guarded phase; that warm now lives once for every
+# file in tests/_fixtures/live_system_guard.py (imported by tests/conftest.py at
+# collection time). Original defect and proof: t_96759dd4 — with a cold cache
+# this file failed 28/37 standalone with "TEST BUG: file I/O against the REAL
+# hermes home"; the same chain was fixed for the update family in 7d2dad4c96.
 
 
 @pytest.fixture(autouse=True)
