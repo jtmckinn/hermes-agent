@@ -163,6 +163,90 @@ async def test_context_overflow_retries_once_unless_the_failed_dm_is_still_an_op
     assert (record['status'], record['reason']) == ('failed', 'context_overflow'), record
 
 
+LOCK_DEFERRAL = ('Context compression is already running for this session. Please retry in a moment — '
+                 'your next message will be processed once the concurrent compression finishes.')
+
+
+async def _deferred_behind_a_held_lock(bot, monkeypatch, message='wake'):
+    """A delivery the turn loop deferred on a compression lock that outlives its settlement."""
+    from bots.live_delivery import read_delivery_result
+    from gateway import session_bot
+    monkeypatch.setattr(session_bot, '_COMPRESSION_POLL_SECONDS', 0.02)
+    coordination = bot.authority.persistence.coordination
+    assert coordination.try_acquire_compression_lock(session_id=bot.chat, holder='compressor')
+    seed_messages(bot.authority.persistence, bot.chat, {'role': 'user', 'content': message,
+                                                        'platform_message_id': 'bot:' + KEY})
+    bot.errors[:] = [LOCK_DEFERRAL]
+    await session_bot.deliver(bot.connection, dict(id=KEY, profile='default', message=message))
+    for _ in range(200):
+        await asyncio.sleep(0.02)
+        if getattr(bot.authority, '_bot_compression_waits', None):
+            break
+    await asyncio.sleep(0.2)  # several polls
+    record = await asyncio.to_thread(read_delivery_result, bot.home, KEY)
+    assert record['status'] == 'claimed' and 'retry' not in record, record
+    assert len(_admissions(bot)) == 1, 'the one retry must not be spent against a held lock'
+    return lambda: coordination.release_compression_lock(session_id=bot.chat, holder='compressor')
+
+
+@pytest.mark.asyncio
+async def test_a_compression_lock_deferral_retries_once_after_the_lock_clears(bot, monkeypatch):
+    from gateway.session_bot import deliver
+    release = await _deferred_behind_a_held_lock(bot, monkeypatch)
+    # The wait holds no mailbox lock (this answers at once) and a repeated deliver starts no second one.
+    again = await asyncio.wait_for(deliver(bot.connection, dict(id=KEY, profile='default', message='wake')), 5)
+    assert again['status'] == 'claimed' and len(_admissions(bot)) == 1
+    release()
+    receipt = await _settled(bot, 2)
+    assert (receipt['status'], receipt['reply']) == ('settled', 'pong'), receipt
+    await _settle_quietly(bot)
+    assert [r['request_id'] for r in _admissions(bot)] == ['bot:' + KEY, 'bot:' + KEY + ':retry']
+    assert not bot.authority._bot_compression_waits
+
+
+@pytest.mark.asyncio
+async def test_a_lock_that_never_clears_costs_one_bounded_retry(bot, monkeypatch):
+    from gateway import session_bot
+    monkeypatch.setattr(session_bot, '_COMPRESSION_WAIT_SECONDS', 0.6)
+    await _deferred_behind_a_held_lock(bot, monkeypatch)
+    bot.errors[:] = [LOCK_DEFERRAL]
+    receipt = await _settled(bot, 2)
+    await _settle_quietly(bot)
+    assert (receipt['status'], receipt['reason']) == ('failed', 'compression_busy'), receipt
+    assert len(_admissions(bot)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_restarted_owner_resumes_the_wait_from_the_receipt(bot, monkeypatch):
+    from gateway.session_bot import recover_bot_deliveries
+    release = await _deferred_behind_a_held_lock(bot, monkeypatch)
+    bot.authority._stopping = True
+    await _settle_quietly(bot)  # a stopping owner does not wait for the lock
+    bot.authority._stopping = False
+    bot.authority._bot_compression_waits.clear()
+    await recover_bot_deliveries(bot.authority)
+    assert len(_admissions(bot)) == 1
+    release()
+    receipt = await _settled(bot, 2)
+    assert (receipt['status'], receipt['reply']) == ('settled', 'pong'), receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('later', 'refused'), [
+    ({'role': 'assistant', 'content': 'handled with the next message'}, 'already_answered'),
+    ({'role': 'user', 'content': 'someone else asks'}, 'open_user_tail'),
+])
+async def test_a_deferred_dm_the_conversation_moved_past_is_not_replayed(bot, monkeypatch, later, refused):
+    from bots.live_delivery import read_delivery_result
+    release = await _deferred_behind_a_held_lock(bot, monkeypatch)
+    seed_messages(bot.authority.persistence, bot.chat, later)
+    release()
+    await _settle_quietly(bot)
+    record = await asyncio.to_thread(read_delivery_result, bot.home, KEY)
+    assert (record['status'], record['reason']) == ('failed', 'compression_busy'), record
+    assert record['retry']['refused'] == refused and len(_admissions(bot)) == 1
+
+
 @pytest.mark.asyncio
 async def test_a_message_larger_than_the_window_is_never_retried(bot):
     from gateway.session_bot import deliver, recover_bot_deliveries

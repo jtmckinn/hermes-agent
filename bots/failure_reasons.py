@@ -26,6 +26,11 @@ PROVIDER_QUOTA_LIMIT = "provider_quota_limit"
 PROVIDER_RATE_LIMIT = "provider_rate_limit"
 PROVIDER_SERVER_ERROR = "provider_server_error"
 CONTEXT_OVERFLOW = "context_overflow"
+# The turn was deferred because another path holds the session's compression lock
+# (``agent.conversation_loop._compression_deferred_result``, ``reason="lock"``). The transcript is about
+# to shrink, so the same message can run once that lock clears. Not ``context_overflow``: retrying that
+# way would start a second compression against the lock holder.
+COMPRESSION_BUSY = "compression_busy"
 MISSING_CONFIG = "missing_config"
 MODEL_UNAVAILABLE = "model_unavailable"
 # A spawn site could not resolve the target profile's secret scope: no turn ran, no provider was called.
@@ -35,8 +40,8 @@ UNKNOWN = "unknown"
 ALL_REASONS = frozenset({
     RUNTIME_OFFLINE, QUEUED_EXPIRED, DELIVERY_TIMEOUT, AGENT_BLOCKED, CANCELLED,
     PROVIDER_AUTH_OR_ACCESS, PROVIDER_QUOTA_LIMIT, PROVIDER_RATE_LIMIT,
-    PROVIDER_SERVER_ERROR, CONTEXT_OVERFLOW, MISSING_CONFIG, MODEL_UNAVAILABLE,
-    TARGET_SCOPE_UNRESOLVED, UNKNOWN,
+    PROVIDER_SERVER_ERROR, CONTEXT_OVERFLOW, COMPRESSION_BUSY, MISSING_CONFIG,
+    MODEL_UNAVAILABLE, TARGET_SCOPE_UNRESOLVED, UNKNOWN,
 })
 
 # Not a bot-turn reason (kept out of ALL_REASONS): the runtime refusal code a Bot Chat delivery id's
@@ -60,7 +65,8 @@ OWNER_STATE_REFUSALS = frozenset({
 })
 
 #: Reasons a supervisor may retry automatically without human intervention.
-AUTO_RETRYABLE = frozenset({RUNTIME_OFFLINE, DELIVERY_TIMEOUT, PROVIDER_RATE_LIMIT, PROVIDER_SERVER_ERROR})
+AUTO_RETRYABLE = frozenset({RUNTIME_OFFLINE, DELIVERY_TIMEOUT, PROVIDER_RATE_LIMIT,
+                            PROVIDER_SERVER_ERROR, COMPRESSION_BUSY})
 
 
 # Retry session policy: a retried bot turn NEVER mints a fresh session. Transient
@@ -68,6 +74,8 @@ AUTO_RETRYABLE = frozenset({RUNTIME_OFFLINE, DELIVERY_TIMEOUT, PROVIDER_RATE_LIM
 # sanctioned context mutation) on the same session first; everything else
 # (auth/quota/config/model/unknown) is never auto-retried — it can't be fixed by
 # a retry and only burns quota.
+# compression_busy resumes too, but only after the running compression releases the session
+# (``gateway/session_bot.py:_compression_pending``).
 # See #93091.
 RETRY_RESUME = "resume"
 RETRY_COMPRESS_THEN_RESUME = "compress_then_resume"
@@ -101,6 +109,10 @@ _RULES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
         # agent's typed ``server_error`` / ``overloaded`` verdicts (FailoverReason), which the
         # in-process lanes classify from ``failure_reason`` rather than a status number.
         (rf"{_STATUS}5\d{{2}}\b|server[ _]?error|overloaded", PROVIDER_SERVER_ERROR),
+        # The exact opening of the lock-deferral copy, anchored to a line start: an unrelated failure that
+        # quotes the sentence keeps its own class. Before the overflow rule, whose retry would compress.
+        # The "temporarily paused" cooldown copy is left out: no lock clears to say when to retry.
+        (r"(?m:^)context compression is already running for this session\.", COMPRESSION_BUSY),
         (r"context length|context_overflow|maximum context", CONTEXT_OVERFLOW),
         (r"no llm provider configured|missing config|no access token", MISSING_CONFIG),
         (r"model .*(not found|does not exist)|model_not_found", MODEL_UNAVAILABLE),
