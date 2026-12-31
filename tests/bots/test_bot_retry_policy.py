@@ -28,6 +28,39 @@ def test_transient_reasons_resume(reason):
     assert bfr.retry_action(reason) == bfr.RETRY_RESUME
 
 
+LOCK_DEFERRAL = (
+    "Context compression is already running for this session. Please retry in a moment — "
+    "your next message will be processed once the concurrent compression finishes."
+)
+
+
+def test_the_turn_loops_own_lock_deferral_classifies_compression_busy_and_resumes():
+    from types import SimpleNamespace
+
+    from agent.conversation_loop import _compression_deferred_result
+
+    result = _compression_deferred_result(SimpleNamespace(session_id="s"), [], 1)
+    assert result["error"] == LOCK_DEFERRAL
+    assert bfr.classify_agent_error(result["error"]) == bfr.COMPRESSION_BUSY
+    # Settlement marks a result that carries an error as failed before the retry gate reads it.
+    assert bfr.result_retry_action({**result, "failed": True}) == bfr.RETRY_RESUME
+    paused = _compression_deferred_result(SimpleNamespace(session_id="s"), [], 1, reason="transient_block")
+    assert bfr.classify_agent_error(paused["error"]) == bfr.UNKNOWN, "a cooldown has no lock to wait for"
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        (f"Error code: 401 - invalid api key; input was: {LOCK_DEFERRAL}", bfr.PROVIDER_AUTH_OR_ACCESS),
+        (f'tool crashed while handling "{LOCK_DEFERRAL}"', bfr.UNKNOWN),
+        (f"maximum context length exceeded by message: {LOCK_DEFERRAL}", bfr.CONTEXT_OVERFLOW),
+        ("Context compression is already running, says the user", bfr.UNKNOWN),
+    ],
+)
+def test_a_failure_that_quotes_the_lock_deferral_keeps_its_own_reason(text, reason):
+    assert bfr.classify_agent_error(text) == reason
+
+
 def test_context_overflow_compresses_then_resumes():
     assert bfr.retry_action(bfr.CONTEXT_OVERFLOW) == bfr.RETRY_COMPRESS_THEN_RESUME
 

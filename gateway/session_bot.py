@@ -631,6 +631,60 @@ def _retry_eligible(authority, record):
     return result_retry_action(saved['result']) != RETRY_NONE
 
 
+# A deferred turn settles while the compression that deferred it is still running (18-88 s more when
+# measured), so an immediate retry meets the same lock and spends the only one. Bounded by the lock's lease.
+_COMPRESSION_WAIT_SECONDS = 300.0
+_COMPRESSION_POLL_SECONDS = 1.0
+
+
+def _compression_pending(authority, home, record, session_id):
+    """Whether this delivery's retry must still wait for *session_id*'s compression lock. Starts the
+    poll that comes back when it clears; past the deadline the retry is admitted regardless."""
+    waits = getattr(authority, '_bot_compression_waits', None)
+    if waits is None:
+        waits = authority._bot_compression_waits = {}
+    key = record['delivery_id']
+    if not authority_persistence(authority).coordination.get_compression_lock_holder(session_id=session_id):
+        waits.pop(key, None)
+        return False
+    deadline, task = waits.get(key) or (time.monotonic() + _COMPRESSION_WAIT_SECONDS, None)
+    if time.monotonic() >= deadline:
+        waits.pop(key, None)
+        return False
+    if task is None or task.done():
+        task = asyncio.create_task(_poll_compression(authority, home, key, session_id, deadline))
+        track_receipt_task(authority, task)
+    waits[key] = (deadline, task)
+    return True
+
+
+async def _poll_compression(authority, home, key, session_id, deadline):
+    """Re-run the retry decision once the lock clears. Sleeps outside the mailbox lock, so other
+    deliveries proceed; a stopping owner leaves the pending receipt to its successor's recovery."""
+    coordination = authority_persistence(authority).coordination
+    while key in authority._bot_compression_waits:
+        await asyncio.sleep(_COMPRESSION_POLL_SECONDS)
+        if getattr(authority, '_stopping', False):
+            return
+        expired = time.monotonic() >= deadline
+        if not expired and await asyncio.to_thread(coordination.get_compression_lock_holder, session_id=session_id):
+            continue
+        await refresh_receipt(authority, home, key)
+        if expired:
+            authority._bot_compression_waits.pop(key, None)
+
+
+def _require_retryable_tail(authority, record, session_id, compression_busy):
+    """Refuse a retry whose DM would merge into another open turn, or was answered while it waited."""
+    messages = authority_persistence(authority).messages
+    role = messages.latest_conversation_role(session_id)
+    if role == 'user' and not (compression_busy and messages.latest_dialogue_message(session_id) == record['message']):
+        raise AuthorityRefusal('open_user_tail')
+    if (compression_busy and role == 'assistant'
+            and messages.has_platform_message_id(session_id, 'bot:' + record['delivery_id'])):
+        raise AuthorityRefusal('already_answered')  # a later turn took the stored DM along
+
+
 async def _maybe_retry(authority, home, path, record):
     """Admit the delivery's one retry under a DERIVED identity recorded on the same receipt, so a
     repeated deliver(), an owner restart or a second settle re-reads that admission instead of
@@ -642,9 +696,13 @@ async def _maybe_retry(authority, home, path, record):
     ``_hmwa_close_failed_turn``, #107070), so ``agent.session_persistence.adopt_unanswered_turn`` would
     decline by contract (a plain assistant row follows the DM) and the retry is a fresh turn after that
     boundary. A failure that left the DM as an OPEN tail (the context-pressure classes skip the closer)
-    is not retried: the owner execution has no adoption seam, and the retry's DM would merge into it."""
+    is not retried: the owner execution has no adoption seam, and the retry's DM would merge into it.
+    The exception is a compression-lock deferral, which always leaves its DM open and never answered it
+    (``_require_retryable_tail``); its retry waits for the lock first (``_compression_pending``)."""
     if not _retry_eligible(authority, record):
         return
+    from bots.failure_reasons import COMPRESSION_BUSY
+    compression_busy = _failure(authority, record['admission_id'])[1] == COMPRESSION_BUSY
     identity = _retry_identity(record['delivery_id'])
     # The retry keeps the access its delivery was admitted on: ``operator`` is recorded only when the
     # transport granted ``session:operator`` (a local delivery into api-peer's Bot Chat), and the
@@ -657,8 +715,11 @@ async def _maybe_retry(authority, home, path, record):
         ref, live, entry = await _target(authority, actor)
         if ref.session_id != record['session_id']:
             raise AuthorityRefusal('admission_conflict')
-        if authority_persistence(authority).messages.latest_conversation_role(entry.session_id) == 'user':
-            raise AuthorityRefusal('open_user_tail')
+        if compression_busy and _compression_pending(authority, home, record, entry.session_id):
+            # Still the lock's turn: pending, no identity spent. The poll (or a restart) comes back here.
+            record.update(status='claimed', reply='')
+            return
+        _require_retryable_tail(authority, record, entry.session_id, compression_busy)
     except AuthorityRefusal as exc:
         if exc.reason == 'runtime_draining':
             # No retry was attempted. Keep the local projection pending until startup recovery
