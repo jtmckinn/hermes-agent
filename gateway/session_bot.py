@@ -631,9 +631,10 @@ def _retry_eligible(authority, record):
     return result_retry_action(saved['result']) != RETRY_NONE
 
 
-# A deferred turn settles while the compression that deferred it is still running (18-88 s more when
-# measured), so an immediate retry meets the same lock and spends the only one. Bounded by the lock's lease.
-_COMPRESSION_WAIT_SECONDS = 300.0
+# A deferred turn settles while the compression that deferred it is still running, so an immediate retry
+# meets the same lock and spends the only one. On a slow local model about one compression in eight runs
+# past 300 s, and nearly all end within 900 s. A dead holder's lock clears sooner, when its lease expires.
+_COMPRESSION_WAIT_SECONDS = 900.0
 _COMPRESSION_POLL_SECONDS = 1.0
 
 
