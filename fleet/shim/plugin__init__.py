@@ -11,9 +11,11 @@ import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 
 LOG = logging.getLogger("fleet_core_shims")
+GATEWAY_UNIT = "hermes-gateway.service"
 
 
 def _status_path():
@@ -38,6 +40,37 @@ def _pth_present():
     plat = "site-packages" if os.name == "nt" else "lib/python%d.%d/site-packages" % sys.version_info[:2]
     names.append(str(Path(sys.prefix) / plat))
     return sorted(str(d) for d in dict.fromkeys(names) if (Path(d) / "fleet_core_shims.pth").is_file())
+
+
+def _write_boot_receipt(status, loaded_keep_commit):
+    """The gateway's own verdict, kept where no later process can overwrite it.
+
+    The status file is shared: every worker, cron run and CLI rewrites it, so the
+    gateway's record lives about a minute and a later reader cannot recover it
+    (t_c0563918: two governed boots lost). Only the unit's main process writes a
+    receipt: systemd stamps SYSTEMD_EXEC_PID on it, and children inherit the value
+    but not the pid. The first receipt of a boot stands. A missing receipt is
+    recorded as a FAILURE by the reader, never inferred from the status file.
+    """
+    pid = os.getpid()
+    if os.environ.get("SYSTEMD_EXEC_PID") != str(pid):
+        return
+    try:
+        if not Path("/proc/self/cgroup").read_text(encoding="utf-8").strip().endswith("/" + GATEWAY_UNIT):
+            return
+        invocation = os.environ.get("INVOCATION_ID")
+        target = _status_path().parent / "state" / "fleet" / "gateway-boot-receipts" / (
+            "gateway-written-status.%d.json" % pid)
+        if target.is_file() and json.loads(target.read_text(encoding="utf-8")).get("invocation_id") == invocation:
+            return
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        receipt = dict(status, built_from=loaded_keep_commit, invocation_id=invocation, written_at=time.time())
+        tmp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+        tmp.chmod(0o444)
+        tmp.replace(target)
+    except (OSError, ValueError) as exc:
+        LOG.error("fleet-core-shims: gateway boot receipt NOT written: %s", exc)
 
 
 def register(ctx):
@@ -85,3 +118,4 @@ def register(ctx):
         target.write_text(json.dumps(status, indent=2), encoding="utf-8")
     except OSError as exc:
         LOG.warning("fleet-core-shims: cannot write status file: %s", exc)
+    _write_boot_receipt(status, audit.get("built_from"))

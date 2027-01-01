@@ -146,7 +146,9 @@ def _init():
     def fleet_shims_audit(check_drift=True):
         """Status for the plugin / census: what was served, and whether stock has
         drifted from the pinned base the bundle was rebuilt against."""
+        # built_from is the manifest THIS process loaded; the file may have moved since.
         out = {"pinned_base": manifest.get("base_commit"), "checkout_root": checkout,
+               "built_from": manifest.get("keep_commit"),
                "served": sorted(set(loaded)), "drifted": [], "missing_stock": []}
         if not check_drift:
             return out
