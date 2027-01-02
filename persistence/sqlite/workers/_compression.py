@@ -33,8 +33,11 @@ def _fields(payload, required, optional=()):
         raise AuthorityRefusal('invalid_params', field='payload', detail='must be an object')
     unknown, missing = sorted(set(payload) - set(required) - set(optional)), sorted(set(required) - set(payload))
     if unknown or missing:
-        raise AuthorityRefusal('invalid_params', field=f'payload.{unknown[0]}' if len(unknown) == 1 else 'payload',
-                               detail=f'unexpected={unknown} missing={missing}')
+        # Bounded and structural: the first unexpected key is named in ``field``, the rest only as
+        # counts — ``_log_refusal`` echoes detail verbatim, and a caller must not be able to rotate
+        # its own key list through the warning log.
+        raise AuthorityRefusal('invalid_params', field=f'payload.{unknown[0]}' if unknown else 'payload',
+                               detail=f'{len(unknown)} unexpected, {len(missing)} missing')
 
 
 def _number(value, field='value'):
@@ -266,10 +269,10 @@ def _handoff_messages(conn, sid, messages):
         unknown = sorted(set(msg) - HANDOFF_MESSAGE_FIELDS)
         if unknown:
             raise AuthorityRefusal('invalid_params', field=f'messages[{n}].{unknown[0]}',
-                                   detail=f'unknown message field{"" if len(unknown) == 1 else "s"} {unknown}')
+                                   detail=f'{len(unknown)} unknown message field{"s" if len(unknown) > 1 else ""}')
         if msg.get('role') not in ('user', 'assistant', 'system', 'tool'):
             raise AuthorityRefusal('invalid_params', field=f'messages[{n}].role',
-                                   detail=f'unsupported role {msg.get("role")!r}')
+                                   detail='must be user, assistant, system, or tool')
         if '_row_id' in msg and not conn.execute('SELECT 1 FROM messages WHERE session_id=? AND id=?',
                                                  (sid, msg['_row_id'])).fetchone():
             raise AuthorityRefusal('permission_denied', field=f'messages[{n}]._row_id',

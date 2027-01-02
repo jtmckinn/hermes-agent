@@ -106,8 +106,13 @@ async def worker_request(connection, ref, params, *, operation):
     extra = {'register': {'kind'}, 'adopt': set(), 'persist': {'epoch', 'sequence', 'operation', 'payload'}}[operation]
     if set(params) != _SCOPE | extra:
         unexpected, missing = sorted(set(params) - (_SCOPE | extra)), sorted((_SCOPE | extra) - set(params))
-        raise AuthorityRefusal('invalid_params', field='params',
-                               detail=f'worker.{operation} expected={sorted(_SCOPE | extra)} unexpected={unexpected} missing={missing}')
+        # Bounded and structural: the first unexpected key is named where it belongs (``field``),
+        # the rest only as counts, so a hostile parameter set cannot rotate its own key list
+        # through the gateway warning log (``_log_refusal`` echoes field and detail verbatim).
+        raise AuthorityRefusal('invalid_params',
+                               field=f'params.{unexpected[0]}' if unexpected else 'params',
+                               detail=f'worker.{operation} takes {len(_SCOPE | extra)} keys: '
+                                      f'{len(unexpected)} unexpected, {len(missing)} missing')
     authority = connection.authority
     claim = await authority_persistence(authority).aio.call(_claim, connection, ref, params)
     if operation == 'register':
