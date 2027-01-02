@@ -4,7 +4,7 @@ When the model stops with a text answer, five gates may instead append the answe
 interim row plus a user-role nudge and continue the turn: late language-server verdicts on this
 turn's edits (a durable row, see ``_late_lsp_verdicts``), a finite turn's still-owed background
 completions (a durable row, ``agent.turn_finite_completions``), verify-on-stop (#65919),
-the ``pre_verify`` plugin hook after code edits, and the kanban worker terminal-tool guard.
+the ``pre_verify`` plugin hook (only where a plugin registers it), and the kanban worker terminal-tool guard.
 Each keeps the candidate answer as a budget-exhaustion fallback
 (``pending_verification_response``) and clears ``final_response`` so the finalizer can tell
 this gate from error exits (#61631). Nothing here imports ``agent.conversation_loop`` at
@@ -13,6 +13,7 @@ module level (cycle).
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import os
 from dataclasses import dataclass
@@ -34,6 +35,36 @@ class StopGateVerdict:
     pending_verification_response_previewed: Any
 
 
+@dataclass(frozen=True)
+class StopContext:
+    """The stop a ``pre_verify`` hook is judging, read through :func:`current_stop`."""
+
+    turn_messages: tuple[dict[str, Any], ...]  # this turn's rows, its user message first; read-only
+    task_id: str  # owner id of the background processes this turn started
+
+
+_current_stop: contextvars.ContextVar[Optional[StopContext]] = contextvars.ContextVar(
+    "hermes_current_stop", default=None
+)
+
+
+def current_stop() -> Optional[StopContext]:
+    """The stop being judged, inside a ``pre_verify`` callback; None anywhere else."""
+    return _current_stop.get()
+
+
+def _turn_rows(agent, messages) -> tuple[dict[str, Any], ...]:
+    """This turn's rows from its user message on. When compaction took that row, from the last
+    user row that is not one of this module's own nudges."""
+    from session_rules.turns import turn_row_index
+
+    start = turn_row_index(messages, agent._current_turn_message_uid)
+    if start < 0:
+        start = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "user"
+                      and not any(str(key).endswith("_synthetic") for key in messages[i])), 0)
+    return tuple(messages[start:])
+
+
 def _verify_on_stop_nudge(agent) -> Optional[str]:
     try:
         from agent.verification_stop import (
@@ -51,30 +82,35 @@ def _verify_on_stop_nudge(agent) -> Optional[str]:
     return None
 
 
-def _pre_verify_nudge(agent, final_response, attempt: int) -> Optional[str]:
-    """After code edits a registered ``pre_verify`` hook may keep the agent going one
-    more turn; no default continuation cost."""
+def _pre_verify_nudge(agent, final_response, attempt: int, messages=(), task_id: Optional[str] = None) -> Optional[str]:
+    """A registered ``pre_verify`` hook may keep the agent going one more turn, after code edits and
+    on text-only stops alike (``changed_paths`` is empty then). Registering the hook is the opt-in: a
+    profile without one pays nothing. A hook that fails or times out lets the turn end."""
     _edited = sorted(getattr(agent, "_turn_file_mutation_paths", set()) or [])
     try:
         from agent.verify_hooks import max_verify_nudges
         from hermes_cli.lifecycle import has_hook
         from hermes_cli.plugins import get_pre_verify_continue_message
 
-        if _edited and has_hook("pre_verify") and attempt < max_verify_nudges():
+        if has_hook("pre_verify") and attempt < max_verify_nudges():
             # Posture is fixed for the session — resolve once + cache.
             coding = getattr(agent, "_resolved_is_coding", None)
             if coding is None:
                 from agent.coding_context import is_coding_context
                 coding = bool(is_coding_context(platform=getattr(agent, "platform", "") or ""))
                 agent._resolved_is_coding = coding
-            return get_pre_verify_continue_message(
-                session_id=getattr(agent, "session_id", None) or "",
-                platform=getattr(agent, "platform", "") or "",
-                model=getattr(agent, "model", "") or "", coding=coding, attempt=attempt,
-                final_response=final_response, changed_paths=_edited,
-            )
+            token = _current_stop.set(StopContext(_turn_rows(agent, messages), task_id or ""))
+            try:
+                return get_pre_verify_continue_message(
+                    session_id=getattr(agent, "session_id", None) or "",
+                    platform=getattr(agent, "platform", "") or "",
+                    model=getattr(agent, "model", "") or "", coding=coding, attempt=attempt,
+                    final_response=final_response, changed_paths=_edited,
+                )
+            finally:
+                _current_stop.reset(token)
     except Exception:
-        logger.debug("pre_verify hook check failed", exc_info=True)
+        logger.warning("pre_verify hook check failed; the turn ends normally", exc_info=True)
     return None
 
 
@@ -206,7 +242,7 @@ def apply_stop_gates(
         return verdict
 
     _attempt = getattr(agent, "_pre_verify_nudges", 0)
-    _verify_nudge2 = _pre_verify_nudge(agent, final_response, _attempt)
+    _verify_nudge2 = _pre_verify_nudge(agent, final_response, _attempt, messages, effective_task_id)
     if _verify_nudge2:
         agent._pre_verify_nudges = _attempt + 1
         final_msg["finish_reason"] = "verify_hook_continue"

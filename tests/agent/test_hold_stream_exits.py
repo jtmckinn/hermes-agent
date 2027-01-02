@@ -152,7 +152,8 @@ def test_commentary_on_an_unknown_tool_call_stays_out_of_history(held):
 _VERIFYING_PLUGIN = (
     "import re\n"
     "def redact(response_text, **_):\n    return re.sub(r'SECRET-\\d+', '[REDACTED]', response_text)\n"
-    "def verify(**_):\n    return {'action': 'continue', 'message': 'Run the tests before you finish.'}\n"
+    "def verify(changed_paths, **_):\n"
+    "    return {'action': 'continue', 'message': 'Run the tests before you finish.'} if changed_paths else None\n"
     "def register(ctx):\n"
     "    ctx.register_hook('transform_llm_output', redact, hold_stream=True)\n"
     "    ctx.register_hook('pre_verify', verify)\n"
