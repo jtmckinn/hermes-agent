@@ -173,6 +173,14 @@ _UNSENT_RELEASABLE = _CAPACITY_RELEASABLE | {'compression.publish'}
 #: a lost append is lost transcript and stays sticky.
 _GUARD_REFUSAL_RELEASABLE = _CAPACITY_RELEASABLE | {'session.sidecars', 'compression.publish'}
 
+#: Acquisition verbs whose pending entry, definitely refused and then abandoned by its own caller,
+#: must be retired rather than kept for replay: unlike an append, replaying an acquisition a later
+#: flush does not restore a lost row, it claims a lease/lock nobody has cleanup installed to release
+#: (the waiting caller gave up and never built the lease, ``turn_facade_lease.admit_durable_turn_lease``
+#: returns before the cleanup exists). The unknown-outcome fence is untouched: an unanswered send may
+#: still commit, so its entry stays pending and sticky-eligible exactly as before.
+_ABANDONABLE_ACQUISITIONS = frozenset({'turn.acquire', 'compression.lock.acquire'})
+
 
 def _caller_summary(limit=8):
     """module:function:line of the frames above this store (its own frames skipped), never
@@ -460,6 +468,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.lock = threading.RLock()
         self.failure = None
         self._failure_retryable = False
+        #: Whether the recorded failure proved nothing committed (a definite refusal the caller may
+        #: abandon); read only beside ``_failure_retryable`` by ``retire_abandoned_acquisition``.
+        self._failure_known_outcome = False
         self.path = Path(outbox_dir) / 'pending.json'
         make_user_dir(self.path.parent, mode=0o700, parents=True, exist_ok=True)
         if self.path.parent.is_symlink() or self.path.is_symlink():
@@ -560,6 +571,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self._failure_retryable = isinstance(exc, WorkerRPCRefused) or (
             isinstance(exc, WorkerStoreContention) and bool(self.journal['pending'])
             and self.journal['pending'][0]['operation'] not in _UNSENT_RELEASABLE)
+        # An unanswered earlier attempt may still commit: only a refusal that reached the owner (or
+        # a refusal raised before sending) proves nothing did. Unknown keeps every fence.
+        self._failure_known_outcome = isinstance(exc, WorkerRPCRefused) or (
+            isinstance(exc, WorkerStoreContention) and not exc.after_timeout)
         if getattr(exc, 'field', None) or getattr(exc, 'detail', None):
             # Name the check that fired at the moment it fired: a bare code in the sticky failure
             # string is what made run 2014's death unattributable for two days.
@@ -633,6 +648,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     # exactly that state so the refusal does not latch the whole store.
                     self.failure = None
                     self._failure_retryable = False
+                    self._failure_known_outcome = False
                 else:
                     self._record_failure(exc)
                 raise
@@ -669,7 +685,30 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.journal = candidate
         self.failure = None
         self._failure_retryable = False
+        self._failure_known_outcome = False
         return WorkerEntryReleased(message, refused)
+
+    def retire_abandoned_acquisition(self, operation):
+        """Drop a pending acquisition entry its own caller has given up on; return its sequence.
+
+        Only a definitely-refused acquisition retires: the owner answered busy and no earlier
+        attempt went unanswered, so nothing committed and the sequence is still free. Keeping that
+        entry instead lets a later ``flush_token_counts``/``close`` (or the next write) replay an
+        acquisition nobody is tracking — ``admit_durable_turn_lease`` returned before any lease or
+        cleanup existed, and the compaction attempt already rolled its lock back. An unknown outcome
+        keeps the fence: the entry stays exactly where the sticky-replay rules put it, and a
+        pending entry of any other operation (a required write) is never touched here.
+        """
+        with self.lock:
+            if (operation not in _ABANDONABLE_ACQUISITIONS or not self.failure
+                    or not self._failure_retryable or not self._failure_known_outcome
+                    or not self.journal['pending']
+                    or self.journal['pending'][0]['operation'] != operation):
+                return None
+            released = self._release_first(f'{operation} abandoned')
+            logger.info('worker store retired abandoned %s seq %s; no lease or lock replays it',
+                        released.operation, released.sequence)
+            return released.sequence
 
     def retry_pending(self, *, first_send=False):
         """Send what the journal holds, in order. *first_send*: the one entry was journaled by this very
@@ -729,6 +768,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                 raise
             self.failure = None
             self._failure_retryable = False
+            self._failure_known_outcome = False
             return results
 
     def _send_pending(self, entry):
@@ -886,6 +926,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             self.compression_count = _advertises_compression_count(adopted)
             self.failure = None
             self._failure_retryable = False
+            self._failure_known_outcome = False
 
     def append_messages_batch(self, session_id, messages, compression_lock_holder=None,
                               turn_lease_holder=None, chunk_rows=None, turn_lease_ttl_seconds=300.0):
@@ -919,7 +960,13 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             poll_interval_seconds=poll_interval_seconds, on_wait=on_wait,
             wait_notice_interval_seconds=wait_notice_interval_seconds,
             should_abort=should_abort, acquire_patience_s=acquire_patience_s,
-            on_contended=on_contended)
+            on_contended=on_contended) or self._abandon_turn_acquisition()
+
+    def _abandon_turn_acquisition(self):
+        """The wait cancelled or expired: this process holds no lease, so retire a definitely
+        refused pending acquisition before any later flush can replay it into an unexpected one."""
+        self.retire_abandoned_acquisition('turn.acquire')
+        return False
 
     def refresh_session_turn_lease(self, session_id, holder, *, ttl_seconds=300.0, patience_s=None):
         self._session(session_id)

@@ -48,7 +48,7 @@ def worker_sidecars(holder, conn, session_id, payload):
         # the running owner's vocabulary lacks instead of reporting a bare invalid_params.
         raise AuthorityRefusal('invalid_params', field=f'patch.{unknown[0]}',
                                detail='not a worker-writable sidecar key for this owner'
-                                      + (f' (+{len(unknown) - 1} more: {", ".join(unknown[1:])})' if len(unknown) > 1 else ''))
+                                      + (f' (+{len(unknown) - 1} more)' if len(unknown) > 1 else ''))
     from ..conversation._store.sessions import _merge_model_config_json
     merged = _merge_model_config_json(holder, conn, session_id, payload['patch'], on_missing='raise')
     conn.execute('UPDATE sessions SET model_config=? WHERE id=?', (merged, session_id))

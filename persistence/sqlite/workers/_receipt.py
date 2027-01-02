@@ -107,10 +107,10 @@ def _worker_append(holder, conn, session_id, payload):
         unknown = sorted(set(msg) - _MESSAGE_FIELDS)
         if unknown:
             raise AuthorityRefusal('invalid_params', field=f'messages[{n}].{unknown[0]}',
-                                   detail=f'unknown message field{"" if len(unknown) == 1 else "s"} {unknown}')
+                                   detail=f'{len(unknown)} unknown message field{"s" if len(unknown) > 1 else ""}')
         if msg.get('role') not in ('user', 'assistant', 'system', 'tool'):
             raise AuthorityRefusal('invalid_params', field=f'messages[{n}].role',
-                                   detail=f'unsupported role {msg.get("role")!r}')
+                                   detail='must be user, assistant, system, or tool')
         # Existing row annotations can adopt only rows in THIS transcript.
         if '_row_id' in msg and not conn.execute(
                 'SELECT 1 FROM messages WHERE id=? AND session_id=?',

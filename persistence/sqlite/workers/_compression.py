@@ -40,8 +40,8 @@ def _fields(payload, required, optional=()):
         raise AuthorityRefusal('invalid_params', field='payload', detail='must be an object')
     unknown, missing = sorted(set(payload) - set(required) - set(optional)), sorted(set(required) - set(payload))
     if unknown or missing:
-        raise AuthorityRefusal('invalid_params', field=f'payload.{unknown[0]}' if len(unknown) == 1 else 'payload',
-                               detail=f'unexpected={unknown} missing={missing}')
+        raise AuthorityRefusal('invalid_params', field=f'payload.{unknown[0]}' if unknown else 'payload',
+                               detail=f'{len(unknown)} unexpected, {len(missing)} missing')
 
 
 def _number(value, field='value'):
@@ -87,9 +87,9 @@ def _handoff_messages(conn, sid, messages):
         _require(isinstance(msg, dict), field=f'messages[{n}]', detail='must be an object')
         unknown = sorted(set(msg) - HANDOFF_MESSAGE_FIELDS)
         _require(not unknown, field=f'messages[{n}].{unknown[0]}' if unknown else f'messages[{n}]',
-                 detail=f'unknown message field{"s" if len(unknown) > 1 else ""} {unknown}')
+                 detail=f'{len(unknown)} unknown message field{"s" if len(unknown) > 1 else ""}')
         _require(msg.get('role') in ('user', 'assistant', 'system', 'tool'), field=f'messages[{n}].role',
-                 detail=f'unsupported role {msg.get("role")!r}')
+                 detail='must be user, assistant, system, or tool')
         _require('_row_id' not in msg or conn.execute('SELECT 1 FROM messages WHERE session_id=? AND id=?',
                                                       (sid, msg['_row_id'])).fetchone(), 'permission_denied',
                  field=f'messages[{n}]._row_id', detail='names a row outside this transcript')
@@ -279,8 +279,13 @@ def worker_archive(holder, conn, sid, payload):
     _optional(payload.get('covered_ids'), partial(_is_list_of, lambda i: type(i) is int and i > 0), 'covered_ids')
     _optional(payload['watermark'], _is_count, 'watermark')
     _optional(payload['lock_holder'], _text)  # None: a proactive prune archives without a lease, like the owner path
-    _optional(payload['model_config_patch'], lambda patch: isinstance(patch, dict) and set(patch) <= SIDECAR_KEYS,
-              'model_config_patch')
+    patch = payload['model_config_patch']
+    if patch is not None:
+        if not isinstance(patch, dict):
+            raise AuthorityRefusal('invalid_params', field='model_config_patch', detail='must be an object or null')
+        outside = sorted(set(patch) - SIDECAR_KEYS)
+        _require(not outside, field=f'patch.{outside[0]}' if outside else 'model_config_patch',
+                 detail=f'{len(outside)} key{"s" if len(outside) > 1 else ""} outside this owner\'s sidecar vocabulary')
     _require(_is_count(payload['tail_count']), field='tail_count', detail='must be a non-negative integer')
     value = archive_on_connection(holder, conn, sid, messages, **commit)
     return {'value': value, 'annotations': row_annotations(messages)}

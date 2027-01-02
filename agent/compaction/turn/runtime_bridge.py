@@ -440,7 +440,16 @@ class RuntimeSessionCompressionMixin:
         return candidate
 
     def try_acquire_compression_lock(self, session_id, holder, ttl_seconds=300.0):
-        return self._on_session(session_id, 'compression.lock.acquire', holder=holder, ttl_seconds=ttl_seconds)['value']
+        try:
+            return self._on_session(session_id, 'compression.lock.acquire', holder=holder, ttl_seconds=ttl_seconds)['value']
+        except Exception as exc:  # health: allow BLE001 -- only a definite busy refusal retires here
+            # The compaction attempt treats this call as its one try: a definite busy refusal is
+            # abandoned right here (the attempt rolls back), and a kept entry would let a later
+            # flush commit a lock nobody releases. Unknown outcomes keep the fence.
+            from agent.runtime_session_store import RuntimeSessionStore, WorkerStoreContention
+            if isinstance(exc, WorkerStoreContention) and not exc.after_timeout:
+                RuntimeSessionStore.retire_abandoned_acquisition(self, 'compression.lock.acquire')
+            raise
 
     def refresh_compression_lock(self, session_id, holder, ttl_seconds=300.0):
         return self._on_session(session_id, 'compression.lock.renew', holder=holder, ttl_seconds=ttl_seconds)['value']
